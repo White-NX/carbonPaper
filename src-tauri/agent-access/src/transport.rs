@@ -1,6 +1,9 @@
 use crate::{
-    dispatcher, embeddings::QueryModels, mcp_contract, repository::AgentRepository,
-    sensitive_filter::SensitiveFilterState,
+    dispatcher,
+    embeddings::QueryModels,
+    mcp_contract, recap,
+    repository::AgentRepository,
+    sensitive_filter::{SensitiveFilterConfig, SensitiveFilterState},
 };
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
@@ -17,7 +20,11 @@ use carbonpaper_app_bound::protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -33,11 +40,157 @@ pub struct ReaderConfiguration {
 struct ReaderState {
     binding: AgentViewBinding,
     key: Zeroizing<Vec<u8>>,
-    filters: SensitiveFilterState,
+    repositories: Mutex<Vec<AgentRepository>>,
+    filters: Mutex<ReaderFilters>,
+    corpus: tokio::sync::Mutex<Option<CachedCorpus>>,
     models: QueryModels,
     reads: Arc<tokio::sync::Semaphore>,
+    semantic_requests: tokio::sync::Semaphore,
     _runtime_locks: Vec<std::fs::File>,
     app_version: String,
+}
+
+const READ_CONCURRENCY: usize = 4;
+const CACHE_IDLE: Duration = Duration::from_secs(60);
+
+struct ReaderFilters {
+    revision: Option<i64>,
+    filter: Arc<SensitiveFilterState>,
+}
+
+impl ReaderFilters {
+    fn update(&mut self, revision: i64, config: SensitiveFilterConfig) {
+        if self.filter.get_config() != config {
+            self.filter = Arc::new(self.filter.with_config(config));
+        }
+        self.revision = Some(revision);
+    }
+}
+
+struct CachedCorpus {
+    revision: i64,
+    scope: recap::CorpusScope,
+    corpus: Arc<recap::Corpus>,
+    last_used: Instant,
+}
+
+impl ReaderState {
+    fn filters(
+        &self,
+        repo: &AgentRepository,
+        revision: i64,
+    ) -> Result<Arc<SensitiveFilterState>, String> {
+        {
+            let filters = self.filters.lock().unwrap();
+            if filters.revision == Some(revision) {
+                return Ok(filters.filter.clone());
+            }
+        }
+        let config = repo
+            .get("privacy", "settings")?
+            .ok_or("AGENT_PRIVACY_FILTER_UNAVAILABLE")?;
+        repo.require_revision(revision)?;
+        let mut filters = self.filters.lock().unwrap();
+        if filters.revision.is_some_and(|current| current > revision) {
+            return Err("AGENT_SYNC_INCOMPLETE: Text view changed during request".into());
+        }
+        if filters.revision != Some(revision) {
+            filters.update(revision, config);
+        }
+        Ok(filters.filter.clone())
+    }
+
+    async fn read<T: Send + 'static>(
+        self: &Arc<Self>,
+        revision: i64,
+        work: impl FnOnce(&AgentRepository, &Self) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let permit = self
+            .reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "AGENT_UNAVAILABLE")?;
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // A disconnected client can stop waiting while a blocking read still runs.
+            let _permit = permit;
+            let idle = state.repositories.lock().unwrap().pop();
+            let repo = match idle {
+                Some(repo) => repo,
+                None => AgentRepository::open(
+                    Path::new(&state.binding.view_path),
+                    &state.key,
+                    &state.binding,
+                    true,
+                )?,
+            };
+            let result = (|| {
+                repo.require_revision(revision)?;
+                let result = work(&repo, &state)?;
+                repo.require_revision(revision)?;
+                Ok(result)
+            })();
+            state.repositories.lock().unwrap().push(repo);
+            result
+        })
+        .await
+        .map_err(|_| "AGENT_READER_FAILED".to_string())?
+    }
+
+    async fn recap_corpus(
+        self: &Arc<Self>,
+        revision: i64,
+        scope: recap::CorpusScope,
+    ) -> Result<Arc<recap::Corpus>, String> {
+        // Wait for a corpus build asynchronously, before taking a read permit.
+        let mut cache = self.corpus.lock().await;
+        if let Some(entry) = cache.as_mut().filter(|entry| {
+            entry.revision == revision
+                && entry.scope.covers(&scope)
+                && entry.last_used.elapsed() < CACHE_IDLE
+        }) {
+            entry.last_used = Instant::now();
+            return Ok(entry.corpus.clone());
+        }
+        let (corpus, scope) = self
+            .read(revision, move |repo, state| {
+                repo.require_complete()?;
+                let filter = state.filters(repo, revision)?;
+                Ok((Arc::new(recap::load_corpus(repo, &filter, &scope)?), scope))
+            })
+            .await?;
+        let retired = cache.replace(CachedCorpus {
+            revision,
+            scope,
+            corpus: corpus.clone(),
+            last_used: Instant::now(),
+        });
+        drop(cache);
+        drop(retired);
+        Ok(corpus)
+    }
+
+    fn reap_idle(state: &Arc<Self>) {
+        let state = Arc::downgrade(state);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(CACHE_IDLE / 2).await;
+                let Some(state) = state.upgrade() else { break };
+                if let Ok(mut cache) = state.corpus.try_lock() {
+                    if cache
+                        .as_ref()
+                        .is_some_and(|entry| entry.last_used.elapsed() >= CACHE_IDLE)
+                    {
+                        let retired = cache.take();
+                        drop(cache);
+                        drop(retired);
+                    }
+                }
+                state.models.evict_idle(CACHE_IDLE);
+            }
+        });
+    }
 }
 async fn broker(request: BrokerRequest) -> Result<BrokerResponse, BrokerError> {
     tokio::task::spawn_blocking(move || carbonpaper_app_bound::windows::transport::call(request))
@@ -103,7 +256,7 @@ async fn handle(
             let params = request.params.unwrap_or(Value::Null);
             let name = params["name"].as_str().unwrap_or_default().to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let outcome = call(state.clone(), name, args).await;
+            let outcome = call(state, context.source_revision, name, args).await;
             let failed = outcome.is_err();
             let output = crate::page::fit(
                 outcome.unwrap_or_else(|e| mcp_contract::error_payload(&e)),
@@ -131,7 +284,12 @@ async fn handle(
             .into_response(),
     }
 }
-async fn call(state: Arc<ReaderState>, name: String, args: Value) -> Result<Value, String> {
+async fn call(
+    state: Arc<ReaderState>,
+    revision: i64,
+    name: String,
+    args: Value,
+) -> Result<Value, String> {
     if matches!(
         name.as_str(),
         "upsert_smart_cluster_summary" | "delete_smart_cluster_summary"
@@ -139,12 +297,42 @@ async fn call(state: Arc<ReaderState>, name: String, args: Value) -> Result<Valu
         return Err("READ_ONLY_GRANT: Unattended credentials authorize text reads only".into());
     }
     mcp_contract::validate_arguments(&name, &args)?;
-    let _permit = state
-        .reads
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "AGENT_UNAVAILABLE")?;
+    let semantic = name == "search_nl" || name == "search_recaps" && args["mode"] != "keyword";
+    // Queue model work separately so it cannot take every database read permit.
+    let _semantic_permit = if semantic {
+        Some(
+            state
+                .semantic_requests
+                .acquire()
+                .await
+                .map_err(|_| "AGENT_UNAVAILABLE")?,
+        )
+    } else {
+        None
+    };
+    if name == "search_recaps" {
+        let started = Instant::now();
+        let scope = recap::CorpusScope::for_search(&args)?;
+        let corpus = state.recap_corpus(revision, scope).await?;
+        let query = if semantic && corpus.has_indexed_chunks() {
+            state
+                .models
+                .embed_minilm(args["query"].as_str().unwrap().to_string())
+                .await
+                .ok()
+        } else {
+            None
+        };
+        return state
+            .read(revision, move |repo, _| {
+                repo.require_complete()?;
+                let vector = query
+                    .as_ref()
+                    .map(|(id, rev, v)| (id.as_str(), rev.as_str(), v.as_slice()));
+                recap::search_corpus(&corpus, &args, vector, started)
+            })
+            .await;
+    }
     let query = if name == "search_nl" {
         Some(
             state
@@ -152,33 +340,18 @@ async fn call(state: Arc<ReaderState>, name: String, args: Value) -> Result<Valu
                 .embed_clip(args["query"].as_str().unwrap().to_string())
                 .await?,
         )
-    } else if name == "search_recaps" && args["mode"].as_str() != Some("keyword") {
-        state
-            .models
-            .embed_minilm(args["query"].as_str().unwrap().to_string())
-            .await
-            .ok()
     } else {
         None
     };
-    tokio::task::spawn_blocking(move || {
-        let repo = AgentRepository::open(
-            std::path::Path::new(&state.binding.view_path),
-            &state.key,
-            &state.binding,
-            true,
-        )?;
-        let config = repo
-            .get("privacy", "settings")?
-            .ok_or("AGENT_PRIVACY_FILTER_UNAVAILABLE")?;
-        state.filters.update_config(config);
-        let vector = query
-            .as_ref()
-            .map(|(id, rev, v)| (id.as_str(), rev.as_str(), v.as_slice()));
-        dispatcher::call(&repo, &state.filters, &name, args, vector)
-    })
-    .await
-    .map_err(|_| "AGENT_READER_FAILED".to_string())?
+    state
+        .read(revision, move |repo, state| {
+            let filter = state.filters(repo, revision)?;
+            let vector = query
+                .as_ref()
+                .map(|(id, rev, v)| (id.as_str(), rev.as_str(), v.as_slice()));
+            dispatcher::call(repo, &filter, &name, args, vector)
+        })
+        .await
 }
 
 pub async fn serve(configuration: ReaderConfiguration) -> Result<(), String> {
@@ -235,7 +408,6 @@ pub async fn serve(configuration: ReaderConfiguration) -> Result<(), String> {
     let key = Zeroizing::new(keys.content_key.0.clone());
     let binding = keys.binding;
     let filters = SensitiveFilterState::default();
-    filters.load_dicts(&runtime_root)?;
     // The desktop synchronizes privacy configuration as encrypted typed data.
     let repo = AgentRepository::open(
         std::path::Path::new(&binding.view_path),
@@ -249,26 +421,33 @@ pub async fn serve(configuration: ReaderConfiguration) -> Result<(), String> {
     } else {
         return Err("AGENT_PRIVACY_FILTER_UNAVAILABLE".into());
     }
-    drop(repo);
+    filters.load_dicts(&runtime_root)?;
     let state = Arc::new(ReaderState {
         binding,
         key,
-        filters,
-        models: QueryModels {
+        repositories: Mutex::new(vec![repo]),
+        filters: Mutex::new(ReaderFilters {
+            revision: None,
+            filter: Arc::new(filters),
+        }),
+        corpus: tokio::sync::Mutex::new(None),
+        models: QueryModels::new(
             runtime_root,
-            models_root: configuration.models_root,
-            onnx_models_root: configuration.onnx_models_root,
-            available: manifest
+            configuration.models_root,
+            configuration.onnx_models_root,
+            manifest
                 .files
                 .contains_key("carbonpaper-semantic-worker.exe")
                 && manifest
                     .files
                     .contains_key("onnxruntime/1.24.2/onnxruntime.dll"),
-        },
-        reads: Arc::new(tokio::sync::Semaphore::new(4)),
+        ),
+        reads: Arc::new(tokio::sync::Semaphore::new(READ_CONCURRENCY)),
+        semantic_requests: tokio::sync::Semaphore::new(READ_CONCURRENCY),
         _runtime_locks: runtime_locks,
         app_version: configuration.app_version,
     });
+    ReaderState::reap_idle(&state);
     let router = Router::new()
         .route("/mcp", post(handle))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -283,4 +462,96 @@ pub async fn serve(configuration: ReaderConfiguration) -> Result<(), String> {
     axum::serve(listener, router)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        sensitive_filter::FilterMode,
+        types::{ExportEvent, TextChange, TextRecord},
+    };
+
+    #[tokio::test]
+    async fn corpus_and_privacy_follow_the_published_revision() {
+        let (_dir, mut writer, binding) = crate::reader_tests::fixture();
+        let key = Zeroizing::new(vec![7; 32]);
+        let repo =
+            AgentRepository::open(Path::new(&binding.view_path), &key, &binding, true).unwrap();
+        let publish = |writer: &mut AgentRepository, revision, config| {
+            writer
+                .apply(&ExportEvent {
+                    dataset_id: binding.dataset_id.clone(),
+                    generation: binding.generation.clone(),
+                    revision,
+                    change: TextChange::Put {
+                        record: TextRecord::Privacy(config),
+                    },
+                })
+                .unwrap();
+        };
+        let config = SensitiveFilterConfig::default();
+        publish(&mut writer, 1, config.clone());
+        let filter = Arc::new(SensitiveFilterState::with_test_words(&["private fixture"]));
+        let state = Arc::new(ReaderState {
+            binding: binding.clone(),
+            key,
+            repositories: Mutex::new(vec![repo]),
+            filters: Mutex::new(ReaderFilters {
+                revision: None,
+                filter: filter.clone(),
+            }),
+            corpus: tokio::sync::Mutex::new(None),
+            models: QueryModels::new(PathBuf::new(), PathBuf::new(), PathBuf::new(), false),
+            reads: Arc::new(tokio::sync::Semaphore::new(READ_CONCURRENCY)),
+            semantic_requests: tokio::sync::Semaphore::new(READ_CONCURRENCY),
+            _runtime_locks: Vec::new(),
+            app_version: String::new(),
+        });
+        let corpus = state
+            .recap_corpus(1, recap::CorpusScope::All)
+            .await
+            .unwrap();
+        let next_page = state
+            .recap_corpus(1, recap::CorpusScope::All)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&corpus, &next_page));
+        assert!(Arc::ptr_eq(&filter, &state.filters.lock().unwrap().filter));
+
+        publish(&mut writer, 2, config.clone());
+        let stale = call(
+            state.clone(),
+            1,
+            "search_recaps".into(),
+            json!({"query":"notes","mode":"keyword"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(stale.starts_with("AGENT_SYNC_INCOMPLETE"));
+        let updated = state
+            .recap_corpus(2, recap::CorpusScope::All)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&corpus, &updated));
+        assert!(Arc::ptr_eq(&filter, &state.filters.lock().unwrap().filter));
+
+        publish(
+            &mut writer,
+            3,
+            SensitiveFilterConfig {
+                mode: "mask".into(),
+                ..config
+            },
+        );
+        state
+            .recap_corpus(3, recap::CorpusScope::All)
+            .await
+            .unwrap();
+        assert_eq!(filter.mode(), FilterMode::RemoveParagraph);
+        let current_filter = state.filters.lock().unwrap().filter.clone();
+        assert_eq!(current_filter.mode(), FilterMode::Mask);
+        assert!(current_filter.contains_sensitive("private fixture"));
+        assert_eq!(state.repositories.lock().unwrap().len(), 1);
+    }
 }

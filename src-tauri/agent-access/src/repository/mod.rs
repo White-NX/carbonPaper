@@ -33,6 +33,13 @@ pub struct AgentRepository {
     key: Zeroizing<Vec<u8>>,
     source: OnceCell<ArchiveReader>,
 }
+
+#[derive(Default)]
+pub struct VectorPage {
+    pub vectors: Vec<VectorText>,
+    pub next_cursor: Option<i64>,
+    pub(crate) headers: HashMap<i64, snapshots::SearchHeader>,
+}
 fn db<T>(v: rusqlite::Result<T>) -> Result<T, String> {
     v.map_err(|e| format!("AGENT_STORAGE_FAILED: {e}"))
 }
@@ -399,6 +406,23 @@ impl AgentRepository {
         )))
     }
 
+    pub(crate) fn require_revision(&self, revision: i64) -> Result<(), String> {
+        let mut stmt = db(self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_metadata WHERE key='revision' AND value=?1)",
+        ))?;
+        if !db(stmt.query_row([revision.to_string()], |r| r.get::<_, bool>(0)))? {
+            return Err("AGENT_SYNC_INCOMPLETE: Text view changed during request".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_complete(&self) -> Result<(), String> {
+        if self.has_gaps()? {
+            return Err("AGENT_SYNC_INCOMPLETE: Unlock CarbonPaper to repair the text view".into());
+        }
+        Ok(())
+    }
+
     pub fn ocr(&self, id: i64) -> Result<Vec<OcrText>, String> {
         if self.snapshot(id)?.is_none() {
             return Ok(Vec::new());
@@ -532,23 +556,22 @@ impl AgentRepository {
         snapshots::retired(&self.conn, id)
     }
 
-    pub fn vector_page(
-        &self,
-        kind: &str,
-        cursor: i64,
-        limit: usize,
-    ) -> Result<Vec<VectorText>, String> {
+    pub fn vector_page(&self, kind: &str, cursor: i64, limit: usize) -> Result<VectorPage, String> {
+        let rows = self.source()?.vectors(kind, cursor, limit)?;
+        if rows.is_empty() {
+            return Ok(VectorPage::default());
+        }
+        // Pagination follows source rows, including those filtered by the view.
+        let next_cursor = (rows.len() == limit).then(|| rows.last().unwrap().screenshot_id);
+        let ids: Vec<_> = rows.iter().map(|row| row.screenshot_id).collect();
+        let headers = self.search_headers(&ids)?;
         let mut keys = HashMap::<String, CipherKey>::new();
         let mut lookup = db(self.conn.prepare_cached(
             "SELECT key_envelope FROM vector_access WHERE key_id=?1 AND key_envelope IS NOT NULL",
         ))?;
-        let mut output = Vec::new();
-        for raw in self.source()?.vectors(kind, cursor, limit)? {
-            if !db(self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM snapshots WHERE id=?1 AND deleted=0)",
-                [raw.screenshot_id],
-                |r| r.get::<_, bool>(0),
-            ))? {
+        let mut vectors = Vec::with_capacity(headers.len());
+        for raw in rows {
+            if !headers.contains_key(&raw.screenshot_id) {
                 continue;
             }
             let id = payload_key_id(&raw.ciphertext)?;
@@ -579,7 +602,7 @@ impl AgentRepository {
             if vector.iter().any(|v| !v.is_finite()) {
                 return Err("AGENT_INVALID_VECTOR".into());
             }
-            output.push(VectorText {
+            vectors.push(VectorText {
                 kind: raw.kind,
                 screenshot_id: raw.screenshot_id,
                 model_id: raw.model_id,
@@ -587,7 +610,11 @@ impl AgentRepository {
                 vector,
             });
         }
-        Ok(output)
+        Ok(VectorPage {
+            vectors,
+            next_cursor,
+            headers,
+        })
     }
 
     pub(crate) fn recap_vectors(

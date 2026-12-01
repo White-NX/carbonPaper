@@ -358,7 +358,7 @@ impl ArchiveReader {
         if !exists {
             return Ok(Vec::new());
         }
-        let mut stmt = storage(self.conn.prepare("SELECT s.id,e.index_kind,e.subject_key,e.model_id,e.model_revision,e.vector_f32
+        let mut stmt = storage(self.conn.prepare_cached("SELECT s.id,e.index_kind,e.subject_key,e.model_id,e.model_revision,e.vector_f32
             FROM screenshots s NOT INDEXED CROSS JOIN derived_embeddings_read e ON e.index_kind=?1
             AND e.subject_key=CASE ?1 WHEN 'clip_image' THEN s.image_hash ELSE CAST(s.id AS TEXT) END
             WHERE s.id>?2 AND s.is_deleted=0 ORDER BY s.id LIMIT ?3"))?;

@@ -406,7 +406,11 @@ fn stale_deletes_and_gaps_cannot_damage_newer_rows_or_revive_deleted_children() 
     ))
     .unwrap();
     assert!(repo.ocr(42).unwrap().is_empty());
-    assert!(repo.vector_page("clip_image", 0, 256).unwrap().is_empty());
+    assert!(repo
+        .vector_page("clip_image", 0, 256)
+        .unwrap()
+        .vectors
+        .is_empty());
     assert_eq!(
         repo.conn
             .query_row(

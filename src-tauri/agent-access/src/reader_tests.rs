@@ -7,7 +7,7 @@ use crate::{
 use carbonpaper_app_bound::protocol::AgentViewBinding;
 use serde_json::{json, Value};
 
-fn fixture() -> (tempfile::TempDir, AgentRepository, AgentViewBinding) {
+pub(crate) fn fixture() -> (tempfile::TempDir, AgentRepository, AgentViewBinding) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent-memory.db");
     let binding = AgentViewBinding {
@@ -115,6 +115,68 @@ fn visual_search_reads_existing_vectors_and_observes_source_deletion() {
     assert_eq!(after["indexed_snapshots"], 1);
     assert_eq!(after["items"][0]["screenshot_id"], 2);
     assert_eq!(after["index_status"], "partial");
+}
+
+#[test]
+fn visual_search_crosses_pages_with_no_live_projections() {
+    let (_dir, mut repo, binding) = fixture();
+    let filter = SensitiveFilterState::default();
+    for id in 1..=258 {
+        let access = crate::test_source::vector(
+            &binding,
+            VectorText {
+                kind: "clip_image".into(),
+                screenshot_id: id,
+                model_id: "fixture".into(),
+                model_revision: "fixture".into(),
+                vector: if id == 258 {
+                    vec![1.0, 0.0]
+                } else {
+                    vec![0.0, 1.0]
+                },
+            },
+        );
+        if id == 258 {
+            put(&mut repo, &binding, 1, access);
+        }
+    }
+    put(
+        &mut repo,
+        &binding,
+        2,
+        snapshot(258, 258_000, "source notes"),
+    );
+    let search = |repo: &AgentRepository| {
+        dispatcher::call(
+            repo,
+            &filter,
+            "search_nl",
+            json!({"query":"source notes"}),
+            Some(("fixture", "fixture", &[1.0, 0.0])),
+        )
+        .unwrap()
+    };
+    let from_empty_first_page = search(&repo);
+    assert_eq!(from_empty_first_page["index_status"], "ready");
+    assert_eq!(from_empty_first_page["items"][0]["screenshot_id"], 258);
+
+    put(&mut repo, &binding, 3, snapshot(1, 1000, "source notes"));
+    let deleted: Vec<_> = (2i64..=257)
+        .map(|id| ExportEvent {
+            dataset_id: binding.dataset_id.clone(),
+            generation: binding.generation.clone(),
+            revision: id + 2,
+            change: TextChange::Delete {
+                kind: "snapshot".into(),
+                key: id.to_string(),
+            },
+        })
+        .collect();
+    repo.apply_batch(&deleted).unwrap();
+    let from_empty_middle_page = search(&repo);
+    assert_eq!(from_empty_middle_page["index_status"], "ready");
+    assert_eq!(from_empty_middle_page["indexed_snapshots"], 2);
+    assert_eq!(from_empty_middle_page["items"][0]["screenshot_id"], 258);
 }
 
 #[test]
@@ -554,4 +616,16 @@ fn recap_search_visits_late_activities_applies_corrections_and_tracks_semantic_c
     assert_eq!(sem["semantic_status"], "partial");
     assert_eq!(sem["execution"]["semantic_executed"], true);
     assert!(dispatcher::call(&repo,&filter,"search_recaps",json!({"query":"uniquely late","mode":"keyword","ranking_revision":late["ranking_revision"]}),None).unwrap_err().starts_with("RECAP_SEARCH_RESULTS_CHANGED"));
+    crate::test_source::connection(&binding)
+        .execute("DELETE FROM recap_payloads WHERE kind='search'", [])
+        .unwrap();
+    let keyword = call(
+        &repo,
+        &filter,
+        "search_recaps",
+        json!({"query":"uniquely late","mode":"keyword","start_date":date,"end_date":date}),
+    );
+    assert_eq!(keyword["total"], 1);
+    assert!(keyword["coverage"].is_null());
+    assert_eq!(keyword["index_progress"]["total_known"], false);
 }

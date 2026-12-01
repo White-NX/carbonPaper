@@ -12,7 +12,7 @@ use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 const DICT_KEY_MATERIAL: &[u8] = b"CarbonPaper-SensitiveDict-v1";
 
@@ -71,7 +71,7 @@ impl FilterMode {
 }
 
 /// Configuration for sensitive words and personal information in MCP responses.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SensitiveFilterConfig {
     pub enabled: bool,
     pub categories: HashMap<String, bool>,
@@ -203,7 +203,7 @@ impl Findings {
 pub struct SensitiveFilterState {
     config: RwLock<SensitiveFilterConfig>,
     /// Per-category word lists, populated once via load_dicts()
-    word_lists: RwLock<HashMap<String, Vec<String>>>,
+    word_lists: Arc<RwLock<HashMap<String, Vec<String>>>>,
     /// Active composite automaton (rebuilt when categories toggle)
     active_automaton: RwLock<Option<AhoCorasick>>,
     /// Derived from the configuration so each check avoids parsing names.
@@ -216,7 +216,7 @@ impl Default for SensitiveFilterState {
         let pii = config.pii_settings();
         Self {
             config: RwLock::new(config),
-            word_lists: RwLock::new(HashMap::new()),
+            word_lists: Arc::default(),
             active_automaton: RwLock::new(None),
             pii: RwLock::new(pii),
         }
@@ -436,6 +436,20 @@ impl SensitiveFilterState {
     /// Get the current configuration.
     pub fn get_config(&self) -> SensitiveFilterConfig {
         self.config.read().unwrap().clone()
+    }
+
+    /// Give an unattended request its own policy while sharing loaded dictionaries.
+    #[allow(dead_code)] // Used by the isolated Reader.
+    pub fn with_config(&self, config: SensitiveFilterConfig) -> Self {
+        let pii = config.pii_settings();
+        let state = Self {
+            config: RwLock::new(config),
+            word_lists: self.word_lists.clone(),
+            active_automaton: RwLock::new(None),
+            pii: RwLock::new(pii),
+        };
+        state.rebuild_automaton(&state.config.read().unwrap());
+        state
     }
 
     /// Rebuild the composite Aho-Corasick automaton from enabled categories.

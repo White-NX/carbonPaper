@@ -63,3 +63,9 @@ CLAUDE.md
 *.key
 *.key.pub
 *.dict
+*.pem
+*.p12
+*.pfx
+*.age
+*age-key.txt
+

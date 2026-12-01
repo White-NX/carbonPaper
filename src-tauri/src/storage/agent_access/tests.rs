@@ -604,7 +604,11 @@ fn vector_packing_coalesces_a_locked_domain_grant_and_fences_deletion() {
     }
     storage.sync_agent_access().unwrap();
     assert_eq!(
-        view(&storage).vector_page("clip_image", 0, 10).unwrap()[0].vector,
+        view(&storage)
+            .vector_page("clip_image", 0, 10)
+            .unwrap()
+            .vectors[0]
+            .vector,
         [1.0]
     );
     {
@@ -634,6 +638,7 @@ fn vector_packing_coalesces_a_locked_domain_grant_and_fences_deletion() {
     assert!(view(&storage)
         .vector_page("clip_image", 0, 10)
         .unwrap()
+        .vectors
         .is_empty());
 }
 

@@ -2,17 +2,58 @@
 use crate::ml_protocol::{
     MlRequest, MlResponse, MlSemanticModel, MAX_ML_HEADER_BYTES, ML_PROTOCOL_VERSION,
 };
-use std::{path::PathBuf, process::Stdio};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Mutex;
 
-#[derive(Clone)]
 pub struct QueryModels {
-    pub runtime_root: PathBuf,
-    pub models_root: PathBuf,
-    pub onnx_models_root: PathBuf,
-    pub available: bool,
+    runtime_root: PathBuf,
+    models_root: PathBuf,
+    onnx_models_root: PathBuf,
+    available: bool,
+    worker: Mutex<Option<QueryWorker>>,
 }
+
+struct QueryWorker {
+    _child: Child,
+    input: ChildStdin,
+    output: ChildStdout,
+    next_request_id: u64,
+    last_used: Instant,
+}
+
 impl QueryModels {
+    pub fn new(
+        runtime_root: PathBuf,
+        models_root: PathBuf,
+        onnx_models_root: PathBuf,
+        available: bool,
+    ) -> Self {
+        Self {
+            runtime_root,
+            models_root,
+            onnx_models_root,
+            available,
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn evict_idle(&self, idle: Duration) {
+        if let Ok(mut worker) = self.worker.try_lock() {
+            if worker
+                .as_ref()
+                .is_some_and(|w| w.last_used.elapsed() >= idle)
+            {
+                *worker = None;
+            }
+        }
+    }
+
     pub async fn embed_clip(&self, text: String) -> Result<(String, String, Vec<f32>), String> {
         self.embed(MlSemanticModel::ChineseClip, text).await
     }
@@ -32,6 +73,35 @@ impl QueryModels {
         if !self.available {
             return Err("AGENT_INDEX_UNAVAILABLE: Query runtime is unavailable".into());
         }
+        let vector = tokio::time::timeout(Duration::from_secs(75), self.query(model, &text))
+            .await
+            .map_err(|_| "AGENT_INDEX_UNAVAILABLE: Query timed out")??
+            .ok_or("AGENT_INDEX_UNAVAILABLE: Query model is unavailable")?;
+        let descriptor = crate::semantic_models::descriptor(model);
+        Ok((
+            descriptor.model_id.into(),
+            descriptor.revision.into(),
+            vector,
+        ))
+    }
+
+    async fn query(&self, model: MlSemanticModel, text: &str) -> Result<Option<Vec<f32>>, String> {
+        let mut slot = self.worker.lock().await;
+        // The local worker owns a request in flight. Cancellation drops it
+        // rather than leaving an unread response for the next request.
+        if let Some(mut worker) = slot.take() {
+            if let Ok(response) = worker.embed(model, text).await {
+                *slot = Some(worker);
+                return Ok(response);
+            }
+        }
+        let mut worker = self.start_worker().await?;
+        let response = worker.embed(model, text).await?;
+        *slot = Some(worker);
+        Ok(response)
+    }
+
+    async fn start_worker(&self) -> Result<QueryWorker, String> {
         let mut command =
             tokio::process::Command::new(self.runtime_root.join("carbonpaper-semantic-worker.exe"));
         command
@@ -50,50 +120,59 @@ impl QueryModels {
         let mut child = command
             .spawn()
             .map_err(|_| "AGENT_INDEX_UNAVAILABLE: Query runtime is unavailable")?;
-        let mut input = child.stdin.take().ok_or("AGENT_INDEX_UNAVAILABLE")?;
+        let input = child.stdin.take().ok_or("AGENT_INDEX_UNAVAILABLE")?;
         let mut output = child.stdout.take().ok_or("AGENT_INDEX_UNAVAILABLE")?;
-        let work = async {
-            match read(&mut output).await? {
-                MlResponse::SemanticReady {
-                    protocol_version, ..
-                } if protocol_version == ML_PROTOCOL_VERSION => {}
-                _ => return Err("AGENT_INDEX_UNAVAILABLE: Query runtime version mismatch".into()),
-            }
-            let request = MlRequest::EmbedText {
-                request_id: 1,
-                timeout_ms: 60000,
-                model,
-                texts: vec![text],
-            };
-            let mut bytes = Vec::new();
-            crate::ml_protocol::write_request(&mut bytes, &request, &[])
-                .map_err(|_| "AGENT_INDEX_UNAVAILABLE")?;
-            input
-                .write_all(&bytes)
-                .await
-                .map_err(|_| "AGENT_INDEX_UNAVAILABLE")?;
-            match read(&mut output).await? {
-                MlResponse::EmbeddingComplete {
-                    model: returned_model,
-                    mut vectors,
-                    ..
-                } if returned_model == model && vectors.len() == 1 => {
-                    let descriptor = crate::semantic_models::descriptor(model);
-                    Ok((
-                        descriptor.model_id.into(),
-                        descriptor.revision.into(),
-                        vectors.remove(0),
-                    ))
-                }
-                _ => Err("AGENT_INDEX_UNAVAILABLE: Query model is unavailable".into()),
-            }
+        match read(&mut output).await? {
+            MlResponse::SemanticReady {
+                protocol_version, ..
+            } if protocol_version == ML_PROTOCOL_VERSION => {}
+            _ => return Err("AGENT_INDEX_UNAVAILABLE: Query runtime version mismatch".into()),
+        }
+        Ok(QueryWorker {
+            _child: child,
+            input,
+            output,
+            next_request_id: 1,
+            last_used: Instant::now(),
+        })
+    }
+}
+
+impl QueryWorker {
+    async fn embed(
+        &mut self,
+        model: MlSemanticModel,
+        text: &str,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        let request = MlRequest::EmbedText {
+            request_id,
+            timeout_ms: 60000,
+            model,
+            texts: vec![text.to_owned()],
         };
-        let result = tokio::time::timeout(std::time::Duration::from_secs(75), work)
+        let mut bytes = Vec::new();
+        crate::ml_protocol::write_request(&mut bytes, &request, &[])
+            .map_err(|_| "AGENT_INDEX_UNAVAILABLE")?;
+        self.input
+            .write_all(&bytes)
             .await
-            .map_err(|_| "AGENT_INDEX_UNAVAILABLE: Query timed out")?;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        result
+            .map_err(|_| "AGENT_INDEX_UNAVAILABLE")?;
+        let response = read(&mut self.output).await?;
+        self.last_used = Instant::now();
+        match response {
+            MlResponse::EmbeddingComplete {
+                request_id: id,
+                model: returned_model,
+                mut vectors,
+                ..
+            } if id == request_id && returned_model == model && vectors.len() == 1 => {
+                Ok(vectors.pop())
+            }
+            MlResponse::Error { request_id: id, .. } if id == request_id => Ok(None),
+            _ => Err("AGENT_INDEX_UNAVAILABLE: Query runtime returned an invalid response".into()),
+        }
     }
 }
 async fn read(output: &mut tokio::process::ChildStdout) -> Result<MlResponse, String> {

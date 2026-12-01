@@ -140,9 +140,7 @@ pub fn call(
         return Err("READ_ONLY_GRANT: Unattended credentials authorize text reads only".into());
     }
     mcp_contract::validate_arguments(name, &args)?;
-    if repo.has_gaps()? {
-        return Err("AGENT_SYNC_INCOMPLETE: Unlock CarbonPaper to repair the text view".into());
-    }
+    repo.require_complete()?;
     let mode = filter.mode();
     match name {
         "get_snapshots_by_time_range" => {
@@ -187,22 +185,16 @@ pub fn call(
             let mut cursor = 0;
             let total = repo.snapshot_count()?;
             loop {
-                let vectors = repo.vector_page("clip_image", cursor, 256)?;
-                let Some(last) = vectors.last() else {
-                    break;
-                };
-                cursor = last.screenshot_id;
-                let ids: Vec<_> = vectors.iter().map(|v| v.screenshot_id).collect();
-                let headers = repo.search_headers(&ids)?;
-                for v in vectors {
-                    if v.model_id != model
-                        || v.model_revision != revision
-                        || cosine(query, &v.vector).is_none()
-                    {
+                let batch = repo.vector_page("clip_image", cursor, 256)?;
+                for v in batch.vectors {
+                    if v.model_id != model || v.model_revision != revision {
                         continue;
                     }
+                    let Some(score) = cosine(query, &v.vector) else {
+                        continue;
+                    };
                     indexed += 1;
-                    let Some(header) = headers.get(&v.screenshot_id) else {
+                    let Some(header) = batch.headers.get(&v.screenshot_id) else {
                         continue;
                     };
                     if !range.contains(header.captured_at_ms)
@@ -214,15 +206,17 @@ pub fn call(
                     {
                         continue;
                     }
-                    if let Some(score) = cosine(query, &v.vector) {
-                        scores.insert(crate::ranking::Hit {
-                            score: f64::from(score),
-                            secondary: Some(v.screenshot_id),
-                            row: v.screenshot_id,
-                            screenshot: v.screenshot_id,
-                        });
-                    }
+                    scores.insert(crate::ranking::Hit {
+                        score: f64::from(score),
+                        secondary: Some(v.screenshot_id),
+                        row: v.screenshot_id,
+                        screenshot: v.screenshot_id,
+                    });
                 }
+                let Some(next_cursor) = batch.next_cursor else {
+                    break;
+                };
+                cursor = next_cursor;
             }
             if indexed == 0 {
                 return Err(

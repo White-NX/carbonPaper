@@ -14,7 +14,10 @@ use crate::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Instant,
+};
 
 fn validate_dates(args: &Value) -> Result<(), String> {
     for key in ["date", "start_date", "end_date"] {
@@ -35,33 +38,56 @@ fn validate_dates(args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn activity(
-    repo: &AgentRepository,
-    filter: &SensitiveFilterState,
-    a: &ActivityText,
-    batch: &RecapContent,
-) -> Result<Option<Value>, String> {
-    if a.sources.is_empty() {
-        return Ok(None);
-    }
-    for source in &a.sources {
-        if repo.snapshot(source.screenshot_id)?.is_none() {
-            return Ok(None);
-        }
-    }
-    let mut known = HashSet::new();
-    let mut exportable = HashSet::new();
-    for source in batch.records.iter().filter(|s| s.screenshot_id > 0) {
-        known.insert(source.screenshot_id);
-        if let Some(snapshot) = repo.snapshot(source.screenshot_id)? {
-            if clean_snapshot(snapshot, filter).is_ok()
-                && filter_identity(filter, filter.mode(), &source.process_name).is_ok()
-                && filter_identity(filter, filter.mode(), &source.window_title).is_ok()
-            {
-                exportable.insert(source.screenshot_id);
+struct BatchMembers {
+    known: HashSet<i64>,
+    exportable: HashSet<i64>,
+}
+
+impl BatchMembers {
+    fn load(
+        repo: &AgentRepository,
+        filter: &SensitiveFilterState,
+        records: &[SourceText],
+    ) -> Result<Self, String> {
+        let known: HashSet<_> = records
+            .iter()
+            .map(|s| s.screenshot_id)
+            .filter(|id| *id > 0)
+            .collect();
+        let ids: Vec<_> = known.iter().copied().collect();
+        let mut clean = HashSet::new();
+        for ids in ids.chunks(256) {
+            let snapshots = repo.snapshots_where(
+                "AND s.id IN (SELECT value FROM json_each(?1))",
+                [serde_json::to_string(ids).map_err(|_| "AGENT_INVALID_IDS")?],
+            )?;
+            for snapshot in snapshots {
+                let id = snapshot.screenshot_id;
+                if clean_snapshot(snapshot, filter).is_ok() {
+                    clean.insert(id);
+                }
             }
         }
+        let mode = filter.mode();
+        let exportable = records
+            .iter()
+            .filter(|s| {
+                clean.contains(&s.screenshot_id)
+                    && filter_identity(filter, mode, &s.process_name).is_ok()
+                    && filter_identity(filter, mode, &s.window_title).is_ok()
+            })
+            .map(|s| s.screenshot_id)
+            .collect();
+        Ok(Self { known, exportable })
     }
+}
+
+fn activity(
+    filter: &SensitiveFilterState,
+    a: &ActivityText,
+    batch_start_ms: i64,
+    batch_members: &BatchMembers,
+) -> Option<Value> {
     let clean = (|| -> Result<Value, Rejected> {
         let title = filter_identity(filter, filter.mode(), &a.task_title)?;
         let text = filter_joined_text(filter, filter.mode(), &a.text)?;
@@ -91,17 +117,17 @@ fn activity(
             .copied()
             .filter(|id| {
                 *id > 0
-                    && (exportable.contains(id) || a.sources.iter().any(|s| s.screenshot_id == *id))
+                    && (batch_members.exportable.contains(id)
+                        || a.sources.iter().any(|s| s.screenshot_id == *id))
             })
             .collect();
         let membership = if recorded.is_empty() {
             "unavailable"
         } else if members.len() == recorded.len() {
             "complete"
-        } else if recorded
-            .iter()
-            .any(|id| !known.contains(id) && !a.sources.iter().any(|s| s.screenshot_id == *id))
-        {
+        } else if recorded.iter().any(|id| {
+            !batch_members.known.contains(id) && !a.sources.iter().any(|s| s.screenshot_id == *id)
+        }) {
             "incomplete"
         } else {
             "filtered"
@@ -110,21 +136,19 @@ fn activity(
             json!({"activity_id":a.id,"task_id":a.task_id,"task_title":title,"text":text,"details":details,
             "start_ms":a.start_ms,"end_ms":a.end_ms,"time_semantics":"evidence_observation_span",
             "observation_kind":if a.start_ms==a.end_ms{"instant"}else{"span"},"span_ms":a.end_ms.saturating_sub(a.start_ms).max(0),
-            "member_ids":members,"membership_status":membership,"batch_start_ms":batch.start_ms,"sources":sources}),
+            "member_ids":members,"membership_status":membership,"batch_start_ms":batch_start_ms,"sources":sources}),
         )
     })();
-    Ok(clean.ok())
+    clean.ok()
 }
 
 fn load_day(
     repo: &AgentRepository,
     filter: &SensitiveFilterState,
-    date: &str,
+    calendar: &CalendarText,
     period: Option<i64>,
 ) -> Result<Value, String> {
-    let calendar = repo
-        .get::<CalendarText>("calendar", date)?
-        .ok_or("RECAP_NOT_FOUND: No prepared recap for this date")?;
+    let date = &calendar.date;
     let parts: Vec<RecapText> = query_page(
         repo,
         "SELECT body FROM records WHERE kind='recap' AND date=?1 AND body IS NOT NULL ORDER BY key",
@@ -162,11 +186,34 @@ fn load_day(
             .find(|p| Some(p.key.as_str()) == key)
             .and_then(|p| filter_joined_text(filter, filter.mode(), &p.content.overview).ok());
         periods.push(json!({"start_ms":batch.start_ms,"end_ms":batch.end_ms,"status":batch.status,"overview":overview}));
-        for a in &batch.activities {
-            if let Some(value) = activity(repo, filter, a, batch)? {
-                items.push(value);
-            }
+        let mut source_ids: Vec<_> = batch
+            .activities
+            .iter()
+            .flat_map(|a| &a.sources)
+            .map(|source| source.screenshot_id)
+            .collect();
+        source_ids.sort_unstable();
+        source_ids.dedup();
+        if source_ids.is_empty() {
+            continue;
         }
+        let sources = repo.search_headers(&source_ids)?;
+        let mut activities = batch
+            .activities
+            .iter()
+            .filter(|a| {
+                !a.sources.is_empty()
+                    && a.sources
+                        .iter()
+                        .all(|s| sources.contains_key(&s.screenshot_id))
+            })
+            .peekable();
+        if activities.peek().is_none() {
+            continue;
+        }
+        let batch_members = BatchMembers::load(repo, filter, &batch.records)?;
+        items
+            .extend(activities.filter_map(|a| activity(filter, a, batch.start_ms, &batch_members)));
     }
     items.sort_by(|a, b| {
         a["start_ms"]
@@ -184,12 +231,11 @@ pub(crate) fn day(
 ) -> Result<Value, String> {
     validate_dates(args)?;
     let page = Page::parse(args, 10, 50)?;
-    let mut result = load_day(
-        repo,
-        filter,
-        args["date"].as_str().ok_or("RECAP_INVALID_DATE")?,
-        args["batch_start_ms"].as_i64(),
-    )?;
+    let date = args["date"].as_str().ok_or("RECAP_INVALID_DATE")?;
+    let calendar = repo
+        .get::<CalendarText>("calendar", date)?
+        .ok_or("RECAP_NOT_FOUND: No prepared recap for this date")?;
+    let mut result = load_day(repo, filter, &calendar, args["batch_start_ms"].as_i64())?;
     page.complete_field(&mut result, "items");
     Ok(result)
 }
@@ -254,23 +300,101 @@ pub(crate) fn search(
     args: &Value,
     query_vector: Option<(&str, &str, &[f32])>,
 ) -> Result<Value, String> {
-    let started = std::time::Instant::now();
-    validate_dates(args)?;
-    let page = Page::parse(args, 20, 50)?;
-    let query = args["query"].as_str().unwrap().trim();
-    if query.is_empty() {
-        return Err(mcp_contract::invalid_argument("query must not be empty"));
+    let started = Instant::now();
+    let scope = CorpusScope::for_search(args)?;
+    let corpus = load_corpus(repo, filter, &scope)?;
+    search_corpus(&corpus, args, query_vector, started)
+}
+
+pub(crate) enum CorpusScope {
+    All,
+    Keyword {
+        start: Option<String>,
+        end: Option<String>,
+    },
+}
+
+impl CorpusScope {
+    pub(crate) fn for_search(args: &Value) -> Result<Self, String> {
+        validate_dates(args)?;
+        if args["query"].as_str().unwrap().trim().is_empty() {
+            return Err(mcp_contract::invalid_argument("query must not be empty"));
+        }
+        Ok(if args["mode"] == "keyword" {
+            Self::Keyword {
+                start: args["start_date"].as_str().map(str::to_owned),
+                end: args["end_date"].as_str().map(str::to_owned),
+            }
+        } else {
+            Self::All
+        })
     }
-    let mode = args["mode"].as_str().unwrap_or("hybrid");
-    let details = args["include_details"].as_bool().unwrap_or(true);
-    let processes: Vec<String> =
-        serde_json::from_value(args["process_names"].clone()).unwrap_or_default();
+
+    pub(crate) fn covers(&self, requested: &Self) -> bool {
+        match (self, requested) {
+            (Self::All, _) => true,
+            (
+                Self::Keyword { start, end },
+                Self::Keyword {
+                    start: from,
+                    end: to,
+                },
+            ) => {
+                start
+                    .as_ref()
+                    .is_none_or(|start| from.as_ref().is_some_and(|from| from >= start))
+                    && end
+                        .as_ref()
+                        .is_none_or(|end| to.as_ref().is_some_and(|to| to <= end))
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(crate) struct Corpus {
+    revision: String,
+    documents: Vec<Document>,
+    calendars: BTreeMap<String, Value>,
+    vectors: HashMap<String, Vec<f32>>,
+    global_coverage: Value,
+}
+
+impl Corpus {
+    pub(crate) fn has_indexed_chunks(&self) -> bool {
+        self.global_coverage["indexed_chunks"].as_u64().unwrap_or(0) > 0
+    }
+}
+
+pub(crate) fn load_corpus(
+    repo: &AgentRepository,
+    filter: &SensitiveFilterState,
+    scope: &CorpusScope,
+) -> Result<Corpus, String> {
+    let calendars_in_scope: Vec<CalendarText> = match scope {
+        CorpusScope::All => repo.all("calendar")?,
+        CorpusScope::Keyword { start, end } => {
+            let mut sql =
+                String::from("SELECT body FROM records WHERE kind='calendar' AND body IS NOT NULL");
+            let mut bounds = Vec::new();
+            if let Some(start) = start {
+                sql.push_str(" AND key>=?");
+                bounds.push(start);
+            }
+            if let Some(end) = end {
+                sql.push_str(" AND key<=?");
+                bounds.push(end);
+            }
+            sql.push_str(" ORDER BY key");
+            query_page(repo, &sql, rusqlite::params_from_iter(bounds))?
+        }
+    };
     let mut documents = Vec::new();
     let mut calendars = BTreeMap::new();
     let mut vectors = HashMap::new();
-    for calendar in repo.all::<CalendarText>("calendar")? {
-        let day = load_day(repo, filter, &calendar.date, None)?;
-        for mut item in day["items"].as_array().unwrap().iter().cloned() {
+    for calendar in calendars_in_scope {
+        let mut day = load_day(repo, filter, &calendar, None)?;
+        for mut item in day["items"].as_array_mut().unwrap().drain(..) {
             item["date"] = json!(calendar.date);
             let chunks = recap_text_contract::chunks(
                 item["task_title"].as_str().unwrap(),
@@ -283,27 +407,55 @@ pub(crate) fn search(
             );
             documents.push(Document { item, chunks });
         }
-        for content in repo
-            .recap_vectors(&calendar.date, calendar.source_revision)?
-            .into_iter()
-            .filter(|p| {
-                p.version == recap_text_contract::INDEX_VERSION
-                    && p.model_revision == MINILM_VECTOR_SPACE_REVISION
-            })
-        {
-            vectors.extend(content.vectors.into_iter().filter(|(key, v)| {
-                carbonpaper_app_bound::protocol::valid_id(key)
-                    && v.len() == MINILM_DIMENSIONS
-                    && cosine(v, v).is_some()
-                    && v.iter().map(|x| x * x).sum::<f32>() > 1e-12
-            }));
+        if matches!(scope, CorpusScope::All) {
+            for content in repo
+                .recap_vectors(&calendar.date, calendar.source_revision)?
+                .into_iter()
+                .filter(|p| {
+                    p.version == recap_text_contract::INDEX_VERSION
+                        && p.model_revision == MINILM_VECTOR_SPACE_REVISION
+                })
+            {
+                vectors.extend(content.vectors.into_iter().filter(|(key, v)| {
+                    carbonpaper_app_bound::protocol::valid_id(key)
+                        && v.len() == MINILM_DIMENSIONS
+                        && cosine(v, v).is_some()
+                        && v.iter().map(|x| x * x).sum::<f32>() > 1e-12
+                }));
+            }
         }
         calendars.insert(calendar.date.clone(), json!(calendar));
     }
-    let all: Vec<&Document> = documents.iter().collect();
-    let scoped: Vec<&Document> = all
+    let global_coverage = if matches!(scope, CorpusScope::All) {
+        coverage(&documents.iter().collect::<Vec<_>>(), &vectors, true)
+    } else {
+        Value::Null
+    };
+    Ok(Corpus {
+        revision: repo.revision()?,
+        documents,
+        calendars,
+        vectors,
+        global_coverage,
+    })
+}
+
+pub(crate) fn search_corpus(
+    corpus: &Corpus,
+    args: &Value,
+    query_vector: Option<(&str, &str, &[f32])>,
+    started: Instant,
+) -> Result<Value, String> {
+    let page = Page::parse(args, 20, 50)?;
+    let query = args["query"].as_str().unwrap().trim();
+    let mode = args["mode"].as_str().unwrap_or("hybrid");
+    let details = args["include_details"].as_bool().unwrap_or(true);
+    let processes: Vec<String> =
+        serde_json::from_value(args["process_names"].clone()).unwrap_or_default();
+    let vectors = &corpus.vectors;
+    let scoped: Vec<&Document> = corpus
+        .documents
         .iter()
-        .copied()
         .filter(|d| {
             in_date_scope(d.item["date"].as_str().unwrap(), args)
                 && (processes.is_empty()
@@ -312,27 +464,6 @@ pub(crate) fn search(
                             .iter()
                             .any(|p| s["process_name"].as_str().unwrap().eq_ignore_ascii_case(p))
                     }))
-        })
-        .collect();
-    let global = coverage(&all, &vectors, true);
-    let scope = coverage(&scoped, &vectors, details);
-    let mut by_date = BTreeMap::<String, Vec<&Document>>::new();
-    for d in &scoped {
-        by_date
-            .entry(d.item["date"].as_str().unwrap().into())
-            .or_default()
-            .push(d);
-    }
-    let mut missing_dates = Vec::new();
-    let dates: Vec<Value> = by_date
-        .into_iter()
-        .map(|(date, docs)| {
-            let mut c = coverage(&docs, &vectors, details);
-            if c["missing_chunks"].as_u64().unwrap() > 0 {
-                missing_dates.push(date.clone());
-            }
-            c["date"] = json!(date);
-            c
         })
         .collect();
     let keyword_executed = mode != "semantic";
@@ -369,8 +500,17 @@ pub(crate) fn search(
             && v.len() == MINILM_DIMENSIONS
             && cosine(v, v).is_some()
     });
-    let indexed = global["indexed_chunks"].as_u64().unwrap() as usize;
-    let total_chunks = global["total_chunks"].as_u64().unwrap() as usize;
+    let global = &corpus.global_coverage;
+    let indexed = if mode == "keyword" {
+        0
+    } else {
+        global["indexed_chunks"].as_u64().unwrap()
+    };
+    let total_chunks = if mode == "keyword" {
+        0
+    } else {
+        global["total_chunks"].as_u64().unwrap()
+    };
     let semantic_executed = mode != "keyword" && valid_query.is_some() && indexed > 0;
     let mut semantic = Vec::new();
     if semantic_executed {
@@ -434,7 +574,7 @@ pub(crate) fn search(
             item
         })
         .collect();
-    let revision = repo.revision()?;
+    let revision = &corpus.revision;
     let ranking_revision = hex::encode(Sha256::digest(
         format!("{revision}:{}:{mode}:{}", semantic_executed, json!(rows)).as_bytes(),
     ));
@@ -474,24 +614,45 @@ pub(crate) fn search(
     result["coverage"] = if mode == "keyword" {
         Value::Null
     } else {
-        json!({"global":global,"query_scope":scope,"dates":dates,"missing_dates":missing_dates})
+        let mut by_date = BTreeMap::<&str, Vec<&Document>>::new();
+        for d in &scoped {
+            by_date
+                .entry(d.item["date"].as_str().unwrap())
+                .or_default()
+                .push(d);
+        }
+        let mut missing_dates = Vec::new();
+        let dates: Vec<_> = by_date
+            .into_iter()
+            .map(|(date, docs)| {
+                let mut c = coverage(&docs, vectors, details);
+                if c["missing_chunks"].as_u64().unwrap() > 0 {
+                    missing_dates.push(date);
+                }
+                c["date"] = json!(date);
+                c
+            })
+            .collect();
+        json!({"global":global,"query_scope":coverage(&scoped, vectors, details),"dates":dates,"missing_dates":missing_dates})
     };
     result["execution"] = json!({"requested_mode":mode,"keyword_executed":keyword_executed,"keyword_matches":keyword.len(),"keyword_complete":true,
         "semantic_executed":semantic_executed,"semantic_matches":semantic_matches,"semantic_candidates":semantic.len(),"semantic_candidate_limit":200,
         "semantic_candidates_truncated":truncated,"fallback_reason":if mode!="keyword"&&!semantic_executed{Some(if indexed==0{"semantic_not_prepared"}else{"semantic_unavailable"})}else{None}});
     result["index_progress"] = json!({"run_id":0,"revision":0,"processed":indexed,"indexed":indexed,"total":total_chunks,"stopping":false,"running":false,
-        "total_known":true,"phase":"idle","wait_reason":null,"retry_at_ms":null,"last_progress_at_ms":null});
+        "total_known":mode!="keyword","phase":"idle","wait_reason":null,"retry_at_ms":null,"last_progress_at_ms":null});
     result["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
     result["calendars"] = Value::Object(
-        calendars
-            .into_iter()
+        corpus
+            .calendars
+            .iter()
             .filter(|(date, _)| {
                 result["items"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|i| i["date"].as_str() == Some(date))
+                    .any(|i| i["date"].as_str() == Some(date.as_str()))
             })
+            .map(|(date, calendar)| (date.clone(), calendar.clone()))
             .collect(),
     );
     Ok(result)
