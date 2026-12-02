@@ -293,6 +293,9 @@
   --ide-accent: #2563eb;
   --ide-active: #eef2f7;
   --ide-hover: #e5eaf1;
+  --ide-scrollbar-thumb: #8b929e;
+  --ide-scrollbar-thumb-hover: #6b7280;
+  --ide-scrollbar-thumb-active: #4b5563;
   --ide-error: #dc2626;
   --ide-success: #16a34a;
   --ide-warning: #b45309;
@@ -335,6 +338,9 @@
   --ide-accent: #007acc;
   --ide-active: #37373d;
   --ide-hover: #2a2d2e;
+  --ide-scrollbar-thumb: #5c5c64;
+  --ide-scrollbar-thumb-hover: #858585;
+  --ide-scrollbar-thumb-active: #a3a3a3;
   --ide-error: #f14c4c;
   --ide-success: #89d185;
   --ide-warning: #f59e0b;
@@ -388,11 +394,19 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  @apply bg-ide-active rounded-none border-2 border-ide-bg;
+  min-width: 28px;
+  min-height: 28px;
+  background-color: var(--ide-scrollbar-thumb);
+  border-radius: 0;
+  border: 2px solid var(--ide-bg);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  @apply bg-ide-muted;
+  background-color: var(--ide-scrollbar-thumb-hover);
+}
+
+::-webkit-scrollbar-thumb:active {
+  background-color: var(--ide-scrollbar-thumb-active);
 }
 
 @layer components {
