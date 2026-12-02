@@ -51,6 +51,9 @@ fn insert_results(
             .checked_add(1)
             .ok_or("OCR row ID capacity exhausted")?;
     }
+    if let Some(key) = key {
+        storage.ensure_ocr_write_key_staged(key);
+    }
     super::ocr_blocks::insert_records(conn, id, &records, key, || storage.new_ocr_write_key())?;
     Ok(())
 }

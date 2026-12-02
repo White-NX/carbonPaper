@@ -29,8 +29,16 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+const QUICK_RESTORE_TIMEOUT: Duration = Duration::from_millis(500);
+const EXPORTER_BASE_INTERVAL: Duration = Duration::from_secs(2);
+const EXPORTER_MAX_BACKOFF: Duration = Duration::from_secs(8);
+
 fn broker(request: Request) -> Result<Response, String> {
     carbonpaper_app_bound::windows::transport::call(request)
+        .map_err(|e| format!("AGENT_SERVICE_UNAVAILABLE: {e}"))
+}
+fn broker_if_running(request: Request) -> Result<Response, String> {
+    carbonpaper_app_bound::windows::transport::call_if_running(request, QUICK_RESTORE_TIMEOUT)
         .map_err(|e| format!("AGENT_SERVICE_UNAVAILABLE: {e}"))
 }
 fn sql_error(message: String) -> rusqlite::Error {
@@ -129,6 +137,17 @@ struct WriterKeys {
     outbox: Zeroizing<Vec<u8>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct PendingRestore {
+    binding: AgentViewBinding,
+    dataset: String,
+}
+
+enum RestoreOutcome {
+    Keys(AgentViewKeys),
+    Disable { retire_service: bool },
+}
+
 struct RevisionRange {
     generation: String,
     next: i64,
@@ -138,15 +157,18 @@ struct RevisionRange {
 pub(crate) struct AgentWriter {
     keys: Mutex<Option<WriterKeys>>,
     configured_binding: Mutex<Option<AgentViewBinding>>,
+    pending_restore: Mutex<Option<PendingRestore>>,
     pending: Mutex<HashMap<[u8; 32], (Instant, Vec<u8>)>>,
     pending_keys: Mutex<HashMap<[u8; 32], (Instant, Vec<u8>)>>,
     vector_keys: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
     progress: Mutex<AgentPreparationProgress>,
     pub(super) sync_lock: Mutex<()>,
+    restore_lock: Mutex<()>,
     started: AtomicBool,
     stopped: AtomicBool,
     cancelled: AtomicBool,
     configured: AtomicBool,
+    restore_pending: AtomicBool,
     reclaim_pending: AtomicBool,
     fence_batch_unsupported: AtomicBool,
     #[cfg(test)]
@@ -176,8 +198,28 @@ impl AgentWriter {
         }
         broker(request)
     }
+    fn request_if_running(&self, request: Request) -> Result<Response, String> {
+        #[cfg(test)]
+        if let Some(authority) = self
+            .authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return authority(request);
+        }
+        broker_if_running(request)
+    }
     pub(super) fn enabled(&self) -> bool {
         self.configured.load(Ordering::Acquire)
+    }
+    fn needs_key_restore(&self) -> bool {
+        self.restore_pending.load(Ordering::Acquire)
+            || self
+                .keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
     }
     pub(super) fn binding(&self) -> Option<AgentViewBinding> {
         self.configured_binding
@@ -204,6 +246,161 @@ impl AgentWriter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+    fn clear_state(&self, phase: Option<&str>) {
+        self.configured.store(false, Ordering::Release);
+        self.restore_pending.store(false, Ordering::Release);
+        // Fixed lock order: pending_restore -> configured_binding -> keys.
+        let mut pending = self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut binding = self
+            .configured_binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = None;
+        *binding = None;
+        *keys = None;
+        drop(keys);
+        drop(binding);
+        drop(pending);
+        self.clear_staging();
+        if let Some(phase) = phase {
+            self.progress_phase(phase, None);
+        }
+    }
+    fn mark_restore_pending(&self, state: &PendingRestore, reset_cancelled: bool) {
+        if reset_cancelled {
+            self.cancelled.store(false, Ordering::Release);
+        }
+        let mut pending = self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut binding = self
+            .configured_binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = Some(state.clone());
+        *binding = Some(state.binding.clone());
+        *keys = None;
+        self.restore_pending.store(true, Ordering::Release);
+        self.configured.store(true, Ordering::Release);
+        drop(keys);
+        drop(binding);
+        drop(pending);
+        self.clear_staging();
+        self.progress_phase("syncing", None);
+    }
+    fn fetch_restore_outcome(
+        &self,
+        state: &PendingRestore,
+        quick: bool,
+    ) -> Result<RestoreOutcome, String> {
+        let call = |request| {
+            if quick {
+                self.request_if_running(request)
+            } else {
+                self.request(request)
+            }
+        };
+        let Response::AgentStatus(status) = call(Request::AgentStatus {})? else {
+            return Err("AGENT_INVALID_STATUS".into());
+        };
+        if !status.enabled
+            || status.binding.as_ref() != Some(&state.binding)
+            || state.dataset != state.binding.dataset_id
+        {
+            return Ok(RestoreOutcome::Disable {
+                retire_service: status.enabled,
+            });
+        }
+        let Response::AgentKeys(keys) = call(Request::AgentWriterKeys {
+            generation: state.binding.generation.clone(),
+        })?
+        else {
+            return Err("AGENT_WRITE_KEY_UNAVAILABLE".into());
+        };
+        Ok(RestoreOutcome::Keys(keys))
+    }
+    fn install_restored_keys(
+        &self,
+        expected: &PendingRestore,
+        keys: AgentViewKeys,
+        require_pending_match: bool,
+    ) -> Result<bool, String> {
+        let outbox = keys.outbox_key.ok_or("AGENT_WRITE_KEY_UNAVAILABLE")?;
+        if keys.content_key.0.len() != 32 || outbox.0.len() != 32 {
+            return Err("AGENT_INVALID_KEY".into());
+        }
+        let mut pending = self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut binding = self
+            .configured_binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire)
+            || !self.enabled()
+            || binding.as_ref() != Some(&expected.binding)
+            || (require_pending_match && pending.as_ref() != Some(expected))
+        {
+            return Ok(false);
+        }
+        if slot.is_some() && !self.restore_pending.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        *binding = Some(keys.binding.clone());
+        *slot = Some(WriterKeys {
+            content: Zeroizing::new(keys.content_key.0.clone()),
+            outbox: Zeroizing::new(outbox.0.clone()),
+        });
+        *pending = None;
+        self.restore_pending.store(false, Ordering::Release);
+        drop(slot);
+        drop(binding);
+        drop(pending);
+        self.clear_staging();
+        self.reclaim_pending.store(true, Ordering::Release);
+        self.progress_phase("syncing", None);
+        Ok(true)
+    }
+    fn try_restore_pending_keys(&self) -> Result<(), String> {
+        if !self.restore_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Ok(_restore) = self.restore_lock.try_lock() else {
+            return Err("AGENT_SERVICE_UNAVAILABLE: agent access restoration in progress".into());
+        };
+        if !self.restore_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(state) = self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Err("AGENT_ACCESS_DISABLED".into());
+        };
+        if self.cancelled.load(Ordering::Acquire) || !self.enabled() {
+            return Err("AGENT_ACCESS_DISABLED".into());
+        }
+        match self.fetch_restore_outcome(&state, true)? {
+            RestoreOutcome::Keys(keys) => {
+                if self.install_restored_keys(&state, keys, true)? {
+                    Ok(())
+                } else {
+                    Err("AGENT_ACCESS_DISABLED".into())
+                }
+            }
+            RestoreOutcome::Disable { .. } => Err("AGENT_DATASET_MISMATCH".into()),
+        }
     }
     fn progress_phase(&self, phase: &str, error: Option<String>) {
         let mut state = self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -237,18 +434,32 @@ impl AgentWriter {
         if keys.content_key.0.len() != 32 || outbox.0.len() != 32 {
             return Err("AGENT_INVALID_KEY".into());
         }
-        *self
+        let mut pending = self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut binding = self
             .configured_binding
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(keys.binding.clone());
-        *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = Some(WriterKeys {
+            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = None;
+        *binding = Some(keys.binding.clone());
+        *slot = Some(WriterKeys {
             content: Zeroizing::new(keys.content_key.0.clone()),
             outbox: Zeroizing::new(outbox.0.clone()),
         });
+        self.restore_pending.store(false, Ordering::Release);
+        drop(slot);
+        drop(binding);
+        drop(pending);
         self.clear_staging();
         Ok(())
     }
     pub(super) fn stage_capture(&self, request: &super::SaveScreenshotRequest) -> CaptureTextGuard {
+        if self.restore_pending.load(Ordering::Acquire) {
+            let _ = self.try_restore_pending_keys();
+        }
         let value = self.enabled().then(|| SnapshotText {
             window_title: request.window_title.clone(),
             process_name: request.process_name.clone(),
@@ -276,6 +487,10 @@ impl AgentWriter {
     /// Agent-key-encrypted, bounded, short-lived copy for the SQL trigger.
     pub(super) fn stage_payload(&self, ciphertext: &[u8], plaintext: &[u8]) {
         if plaintext.len() > 8 * 1024 * 1024 {
+            return;
+        }
+        if self.restore_pending.load(Ordering::Acquire) && self.try_restore_pending_keys().is_err()
+        {
             return;
         }
         let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
@@ -330,6 +545,10 @@ impl AgentWriter {
         }
     }
     pub(super) fn stage_row_key(&self, ciphertext: &[u8], row_key: &[u8]) {
+        if self.restore_pending.load(Ordering::Acquire) && self.try_restore_pending_keys().is_err()
+        {
+            return;
+        }
         let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
         let Some(keys) = keys.as_ref() else {
             return;
@@ -343,6 +562,23 @@ impl AgentWriter {
             pending.clear();
         }
         pending.insert(Sha256::digest(ciphertext).into(), (Instant::now(), sealed));
+    }
+    pub(super) fn ensure_row_key_staged(&self, ciphertext: &[u8], row_key: &[u8]) {
+        if self.restore_pending.load(Ordering::Acquire) && self.try_restore_pending_keys().is_err()
+        {
+            return;
+        }
+        let digest: [u8; 32] = Sha256::digest(ciphertext).into();
+        {
+            let pending = self.pending_keys.lock().unwrap_or_else(|e| e.into_inner());
+            if pending
+                .get(&digest)
+                .is_some_and(|(at, _)| at.elapsed().as_secs() < 30)
+            {
+                return;
+            }
+        }
+        self.stage_row_key(ciphertext, row_key);
     }
     fn staged_row_key(&self, digest: &[u8; 32]) -> Option<Zeroizing<Vec<u8>>> {
         let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
@@ -369,6 +605,10 @@ impl AgentWriter {
         seal_access_key(&keys.content, &binding, domain, identity, digest, key)
     }
     pub(super) fn stage_vector_key(&self, key: &carbonpaper_app_bound::payload::CipherKey) {
+        if self.restore_pending.load(Ordering::Acquire) && self.try_restore_pending_keys().is_err()
+        {
+            return;
+        }
         let Some(binding) = self.binding() else {
             return;
         };
@@ -557,6 +797,9 @@ impl AgentWriter {
         change: TextChange,
         range: Option<&Mutex<Option<RevisionRange>>>,
     ) -> Result<String, String> {
+        if self.restore_pending.load(Ordering::Acquire) {
+            return Err("AGENT_SERVICE_UNAVAILABLE: agent access restoration pending".into());
+        }
         let binding = self.binding().ok_or("AGENT_ACCESS_DISABLED")?;
         let revision = self.next_revision(&binding, range)?;
         let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
@@ -628,6 +871,11 @@ impl AgentWriter {
         let vector_writer = self.clone();
         db(
             conn.create_scalar_function("cp_agent_vector_key", 1, flags, move |args| {
+                if vector_writer.restore_pending.load(Ordering::Acquire) {
+                    return Err(sql_error(
+                        "AGENT_SERVICE_UNAVAILABLE: agent access restoration pending".into(),
+                    ));
+                }
                 let id: String = args.get(0)?;
                 let staged = vector_writer
                     .vector_keys
@@ -639,6 +887,11 @@ impl AgentWriter {
         let ranges = revisions.clone();
         db(
             conn.create_scalar_function("cp_agent_revision", 0, flags, move |args| {
+                if writer.restore_pending.load(Ordering::Acquire) {
+                    return Err(sql_error(
+                        "AGENT_SERVICE_UNAVAILABLE: agent access restoration pending".into(),
+                    ));
+                }
                 let binding = writer
                     .binding()
                     .ok_or_else(|| sql_error("AGENT_ACCESS_DISABLED".into()))?;
@@ -654,6 +907,11 @@ impl AgentWriter {
         let writer = self.clone();
         db(
             conn.create_scalar_function("cp_agent_block_key", 4, flags, move |args| {
+                if writer.restore_pending.load(Ordering::Acquire) {
+                    return Err(sql_error(
+                        "AGENT_SERVICE_UNAVAILABLE: agent access restoration pending".into(),
+                    ));
+                }
                 let id: i64 = args.get(0)?;
                 let shot: i64 = args.get(1)?;
                 let tag: Vec<u8> = args.get(2)?;
@@ -677,6 +935,10 @@ impl AgentWriter {
             conn.create_scalar_function("cp_agent_emit", 4, flags, move |args| {
                 if !writer.enabled() {
                     return Ok(None::<String>);
+                }
+                let was_pending = writer.restore_pending.load(Ordering::Acquire);
+                if was_pending {
+                    writer.try_restore_pending_keys().map_err(sql_error)?;
                 }
                 let kind: String = args.get(0)?;
                 let key: String = args.get(1)?;
@@ -705,6 +967,21 @@ impl AgentWriter {
                     return Err(sql_error("AGENT_INVALID_RECORD_KIND".into()));
                 }
                 let change = live_projection(&kind, &key, &action, value).map_err(sql_error)?;
+                if was_pending
+                    && matches!(
+                        &change,
+                        TextChange::Gap { kind, .. }
+                            if matches!(
+                                kind.as_str(),
+                                "ocr" | "cluster" | "summary" | "recap" | "vector_key"
+                            )
+                    )
+                {
+                    return Err(sql_error(
+                        "AGENT_SERVICE_UNAVAILABLE: agent access staging skipped during key restoration"
+                            .into(),
+                    ));
+                }
                 // Only explicit source write transactions may retain a range.
                 // Read-only scalar calls may never invoke commit/rollback hooks
                 // and must not lend stale revisions to later writes.
@@ -1002,7 +1279,7 @@ impl StorageState {
         )?;
         install_triggers(conn)
     }
-    pub(super) fn restore_agent_access(&self, conn: &Connection) -> Result<(), String> {
+    fn read_agent_restore_state(conn: &Connection) -> Result<Option<PendingRestore>, String> {
         let binding: Option<String> = db(conn
             .query_row(
                 "SELECT binding FROM agent_access_state WHERE id=1",
@@ -1011,69 +1288,145 @@ impl StorageState {
             )
             .optional())?;
         let Some(binding) = binding else {
-            self.agent_writer.configured.store(false, Ordering::Release);
-            *self
-                .agent_writer
-                .keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .agent_writer
-                .configured_binding
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            return Ok(());
+            return Ok(None);
         };
         let binding: AgentViewBinding =
             serde_json::from_str(&binding).map_err(|_| "AGENT_INVALID_BINDING")?;
-        self.agent_writer.configured.store(true, Ordering::Release);
-        *self
-            .agent_writer
-            .configured_binding
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(binding.clone());
         let dataset: String = db(conn.query_row(
             "SELECT value FROM app_metadata WHERE key='protected_content_dataset_id'",
             [],
             |r| r.get(0),
         ))?;
-        let Response::AgentStatus(status) = self.agent_writer.request(Request::AgentStatus {})?
-        else {
-            return Err("AGENT_INVALID_STATUS".into());
+        Ok(Some(PendingRestore { binding, dataset }))
+    }
+    fn clear_agent_access_tables(conn: &Connection) -> Result<(), String> {
+        db(conn.execute_batch(
+            "DELETE FROM agent_access_state; DELETE FROM agent_outbox; DELETE FROM agent_projection_gaps;",
+        ))
+    }
+    pub(super) fn restore_agent_access(&self, conn: &Connection) -> Result<(), String> {
+        let Some(state) = Self::read_agent_restore_state(conn)? else {
+            self.agent_writer.clear_state(None);
+            return Ok(());
         };
-        if !status.enabled
-            || status.binding.as_ref() != Some(&binding)
-            || dataset != binding.dataset_id
-        {
-            self.agent_writer.request(Request::AgentDisable {})?;
-            db(conn.execute_batch("DELETE FROM agent_access_state; DELETE FROM agent_outbox;DELETE FROM agent_projection_gaps;"))?;
-            self.agent_writer.configured.store(false, Ordering::Release);
-            *self
+        self.agent_writer.mark_restore_pending(&state, true);
+        let outcome = match self.agent_writer.fetch_restore_outcome(&state, false) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.agent_writer
+                    .progress_phase("error", Some(error.clone()));
+                return Err(error);
+            }
+        };
+        match outcome {
+            RestoreOutcome::Keys(keys) => {
+                self.agent_writer
+                    .install_restored_keys(&state, keys, false)?;
+                Ok(())
+            }
+            RestoreOutcome::Disable { retire_service } => {
+                if retire_service {
+                    if let Err(error) = self.agent_writer.request(Request::AgentDisable {}) {
+                        self.agent_writer
+                            .progress_phase("error", Some(error.clone()));
+                        return Err(error);
+                    }
+                }
+                Self::clear_agent_access_tables(conn)?;
+                self.agent_writer.clear_state(Some("disabled"));
+                Ok(())
+            }
+        }
+    }
+    fn restore_agent_access_detached(&self) -> Result<(), String> {
+        let (state, generation) = {
+            let _activity = self
+                .foreground_db_activity
+                .background_read("agent_restore_read");
+            if self.agent_maintenance_pending() {
+                return Ok(());
+            }
+            let guard = self.get_connection_named("agent_restore_read")?;
+            let state = Self::read_agent_restore_state(guard.as_ref().unwrap())?;
+            (state, self.db_generation())
+        };
+        let Some(state) = state else {
+            let _activity = self
+                .foreground_db_activity
+                .background_read("agent_restore_clear");
+            if self.agent_maintenance_pending() {
+                return Ok(());
+            }
+            let _sync = self
                 .agent_writer
-                .keys
+                .sync_lock
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.agent_writer.clear_staging();
-            *self
+                .unwrap_or_else(|e| e.into_inner());
+            if self.db_generation() == generation {
+                self.agent_writer.clear_state(None);
+            }
+            return Ok(());
+        };
+        let outcome = {
+            let _restore = self
                 .agent_writer
-                .configured_binding
+                .restore_lock
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.agent_writer.progress_phase("disabled", None);
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.agent_access_enabled() || !self.agent_writer.needs_key_restore() {
+                return Ok(());
+            }
+            let outcome = self.agent_writer.fetch_restore_outcome(&state, false)?;
+            if matches!(
+                outcome,
+                RestoreOutcome::Disable {
+                    retire_service: true
+                }
+            ) {
+                if self.db_generation() != generation
+                    || self.agent_writer.cancelled.load(Ordering::Acquire)
+                    || !self.agent_access_enabled()
+                    || self.agent_binding().as_ref() != Some(&state.binding)
+                {
+                    return Ok(());
+                }
+                self.agent_writer.request(Request::AgentDisable {})?;
+            }
+            outcome
+        };
+        let _activity = self
+            .foreground_db_activity
+            .background_read("agent_restore_commit");
+        if self.agent_maintenance_pending() {
             return Ok(());
         }
-        let Response::AgentKeys(keys) = self.agent_writer.request(Request::AgentWriterKeys {
-            generation: binding.generation,
-        })?
-        else {
-            return Err("AGENT_WRITE_KEY_UNAVAILABLE".into());
-        };
-        self.agent_writer.install_keys(keys)?;
-        self.agent_writer
-            .reclaim_pending
-            .store(true, Ordering::Release);
-        self.agent_writer.progress_phase("syncing", None);
-        Ok(())
+        let _sync = self
+            .agent_writer
+            .sync_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.db_generation() != generation
+            || self.agent_writer.cancelled.load(Ordering::Acquire)
+            || !self.agent_access_enabled()
+            || self.agent_binding().as_ref() != Some(&state.binding)
+        {
+            return Ok(());
+        }
+        match outcome {
+            RestoreOutcome::Keys(keys) => {
+                self.agent_writer
+                    .install_restored_keys(&state, keys, false)?;
+                Ok(())
+            }
+            RestoreOutcome::Disable { .. } => {
+                {
+                    let guard = self.get_connection_named("agent_restore_disable")?;
+                    Self::clear_agent_access_tables(guard.as_ref().unwrap())?;
+                }
+                self.agent_writer.clear_state(Some("disabled"));
+                Ok(())
+            }
+        }
     }
     pub(crate) fn agent_access_enabled(&self) -> bool {
         self.agent_writer.enabled()
@@ -1169,18 +1522,7 @@ impl StorageState {
         })();
         if result.is_err() {
             let _ = self.agent_writer.request(Request::AgentDisable {});
-            self.agent_writer.configured.store(false, Ordering::Release);
-            *self
-                .agent_writer
-                .keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .agent_writer
-                .configured_binding
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.agent_writer.clear_staging();
+            self.agent_writer.clear_state(None);
         }
         result
     }
@@ -1197,21 +1539,9 @@ impl StorageState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let binding = self.agent_binding();
-        *self
-            .agent_writer
-            .keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.agent_writer.configured.store(false, Ordering::Release);
-        *self
-            .agent_writer
-            .configured_binding
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.agent_writer.clear_staging();
-        self.agent_writer.progress_phase("disabled", None);
+        self.agent_writer.clear_state(Some("disabled"));
         let guard = self.get_connection_named("agent_disable")?;
-        db(guard.as_ref().unwrap().execute_batch("DELETE FROM agent_access_state;DELETE FROM agent_outbox;DELETE FROM agent_projection_gaps;"))?;
+        Self::clear_agent_access_tables(guard.as_ref().unwrap())?;
         drop(guard);
         if let Some(binding) = binding {
             for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -1231,18 +1561,39 @@ impl StorageState {
         }
         let storage = self.clone();
         std::thread::spawn(move || {
+            let mut consecutive_restore_errors = 0u32;
             while !storage.agent_writer.stopped.load(Ordering::Acquire) {
+                let mut sleep_for = EXPORTER_BASE_INTERVAL;
                 if storage.agent_access_enabled() && !storage.agent_maintenance_pending() {
-                    if let Err(error) = storage.sync_agent_access() {
-                        let phase = if error.contains("AUTH_REQUIRED") {
-                            "waiting_for_unlock"
-                        } else {
-                            "error"
-                        };
-                        storage.agent_writer.progress_phase(phase, Some(error));
+                    match storage.sync_agent_access() {
+                        Ok(()) => {
+                            consecutive_restore_errors = 0;
+                        }
+                        Err(error) => {
+                            let phase = if error.contains("AUTH_REQUIRED") {
+                                consecutive_restore_errors = 0;
+                                "waiting_for_unlock"
+                            } else {
+                                if storage.agent_writer.restore_pending.load(Ordering::Acquire) {
+                                    consecutive_restore_errors =
+                                        consecutive_restore_errors.saturating_add(1);
+                                    if consecutive_restore_errors > 3 {
+                                        let shift = (consecutive_restore_errors - 3).min(2);
+                                        sleep_for = (EXPORTER_BASE_INTERVAL * (1u32 << shift))
+                                            .min(EXPORTER_MAX_BACKOFF);
+                                    }
+                                } else {
+                                    consecutive_restore_errors = 0;
+                                }
+                                "error"
+                            };
+                            storage.agent_writer.progress_phase(phase, Some(error));
+                        }
                     }
+                } else {
+                    consecutive_restore_errors = 0;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::thread::sleep(sleep_for);
             }
         });
     }
@@ -1306,6 +1657,12 @@ impl StorageState {
     }
 
     pub(crate) fn sync_agent_access(&self) -> Result<(), String> {
+        if self.agent_maintenance_pending() {
+            return Ok(());
+        }
+        if self.agent_access_enabled() && self.agent_writer.needs_key_restore() {
+            self.restore_agent_access_detached()?;
+        }
         let _activity = self.foreground_db_activity.background_read("agent_export");
         if self.agent_maintenance_pending() {
             return Ok(());
@@ -1315,16 +1672,8 @@ impl StorageState {
             .sync_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.agent_access_enabled()
-            && self
-                .agent_writer
-                .keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-        {
-            let guard = self.get_connection_named("agent_restore_keys")?;
-            self.restore_agent_access(guard.as_ref().unwrap())?;
+        if self.agent_access_enabled() && self.agent_writer.needs_key_restore() {
+            return Err("AGENT_SERVICE_UNAVAILABLE: agent access restoration pending".into());
         }
         let Some(binding) = self.agent_binding() else {
             return Ok(());
@@ -2203,6 +2552,7 @@ impl StorageState {
         if !self.agent_access_enabled() {
             return std::fs::write(path, bytes).map_err(|e| e.to_string());
         }
+        self.agent_writer.try_restore_pending_keys()?;
         let guard = self.get_connection_named("agent_privacy_policy")?;
         let change = TextChange::Put {
             record: decode_projection("privacy", privacy)?,
@@ -2229,24 +2579,9 @@ impl StorageState {
             .sync_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *self
-            .agent_writer
-            .keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.agent_writer.configured.store(false, Ordering::Release);
-        *self
-            .agent_writer
-            .configured_binding
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.agent_writer.clear_staging();
+        self.agent_writer.clear_state(Some("disabled"));
         let guard = self.get_connection_named("agent_retire_dataset")?;
-        db(guard
-            .as_ref()
-            .unwrap()
-            .execute_batch("DELETE FROM agent_access_state;DELETE FROM agent_outbox;DELETE FROM agent_projection_gaps;"))?;
-        self.agent_writer.progress_phase("disabled", None);
+        Self::clear_agent_access_tables(guard.as_ref().unwrap())?;
         Ok(())
     }
 }

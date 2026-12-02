@@ -588,6 +588,20 @@ impl ProtectedStorage {
         Ok(())
     }
 
+    pub(super) fn stage_current_vector_key(&self) {
+        let key = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .writes
+                .get("vectors")
+                .and_then(|id| state.keys.get(id))
+                .cloned()
+        };
+        if let Some(key) = key {
+            self.agent_writer.stage_vector_key(&key);
+        }
+    }
+
     pub(super) fn seal(
         &self,
         purpose: &str,

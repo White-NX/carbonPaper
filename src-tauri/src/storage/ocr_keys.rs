@@ -127,6 +127,10 @@ impl StorageState {
             Ok(wrapped)
         })
     }
+    pub(super) fn ensure_ocr_write_key_staged(&self, key: &WriteKey) {
+        self.agent_writer
+            .ensure_row_key_staged(&key.wrapped, &key.key);
+    }
 }
 
 pub(super) fn next_row_id(conn: &Connection) -> Result<i64, String> {

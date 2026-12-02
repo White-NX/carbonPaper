@@ -1303,3 +1303,259 @@ fn composite_source_pages_keep_relationships_vector_keys_and_recap_visibility() 
     }
     assert_eq!(projected.load(Ordering::Relaxed), 0);
 }
+
+fn restart_with_deferred_service(
+    directory: &tempfile::TempDir,
+    storage: &StorageState,
+    online: Arc<AtomicBool>,
+) -> StorageState {
+    let backend = storage
+        .agent_writer
+        .authority
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    let mut restarted =
+        StorageState::new(directory.path().into(), storage.credential_state.clone());
+    restarted.replace_processing_stage_for_tests(
+        crate::processing_stage::ProcessingStaging::with_test_broker(Arc::new(OfflineProcessing)),
+    );
+    *restarted.agent_writer.authority.lock().unwrap() = Some(Arc::new(move |request| {
+        if !online.load(Ordering::Acquire) {
+            return Err("AGENT_SERVICE_UNAVAILABLE: service starting".into());
+        }
+        backend(request)
+    }));
+    restarted.initialize().unwrap();
+    restarted
+}
+
+#[test]
+fn deferred_startup_restore_blocks_gap_degradation_and_recovers_locked_writes_without_unlock() {
+    let (directory, storage, authority) = fixture();
+    seed_history(&storage);
+    storage.begin_agent_access().unwrap();
+    storage.sync_agent_access().unwrap();
+    storage.credential_state.invalidate_session();
+    storage.credential_state.clear_all_cached_keys();
+
+    let online = Arc::new(AtomicBool::new(false));
+    let restarted = restart_with_deferred_service(&directory, &storage, online.clone());
+    assert!(restarted.agent_access_enabled());
+    assert!(restarted
+        .agent_writer
+        .restore_pending
+        .load(Ordering::Acquire));
+    assert_eq!(restarted.agent_preparation().phase, "error");
+
+    let request = super::super::SaveScreenshotRequest {
+        image_data: base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"synthetic deferred capture",
+        ),
+        image_hash: "deferred-recovery".into(),
+        width: 1,
+        height: 1,
+        window_title: Some("recovered window".into()),
+        process_name: Some("editor.exe".into()),
+        metadata: None,
+        ocr_results: Some(vec![super::super::OcrResultInput {
+            text: "recovered OCR".into(),
+            text_layout: None,
+            confidence: 1.0,
+            box_coords: vec![
+                vec![0.0, 0.0],
+                vec![1.0, 0.0],
+                vec![1.0, 1.0],
+                vec![0.0, 1.0],
+            ],
+        }]),
+        source: None,
+        page_url: None,
+        page_icon: None,
+        visible_links: None,
+    };
+
+    // While the service is still down, writes must fail closed without creating
+    // unlock-requiring projection gaps.
+    assert!(restarted.save_screenshot(&request).is_err());
+    {
+        let guard = restarted
+            .get_connection_named("agent_test_offline_update")
+            .unwrap();
+        let conn = guard.as_ref().unwrap();
+        assert!(conn
+            .execute("UPDATE screenshots SET category='offline' WHERE id=42", [])
+            .is_err());
+        let (gaps, outbox): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM agent_projection_gaps), (SELECT COUNT(*) FROM agent_outbox)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((gaps, outbox), (0, 0));
+    }
+    assert!(restarted.sync_agent_access().is_err());
+
+    // Once the service comes up, a locked capture arriving before sync_agent_access
+    // restores keys on demand, stages OCR block keys, and avoids any gap.
+    online.store(true, Ordering::Release);
+    let captured = restarted
+        .save_screenshot(&request)
+        .unwrap()
+        .screenshot_id
+        .unwrap();
+    assert!(!restarted
+        .agent_writer
+        .restore_pending
+        .load(Ordering::Acquire));
+    {
+        let guard = restarted
+            .get_connection_named("agent_test_recovered_queue")
+            .unwrap();
+        let conn = guard.as_ref().unwrap();
+        let unrepairable_gaps: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_projection_gaps WHERE operation='gap' OR (kind='ocr_block' AND grant_envelope IS NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unrepairable_gaps, 0);
+    }
+
+    restarted.sync_agent_access().unwrap();
+    assert!(!restarted.is_session_valid());
+    assert_eq!(authority.lock().unwrap().phase, "ready");
+    assert_eq!(restarted.agent_preparation().phase, "ready");
+    assert!(!view(&restarted).has_gaps().unwrap());
+    assert_eq!(
+        view(&restarted)
+            .snapshot(captured)
+            .unwrap()
+            .unwrap()
+            .window_title
+            .as_deref(),
+        Some("recovered window")
+    );
+    assert_eq!(
+        view(&restarted).ocr(captured).unwrap()[0].text,
+        "recovered OCR"
+    );
+
+    // Also verify a direct SQL SnapshotState write (without pre-SQL staging)
+    // arriving first after service recovery restores keys on demand.
+    let online_direct = Arc::new(AtomicBool::new(false));
+    let restarted_direct =
+        restart_with_deferred_service(&directory, &storage, online_direct.clone());
+    assert!(restarted_direct
+        .agent_writer
+        .restore_pending
+        .load(Ordering::Acquire));
+    online_direct.store(true, Ordering::Release);
+    {
+        let guard = restarted_direct
+            .get_connection_named("agent_test_direct_recover")
+            .unwrap();
+        guard
+            .as_ref()
+            .unwrap()
+            .execute(
+                "UPDATE screenshots SET category='direct-recovered' WHERE id=42",
+                [],
+            )
+            .unwrap();
+    }
+    restarted_direct.sync_agent_access().unwrap();
+    assert!(!restarted_direct.is_session_valid());
+    assert_eq!(authority.lock().unwrap().phase, "ready");
+    assert_eq!(restarted_direct.agent_preparation().phase, "ready");
+    assert!(!view(&restarted_direct).has_gaps().unwrap());
+    assert_eq!(
+        view(&restarted_direct)
+            .snapshot(42)
+            .unwrap()
+            .unwrap()
+            .category
+            .as_deref(),
+        Some("direct-recovered")
+    );
+}
+
+#[test]
+fn sync_agent_access_key_restore_does_not_hold_primary_db_mutex_during_service_ipc() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let (directory, storage, authority) = fixture();
+    seed_history(&storage);
+    storage.begin_agent_access().unwrap();
+    storage.sync_agent_access().unwrap();
+    storage.credential_state.invalidate_session();
+    storage.credential_state.clear_all_cached_keys();
+
+    let online = Arc::new(AtomicBool::new(false));
+    let restarted = Arc::new(restart_with_deferred_service(
+        &directory,
+        &storage,
+        online.clone(),
+    ));
+    let backend = storage
+        .agent_writer
+        .authority
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    let (ipc_entered_tx, ipc_entered_rx) = mpsc::channel();
+    let (ipc_release_tx, ipc_release_rx) = mpsc::channel();
+    let ipc_entered = Mutex::new(Some(ipc_entered_tx));
+    let ipc_release = Mutex::new(Some(ipc_release_rx));
+    *restarted.agent_writer.authority.lock().unwrap() = Some(Arc::new(move |request| {
+        if matches!(request, Request::AgentStatus {}) {
+            if let Some(tx) = ipc_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = ipc_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+        backend(request)
+    }));
+
+    let sync_storage = restarted.clone();
+    let worker = thread::spawn(move || sync_storage.sync_agent_access());
+    ipc_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sync_agent_access should enter AgentStatus IPC");
+
+    // Primary database mutex and foreground activity gate must both remain free
+    // while restoration IPC waits on the service.
+    {
+        let guard = restarted
+            .try_get_connection_named("agent_test_concurrent_db")
+            .unwrap()
+            .expect("primary database mutex must not be held during restore IPC");
+        let count: i64 = guard
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM screenshots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+    let maintenance_probe = restarted
+        .foreground_db_activity
+        .try_write("agent_test_concurrent_maintenance")
+        .expect("activity gate must not block maintenance during restore IPC");
+    drop(maintenance_probe);
+
+    // Concurrent on-demand restoration probe must fail fast instead of blocking.
+    assert!(restarted.agent_writer.try_restore_pending_keys().is_err());
+
+    let _ = ipc_release_tx.send(());
+    worker.join().unwrap().unwrap();
+    assert_eq!(authority.lock().unwrap().phase, "ready");
+    assert_eq!(restarted.agent_preparation().phase, "ready");
+    assert!(!view(&restarted).has_gaps().unwrap());
+}

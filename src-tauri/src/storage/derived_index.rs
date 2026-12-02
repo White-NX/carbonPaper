@@ -753,6 +753,7 @@ impl StorageState {
             .map_err(|_| "Derived embedding dimensions exceed SQLite range".to_string())?;
         let mut guard = self.get_connection_named("commit_derived_embedding")?;
         let conn = guard.as_mut().ok_or("Database not initialized")?;
+        self.protected.stage_current_vector_key();
         if let Some(execution) = context.execution {
             execution.check()?;
         }

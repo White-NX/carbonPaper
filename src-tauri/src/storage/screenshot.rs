@@ -793,6 +793,9 @@ impl StorageState {
                         .ok_or("OCR row ID capacity exhausted")?;
                 }
             }
+            if let Some(key) = ocr_key.as_ref() {
+                self.ensure_ocr_write_key_staged(key);
+            }
             super::ocr_blocks::insert_records(
                 conn,
                 screenshot_id,
@@ -1118,6 +1121,9 @@ impl StorageState {
                     .ok_or("OCR row ID capacity exhausted")?;
             }
             let te0 = std::time::Instant::now();
+            if let Some(key) = ocr_key.as_ref() {
+                self.ensure_ocr_write_key_staged(key);
+            }
             added += super::ocr_blocks::insert_records(
                 &tx,
                 screenshot_id,
