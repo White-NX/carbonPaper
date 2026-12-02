@@ -1762,6 +1762,7 @@
     "category": "分类",
     "path": "路径",
     "links": "链接",
+    "copyLink": "复制链接",
     "ocrText": "OCR 文本",
     "copyOcr": "复制 OCR 文本",
     "selectText": "拖动选择截图中的文字",
@@ -1878,7 +1879,9 @@
     },
     "links": {
       "title": "页面上的链接",
-      "currentPage": "当前页面"
+      "currentPage": "当前页面",
+      "copyLink": "复制链接",
+      "copied": "已复制"
     },
     "empty": "从时间线中选择一个事件以查看详情。"
   },

@@ -1,9 +1,10 @@
 import React, { useMemo, useState, useEffect, useRef, useCallback, useId } from 'react';
-import { Monitor, Clock, Globe, ExternalLink, Tag, Info } from 'lucide-react';
+import { Monitor, Clock, Globe, ExternalLink, Tag, Info, Copy, Check } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { computeLinkScores, updateScreenshotCategory } from '../lib/monitor_api';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { CATEGORY_LIST, CATEGORY_COLORS } from '../lib/categories';
+import { useCopiedKey } from '../hooks/useCopiedKey';
 import OfficeDocumentEntry from './OfficeDocumentEntry';
 import SnapshotRecap from './recap/SnapshotRecap';
 
@@ -13,6 +14,26 @@ function getHostname(url) {
   } catch {
     return url;
   }
+}
+
+function CopyLinkButton({ url, copyKey, copiedKey, onCopy, label, copiedLabel }) {
+  const isCopied = copiedKey === copyKey;
+  const buttonLabel = isCopied ? copiedLabel : label;
+  return (
+    <button
+      type="button"
+      onClick={() => onCopy(url, copyKey)}
+      title={buttonLabel}
+      aria-label={buttonLabel}
+      className={`mr-1 shrink-0 rounded p-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ide-accent/60 ${
+        isCopied
+          ? 'text-ide-success opacity-100'
+          : 'text-ide-muted opacity-70 hover:bg-ide-active hover:text-ide-text group-hover:opacity-100 focus-visible:opacity-100'
+      }`}
+    >
+      {isCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+    </button>
+  );
 }
 
 export default function DetailCard({ selectedEvent, selectedDetails, onCategoryChange, active = true, isAuthenticated = false, onOpenRecap }) {
@@ -61,6 +82,7 @@ export default function DetailCard({ selectedEvent, selectedDetails, onCategoryC
   const pageUrl = selectedDetails?.record?.page_url;
   const documentRef = selectedDetails?.document_ref || null;
   const screenshotId = selectedEvent?.id ?? selectedDetails?.record?.id;
+  const { copiedKey: copiedLinkKey, copy: copyLink } = useCopiedKey(selectedId);
   // Category state
   const currentCategory = localCategory ?? selectedDetails?.record?.category ?? selectedEvent?.category ?? null;
 
@@ -282,31 +304,57 @@ export default function DetailCard({ selectedEvent, selectedDetails, onCategoryC
               <label className="text-xs font-medium text-ide-muted">{t('sidebar.links.title')}</label>
               <div className="mt-1 space-y-1">
                 {pageUrl && (
-                  <div
-                    className="hover:bg-ide-hover/60 cursor-pointer rounded p-2 text-xs flex items-start gap-2 group"
-                    onClick={() => handleOpenUrl(pageUrl)}
-                    title={pageUrl}
-                  >
-                    <Globe size={14} className="shrink-0 mt-0.5 text-blue-400" />
-                    <div className="overflow-hidden flex-1 min-w-0">
-                      <div className="font-medium text-blue-400 truncate">{t('sidebar.links.currentPage')}</div>
-                      <div className="truncate opacity-60">{getHostname(pageUrl)}</div>
-                    </div>
-                    <ExternalLink size={12} className="shrink-0 mt-0.5 opacity-0 group-hover:opacity-60" />
+                  <div className="hover:bg-ide-hover/60 rounded text-xs flex items-center gap-1 group">
+                    <button
+                      type="button"
+                      className="flex items-start gap-2 flex-1 min-w-0 p-2 text-left cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ide-accent/60"
+                      onClick={() => handleOpenUrl(pageUrl)}
+                      title={pageUrl}
+                    >
+                      <Globe size={14} className="shrink-0 mt-0.5 text-blue-400" aria-hidden="true" />
+                      <span className="overflow-hidden flex-1 min-w-0">
+                        <span className="block font-medium text-blue-400 truncate">{t('sidebar.links.currentPage')}</span>
+                        <span className="block truncate opacity-60">{getHostname(pageUrl)}</span>
+                      </span>
+                      <ExternalLink size={12} className="shrink-0 mt-0.5 opacity-0 group-hover:opacity-60 group-focus-within:opacity-60 transition-opacity" aria-hidden="true" />
+                    </button>
+                    <CopyLinkButton
+                      url={pageUrl}
+                      copyKey="current-page"
+                      copiedKey={copiedLinkKey}
+                      onCopy={copyLink}
+                      label={t('sidebar.links.copyLink')}
+                      copiedLabel={t('sidebar.links.copied')}
+                    />
                   </div>
                 )}
                 {scoredLinks.map((link, idx) => (
                   <div
                     key={idx}
-                    className="hover:bg-ide-hover/60 cursor-pointer rounded p-2 text-xs flex items-start gap-2 group"
-                    onClick={() => handleOpenUrl(link.url)}
-                    title={link.text}
+                    className="hover:bg-ide-hover/60 rounded text-xs flex items-center gap-1 group"
                   >
-                    <ExternalLink size={14} className="shrink-0 mt-0.5 opacity-60" />
-                    <div className="overflow-hidden flex-1 min-w-0">
-                      <div className="truncate">{link.text || link.url}</div>
-                      <div className="truncate opacity-60">{getHostname(link.url)}</div>
-                    </div>
+                    <button
+                      type="button"
+                      className="flex items-start gap-2 flex-1 min-w-0 p-2 text-left cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ide-accent/60"
+                      onClick={() => handleOpenUrl(link.url)}
+                      title={link.text || link.url}
+                    >
+                      <ExternalLink size={14} className="shrink-0 mt-0.5 opacity-60" aria-hidden="true" />
+                      <span className="overflow-hidden flex-1 min-w-0">
+                        <span className="block truncate">{link.text || link.url}</span>
+                        <span className="block truncate opacity-60">{getHostname(link.url)}</span>
+                      </span>
+                    </button>
+                    {link.url && (
+                      <CopyLinkButton
+                        url={link.url}
+                        copyKey={`link-${idx}`}
+                        copiedKey={copiedLinkKey}
+                        onCopy={copyLink}
+                        label={t('sidebar.links.copyLink')}
+                        copiedLabel={t('sidebar.links.copied')}
+                      />
+                    )}
                   </div>
                 ))}
               </div>

@@ -1762,6 +1762,7 @@
     "category": "Category",
     "path": "Path",
     "links": "Links",
+    "copyLink": "Copy link",
     "ocrText": "OCR Text",
     "copyOcr": "Copy OCR text",
     "selectText": "Drag to select text in the screenshot",
@@ -1878,7 +1879,9 @@
     },
     "links": {
       "title": "Links on Page",
-      "currentPage": "Current Page"
+      "currentPage": "Current Page",
+      "copyLink": "Copy link",
+      "copied": "Copied"
     },
     "empty": "Select an event from the timeline to view details."
   },
