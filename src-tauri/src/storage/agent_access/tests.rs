@@ -1559,3 +1559,200 @@ fn sync_agent_access_key_restore_does_not_hold_primary_db_mutex_during_service_i
     assert_eq!(restarted.agent_preparation().phase, "ready");
     assert!(!view(&restarted).has_gaps().unwrap());
 }
+
+#[test]
+fn exporter_wakes_immediately_after_committed_and_rolled_back_writes() {
+    use std::{thread, time::Duration};
+
+    let (_directory, storage, authority) = fixture();
+    seed_history(&storage);
+    storage.begin_agent_access().unwrap();
+    storage.sync_agent_access().unwrap();
+    storage.credential_state.invalidate_session();
+    storage.credential_state.clear_all_cached_keys();
+
+    let storage = Arc::new(storage);
+    storage.start_agent_exporter();
+    // Let the exporter finish its initial tick and park on the condvar.
+    thread::sleep(Duration::from_millis(80));
+
+    let request = super::super::SaveScreenshotRequest {
+        image_data: base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"synthetic wake capture",
+        ),
+        image_hash: "wake-immediate".into(),
+        width: 1,
+        height: 1,
+        window_title: Some("woken window".into()),
+        process_name: Some("editor.exe".into()),
+        metadata: None,
+        ocr_results: Some(vec![super::super::OcrResultInput {
+            text: "woken OCR".into(),
+            text_layout: None,
+            confidence: 1.0,
+            box_coords: vec![
+                vec![0.0, 0.0],
+                vec![1.0, 0.0],
+                vec![1.0, 1.0],
+                vec![0.0, 1.0],
+            ],
+        }]),
+        source: None,
+        page_url: None,
+        page_icon: None,
+        visible_links: None,
+    };
+
+    let committed_at = Instant::now();
+    let captured = storage
+        .save_screenshot(&request)
+        .unwrap()
+        .screenshot_id
+        .unwrap();
+    let deadline = committed_at + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        if authority.lock().unwrap().phase == "ready"
+            && view(&storage).snapshot(captured).unwrap().is_some()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let commit_elapsed = committed_at.elapsed();
+    assert_eq!(
+        authority.lock().unwrap().phase,
+        "ready",
+        "exporter should wake and publish well before the 2s base interval (elapsed {commit_elapsed:?})"
+    );
+    assert!(
+        commit_elapsed < Duration::from_millis(1200),
+        "exporter wake took {commit_elapsed:?}, expected well below 2s poll interval"
+    );
+    assert_eq!(
+        view(&storage)
+            .snapshot(captured)
+            .unwrap()
+            .unwrap()
+            .window_title
+            .as_deref(),
+        Some("woken window")
+    );
+
+    // A rolled-back write transaction that already fenced the service must also
+    // wake the exporter to reconcile readiness promptly.
+    let rollback_at = Instant::now();
+    {
+        let guard = storage
+            .get_connection_named("agent_test_wake_rollback")
+            .unwrap();
+        let tx = guard.as_ref().unwrap().unchecked_transaction().unwrap();
+        tx.execute(
+            "UPDATE screenshots SET category='never-committed' WHERE id=42",
+            [],
+        )
+        .unwrap();
+        tx.rollback().unwrap();
+    }
+    let deadline = rollback_at + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        if authority.lock().unwrap().phase == "ready" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        authority.lock().unwrap().phase,
+        "ready",
+        "exporter should reconcile rolled-back fence without waiting 2s"
+    );
+    storage.stop_agent_exporter();
+}
+
+#[test]
+fn sync_agent_access_catches_up_when_new_outbox_row_arrives_before_publish() {
+    let (_directory, storage, authority) = fixture();
+    seed_history(&storage);
+    storage.begin_agent_access().unwrap();
+    storage.sync_agent_access().unwrap();
+    storage.credential_state.invalidate_session();
+    storage.credential_state.clear_all_cached_keys();
+
+    // Inject a deterministic concurrent screenshot update during sync_agent_ocr_index
+    // (after apply_agent_outbox finishes and right before agent_publish checks pending).
+    {
+        let guard = storage
+            .get_connection_named("agent_test_concurrent_trigger")
+            .unwrap();
+        guard
+            .as_ref()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER test_concurrent_write_before_publish
+                 AFTER UPDATE OF text_hash ON ocr_results
+                 WHEN NEW.text_hash != '' AND (SELECT category FROM screenshots WHERE id=42) IS NULL
+                 BEGIN
+                     UPDATE screenshots SET category='arrived-before-publish' WHERE id=42;
+                 END;",
+            )
+            .unwrap();
+    }
+
+    let request = super::super::SaveScreenshotRequest {
+        image_data: base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"synthetic catchup capture",
+        ),
+        image_hash: "catchup-before-publish".into(),
+        width: 1,
+        height: 1,
+        window_title: Some("catchup window".into()),
+        process_name: Some("editor.exe".into()),
+        metadata: None,
+        ocr_results: Some(vec![super::super::OcrResultInput {
+            text: "catchup OCR".into(),
+            text_layout: None,
+            confidence: 1.0,
+            box_coords: vec![
+                vec![0.0, 0.0],
+                vec![1.0, 0.0],
+                vec![1.0, 1.0],
+                vec![0.0, 1.0],
+            ],
+        }]),
+        source: None,
+        page_url: None,
+        page_icon: None,
+        visible_links: None,
+    };
+    let captured = storage
+        .save_screenshot(&request)
+        .unwrap()
+        .screenshot_id
+        .unwrap();
+
+    // A single sync_agent_access call must drain the concurrent update and
+    // publish readiness instead of returning early while still in 'syncing'.
+    storage.sync_agent_access().unwrap();
+    assert_eq!(authority.lock().unwrap().phase, "ready");
+    assert_eq!(storage.agent_preparation().phase, "ready");
+    assert!(outbox_events(&storage).is_empty());
+    assert_eq!(
+        view(&storage)
+            .snapshot(captured)
+            .unwrap()
+            .unwrap()
+            .window_title
+            .as_deref(),
+        Some("catchup window")
+    );
+    assert_eq!(
+        view(&storage)
+            .snapshot(42)
+            .unwrap()
+            .unwrap()
+            .category
+            .as_deref(),
+        Some("arrived-before-publish")
+    );
+}

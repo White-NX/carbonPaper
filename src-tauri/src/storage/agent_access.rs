@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -32,6 +32,14 @@ use zeroize::Zeroizing;
 const QUICK_RESTORE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXPORTER_BASE_INTERVAL: Duration = Duration::from_secs(2);
 const EXPORTER_MAX_BACKOFF: Duration = Duration::from_secs(8);
+const EXPORTER_CATCHUP_YIELD: Duration = Duration::from_millis(25);
+const MAX_SYNC_CATCHUP_PASSES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncPass {
+    Complete,
+    MorePending,
+}
 
 fn broker(request: Request) -> Result<Response, String> {
     carbonpaper_app_bound::windows::transport::call(request)
@@ -164,6 +172,9 @@ pub(crate) struct AgentWriter {
     progress: Mutex<AgentPreparationProgress>,
     pub(super) sync_lock: Mutex<()>,
     restore_lock: Mutex<()>,
+    wake_seq: Mutex<u64>,
+    wake_cv: Condvar,
+    state_notify: tokio::sync::Notify,
     started: AtomicBool,
     stopped: AtomicBool,
     cancelled: AtomicBool,
@@ -368,6 +379,7 @@ impl AgentWriter {
         self.clear_staging();
         self.reclaim_pending.store(true, Ordering::Release);
         self.progress_phase("syncing", None);
+        self.notify_exporter();
         Ok(true)
     }
     fn try_restore_pending_keys(&self) -> Result<(), String> {
@@ -402,10 +414,42 @@ impl AgentWriter {
             RestoreOutcome::Disable { .. } => Err("AGENT_DATASET_MISMATCH".into()),
         }
     }
+    pub(super) fn notify_exporter(&self) {
+        let mut seq = self.wake_seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.wake_cv.notify_one();
+    }
+    fn wake_sequence(&self) -> u64 {
+        *self.wake_seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn wait_for_exporter_wake(&self, observed: u64, timeout: Duration, wake_on_write: bool) {
+        let guard = self.wake_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .wake_cv
+            .wait_timeout_while(guard, timeout, |seq| {
+                !self.stopped.load(Ordering::Acquire) && (!wake_on_write || *seq == observed)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    pub(crate) fn stop_exporter(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.notify_exporter();
+        self.state_notify.notify_one();
+    }
+    pub(crate) fn state_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.state_notify.notified()
+    }
     fn progress_phase(&self, phase: &str, error: Option<String>) {
-        let mut state = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        state.phase = phase.into();
-        state.error = error;
+        let changed = {
+            let mut state = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = state.phase != phase;
+            state.phase = phase.into();
+            state.error = error;
+            changed
+        };
+        if changed && matches!(phase, "ready" | "disabled") {
+            self.state_notify.notify_one();
+        }
     }
     /// Called only after both database activity gates have drained. The
     /// exporter cannot publish readiness again until maintenance releases them.
@@ -845,14 +889,25 @@ impl AgentWriter {
         // Discard unused revisions on either outcome: reusing them after a
         // readiness publication could fail to fence a later committed update.
         let revisions = Arc::new(Mutex::new(None::<RevisionRange>));
+        let dirty = Arc::new(AtomicBool::new(false));
         let committed = revisions.clone();
+        let committed_dirty = dirty.clone();
+        let committed_writer = self.clone();
         db(conn.commit_hook(Some(move || {
             *committed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if committed_dirty.swap(false, Ordering::AcqRel) {
+                committed_writer.notify_exporter();
+            }
             false
         })))?;
         let rolled_back = revisions.clone();
+        let rolled_back_dirty = dirty.clone();
+        let rolled_back_writer = self.clone();
         db(conn.rollback_hook(Some(move || {
             *rolled_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if rolled_back_dirty.swap(false, Ordering::AcqRel) {
+                rolled_back_writer.notify_exporter();
+            }
         })))?;
         // Trigger-callable functions return only a flag, decoded ciphertext or
         // an independently encrypted envelope. Plaintext decryption functions
@@ -885,6 +940,7 @@ impl AgentWriter {
             }),
         )?;
         let ranges = revisions.clone();
+        let revision_dirty = dirty.clone();
         db(
             conn.create_scalar_function("cp_agent_revision", 0, flags, move |args| {
                 if writer.restore_pending.load(Ordering::Acquire) {
@@ -899,9 +955,11 @@ impl AgentWriter {
                 let conn = unsafe { args.get_connection() }?;
                 let writing = !conn.is_autocommit()
                     && conn.transaction_state(Some("main"))? == rusqlite::TransactionState::Write;
-                writer
+                let revision = writer
                     .next_revision(&binding, writing.then_some(ranges.as_ref()))
-                    .map_err(sql_error)
+                    .map_err(sql_error)?;
+                revision_dirty.store(true, Ordering::Release);
+                Ok(revision)
             }),
         )?;
         let writer = self.clone();
@@ -931,6 +989,7 @@ impl AgentWriter {
             }),
         )?;
         let writer = self.clone();
+        let emit_dirty = dirty;
         db(
             conn.create_scalar_function("cp_agent_emit", 4, flags, move |args| {
                 if !writer.enabled() {
@@ -991,13 +1050,14 @@ impl AgentWriter {
                 let source_transaction = !connection.is_autocommit()
                     && connection.transaction_state(Some("main"))?
                         == rusqlite::TransactionState::Write;
-                writer
+                let envelope = writer
                     .queue_event_in_transaction(
                         change,
                         source_transaction.then_some(revisions.as_ref()),
                     )
-                    .map(Some)
-                    .map_err(sql_error)
+                    .map_err(sql_error)?;
+                emit_dirty.store(true, Ordering::Release);
+                Ok(Some(envelope))
             }),
         )?;
         Ok(())
@@ -1518,6 +1578,7 @@ impl StorageState {
             self.agent_writer.install_keys(keys)?;
             self.agent_writer.configured.store(true, Ordering::Release);
             self.agent_writer.progress_phase("preparing", None);
+            self.agent_writer.notify_exporter();
             Ok(binding.clone())
         })();
         if result.is_err() {
@@ -1555,6 +1616,12 @@ impl StorageState {
         }
         Ok(())
     }
+    pub(crate) fn stop_agent_exporter(&self) {
+        self.agent_writer.stop_exporter();
+    }
+    pub(crate) fn agent_state_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.agent_writer.state_notified()
+    }
     pub(crate) fn start_agent_exporter(self: &Arc<Self>) {
         if self.agent_writer.started.swap(true, Ordering::AcqRel) {
             return;
@@ -1563,17 +1630,31 @@ impl StorageState {
         std::thread::spawn(move || {
             let mut consecutive_restore_errors = 0u32;
             while !storage.agent_writer.stopped.load(Ordering::Acquire) {
+                let mut observed = storage.agent_writer.wake_sequence();
                 let mut sleep_for = EXPORTER_BASE_INTERVAL;
+                let mut wake_on_write = true;
                 if storage.agent_access_enabled() && !storage.agent_maintenance_pending() {
-                    match storage.sync_agent_access() {
-                        Ok(()) => {
+                    match storage.sync_agent_access_pass() {
+                        Ok(SyncPass::Complete) => {
                             consecutive_restore_errors = 0;
+                        }
+                        Ok(SyncPass::MorePending) => {
+                            consecutive_restore_errors = 0;
+                            // Yield briefly so sync_lock/maintenance callers are not starved
+                            // under a continuous write burst, without sleeping a full 2s.
+                            observed = storage.agent_writer.wake_sequence();
+                            sleep_for = EXPORTER_CATCHUP_YIELD;
+                            wake_on_write = false;
                         }
                         Err(error) => {
                             let phase = if error.contains("AUTH_REQUIRED") {
                                 consecutive_restore_errors = 0;
+                                wake_on_write = false;
                                 "waiting_for_unlock"
                             } else {
+                                // Only future recovery signals (e.g. restored keys) should
+                                // cut the error backoff short; ignore writes already seen.
+                                observed = storage.agent_writer.wake_sequence();
                                 if storage.agent_writer.restore_pending.load(Ordering::Acquire) {
                                     consecutive_restore_errors =
                                         consecutive_restore_errors.saturating_add(1);
@@ -1593,7 +1674,9 @@ impl StorageState {
                 } else {
                     consecutive_restore_errors = 0;
                 }
-                std::thread::sleep(sleep_for);
+                storage
+                    .agent_writer
+                    .wait_for_exporter_wake(observed, sleep_for, wake_on_write);
             }
         });
     }
@@ -1657,15 +1740,19 @@ impl StorageState {
     }
 
     pub(crate) fn sync_agent_access(&self) -> Result<(), String> {
+        self.sync_agent_access_pass().map(|_| ())
+    }
+
+    fn sync_agent_access_pass(&self) -> Result<SyncPass, String> {
         if self.agent_maintenance_pending() {
-            return Ok(());
+            return Ok(SyncPass::Complete);
         }
         if self.agent_access_enabled() && self.agent_writer.needs_key_restore() {
             self.restore_agent_access_detached()?;
         }
         let _activity = self.foreground_db_activity.background_read("agent_export");
         if self.agent_maintenance_pending() {
-            return Ok(());
+            return Ok(SyncPass::Complete);
         }
         let _sync = self
             .agent_writer
@@ -1676,7 +1763,7 @@ impl StorageState {
             return Err("AGENT_SERVICE_UNAVAILABLE: agent access restoration pending".into());
         }
         let Some(binding) = self.agent_binding() else {
-            return Ok(());
+            return Ok(SyncPass::Complete);
         };
         if self.agent_preparation().phase == "ready"
             && !Path::new(&binding.view_path)
@@ -1706,7 +1793,7 @@ impl StorageState {
                                 .reclaim_pending
                                 .store(repo.reclaim_batch()?, Ordering::Release);
                         }
-                        return Ok(());
+                        return Ok(SyncPass::Complete);
                     }
                 }
             }
@@ -1729,7 +1816,7 @@ impl StorageState {
             let mut last_outbox = Instant::now();
             while checkpoint.phase < SOURCES.len() {
                 if self.agent_maintenance_pending() {
-                    return Ok(());
+                    return Ok(SyncPass::Complete);
                 }
                 if self.agent_writer.cancelled.load(Ordering::Acquire) {
                     return Err("AGENT_CANCELLED".into());
@@ -1803,7 +1890,7 @@ impl StorageState {
                     checkpoint.cursor = cursor;
                 }
                 if self.agent_maintenance_pending() {
-                    return Ok(());
+                    return Ok(SyncPass::Complete);
                 }
                 let write_started = Instant::now();
                 repo.apply_preparation_batch(
@@ -1837,119 +1924,140 @@ impl StorageState {
                 &serde_json::to_string(&checkpoint).map_err(|e| e.to_string())?,
             )?;
         }
-        self.apply_agent_outbox(&binding, &mut repo, false)?;
-        if self.is_session_valid() {
-            let mut row_key_timings = RowKeyDecryptTimings::default();
-            let prepared = PreparedHistoryKeys::new();
-            for (kind, key, revision) in repo.repairable_gap_batch()? {
-                if self.agent_maintenance_pending() {
-                    return Ok(());
-                }
-                if kind == "privacy" {
-                    continue;
-                }
-                let Some(source) = SOURCES.iter().find(|source| source.kind == kind) else {
-                    return Err("AGENT_INVALID_GAP".into());
-                };
-                let rows = self.agent_source_page(source, "", Some(&key))?;
-                if rows.is_empty()
-                    || (kind == "ocr_block"
-                        && rows[0].1["slots"].as_array().is_some_and(Vec::is_empty))
-                {
-                    repo.apply(&ExportEvent {
-                        dataset_id: binding.dataset_id.clone(),
-                        generation: binding.generation.clone(),
-                        revision,
-                        change: TextChange::Delete {
-                            kind: kind.clone(),
-                            key: key.clone(),
-                        },
-                    })?;
-                } else {
-                    for (_, value) in rows {
-                        for record in self.hydrate_agent_record(
-                            &kind,
-                            value,
-                            &mut row_key_timings,
-                            &prepared,
-                        )? {
-                            repo.apply(&ExportEvent {
-                                dataset_id: binding.dataset_id.clone(),
-                                generation: binding.generation.clone(),
-                                revision,
-                                change: TextChange::Put { record },
-                            })?;
+        for pass in 0..MAX_SYNC_CATCHUP_PASSES {
+            if self.agent_maintenance_pending() {
+                return Ok(SyncPass::Complete);
+            }
+            if self.agent_writer.cancelled.load(Ordering::Acquire) {
+                return Err("AGENT_CANCELLED".into());
+            }
+            self.apply_agent_outbox(&binding, &mut repo, false)?;
+            if self.is_session_valid() {
+                let mut row_key_timings = RowKeyDecryptTimings::default();
+                let prepared = PreparedHistoryKeys::new();
+                for (kind, key, revision) in repo.repairable_gap_batch()? {
+                    if self.agent_maintenance_pending() {
+                        return Ok(SyncPass::Complete);
+                    }
+                    if kind == "privacy" {
+                        continue;
+                    }
+                    let Some(source) = SOURCES.iter().find(|source| source.kind == kind) else {
+                        return Err("AGENT_INVALID_GAP".into());
+                    };
+                    let rows = self.agent_source_page(source, "", Some(&key))?;
+                    if rows.is_empty()
+                        || (kind == "ocr_block"
+                            && rows[0].1["slots"].as_array().is_some_and(Vec::is_empty))
+                    {
+                        repo.apply(&ExportEvent {
+                            dataset_id: binding.dataset_id.clone(),
+                            generation: binding.generation.clone(),
+                            revision,
+                            change: TextChange::Delete {
+                                kind: kind.clone(),
+                                key: key.clone(),
+                            },
+                        })?;
+                    } else {
+                        for (_, value) in rows {
+                            for record in self.hydrate_agent_record(
+                                &kind,
+                                value,
+                                &mut row_key_timings,
+                                &prepared,
+                            )? {
+                                repo.apply(&ExportEvent {
+                                    dataset_id: binding.dataset_id.clone(),
+                                    generation: binding.generation.clone(),
+                                    revision,
+                                    change: TextChange::Put { record },
+                                })?;
+                            }
                         }
                     }
                 }
             }
-        }
-        if !repo.has_content_gaps()? {
-            self.sync_agent_ocr_index(&repo)?;
-        }
-        if self.agent_maintenance_pending() {
-            return Ok(());
-        }
-        let config = self
-            .load_policy()?
-            .get("sensitive_filter")
-            .cloned()
-            .unwrap_or_else(|| json!(crate::sensitive_filter::SensitiveFilterConfig::default()));
-        let privacy = decode_projection("privacy", config)?;
-        let guard = self.get_connection_named("agent_publish")?;
-        let source_tx = db(rusqlite::Transaction::new_unchecked(
-            guard.as_ref().unwrap(),
-            rusqlite::TransactionBehavior::Immediate,
-        ))?;
-        let pending: bool = db(source_tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_outbox UNION ALL SELECT 1 FROM agent_projection_gaps)",
-            [],
-            |r| r.get(0),
-        ))?;
-        if pending {
-            return Ok(());
-        }
-        let Response::AgentStatus(status) = self.agent_writer.request(Request::AgentStatus {})?
-        else {
-            return Err("AGENT_INVALID_STATUS".into());
-        };
-        if status.binding.as_ref() != Some(&binding) || !status.enabled {
-            return Err("AGENT_DATASET_MISMATCH".into());
-        }
-        repo.apply(&ExportEvent {
-            dataset_id: binding.dataset_id.clone(),
-            generation: binding.generation.clone(),
-            revision: status.source_revision,
-            change: TextChange::Put { record: privacy },
-        })?;
-        let complete = !repo.has_gaps()?;
-        let Response::Ok = self.agent_writer.request(Request::AgentPublish {
-            generation: binding.generation,
-            revision: status.source_revision,
-            complete,
-        })?
-        else {
-            return Err("AGENT_INVALID_STATUS".into());
-        };
-        if complete {
-            repo.seal_revision(status.source_revision)?;
-        }
-        db(source_tx.commit())?;
-        drop(guard);
-        self.agent_writer
-            .reclaim_pending
-            .store(repo.reclaim_batch()?, Ordering::Release);
-        self.agent_writer.progress_phase(
+            if !repo.has_content_gaps()? {
+                self.sync_agent_ocr_index(&repo)?;
+            }
+            if self.agent_maintenance_pending() {
+                return Ok(SyncPass::Complete);
+            }
+            let config = self
+                .load_policy()?
+                .get("sensitive_filter")
+                .cloned()
+                .unwrap_or_else(
+                    || json!(crate::sensitive_filter::SensitiveFilterConfig::default()),
+                );
+            let privacy = decode_projection("privacy", config)?;
+            let guard = self.get_connection_named("agent_publish")?;
+            let source_tx = db(rusqlite::Transaction::new_unchecked(
+                guard.as_ref().unwrap(),
+                rusqlite::TransactionBehavior::Immediate,
+            ))?;
+            let pending: bool = db(source_tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_outbox UNION ALL SELECT 1 FROM agent_projection_gaps)",
+                [],
+                |r| r.get(0),
+            ))?;
+            if pending {
+                drop(source_tx);
+                drop(guard);
+                if pass + 1 < MAX_SYNC_CATCHUP_PASSES {
+                    continue;
+                }
+                return Ok(SyncPass::MorePending);
+            }
+            let Response::AgentStatus(status) =
+                self.agent_writer.request(Request::AgentStatus {})?
+            else {
+                return Err("AGENT_INVALID_STATUS".into());
+            };
+            if status.binding.as_ref() != Some(&binding) || !status.enabled {
+                return Err("AGENT_DATASET_MISMATCH".into());
+            }
+            repo.apply(&ExportEvent {
+                dataset_id: binding.dataset_id.clone(),
+                generation: binding.generation.clone(),
+                revision: status.source_revision,
+                change: TextChange::Put { record: privacy },
+            })?;
+            let complete = !repo.has_gaps()?;
+            let Response::Ok = self.agent_writer.request(Request::AgentPublish {
+                generation: binding.generation.clone(),
+                revision: status.source_revision,
+                complete,
+            })?
+            else {
+                return Err("AGENT_INVALID_STATUS".into());
+            };
             if complete {
-                "ready"
-            } else if self.is_session_valid() {
-                "syncing"
+                repo.seal_revision(status.source_revision)?;
+            }
+            db(source_tx.commit())?;
+            drop(guard);
+            self.agent_writer
+                .reclaim_pending
+                .store(repo.reclaim_batch()?, Ordering::Release);
+            self.agent_writer.progress_phase(
+                if complete {
+                    "ready"
+                } else if self.is_session_valid() {
+                    "syncing"
+                } else {
+                    "waiting_for_unlock"
+                },
+                None,
+            );
+            return Ok(if !complete && self.is_session_valid() {
+                SyncPass::MorePending
             } else {
-                "waiting_for_unlock"
-            },
-            None,
-        );
-        Ok(())
+                SyncPass::Complete
+            });
+        }
+        Ok(SyncPass::MorePending)
     }
     fn agent_maintenance_pending(&self) -> bool {
         self.is_database_maintenance_pending() || crate::maintenance::is_active()
@@ -2563,6 +2671,8 @@ impl StorageState {
             .as_ref()
             .unwrap()
             .execute("INSERT INTO agent_enqueue(envelope) VALUES(?1)", [envelope]))?;
+        drop(guard);
+        self.agent_writer.notify_exporter();
         Ok(())
     }
 

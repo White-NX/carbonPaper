@@ -80,7 +80,10 @@ pub(crate) fn spawn(app: tauri::AppHandle) {
                 }
             }
             drop(guard);
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = storage.agent_state_notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            }
         }
     });
 }

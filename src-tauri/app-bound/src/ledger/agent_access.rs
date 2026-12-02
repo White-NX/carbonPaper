@@ -347,9 +347,6 @@ impl Ledger {
                 if context.owner != who.sid
                     || context.dataset_id != view.binding.dataset_id
                     || context.authorization_revision != view.revision
-                    || context.source_revision != view.source
-                    || view.phase != "ready"
-                    || view.source != view.applied
                 {
                     return Err(BrokerError::AccessDenied);
                 }
@@ -358,6 +355,12 @@ impl Ledger {
                     params![who.sid,context.grant_id,context.generation,context.grant_revision,now_ms],|r|r.get(0)))?;
                 if !valid {
                     return Err(BrokerError::AccessDenied);
+                }
+                if context.source_revision != view.source
+                    || view.phase != "ready"
+                    || view.source != view.applied
+                {
+                    return Err(BrokerError::Busy);
                 }
                 Ok(Some(Response::Ok))
             }
@@ -651,7 +654,10 @@ mod tests {
             Request::AgentRevoke { grant_id: first.id },
         )
         .unwrap();
-        assert!(call(&mut ledger, &reader, Request::AgentCheck { context }).is_err());
+        assert_eq!(
+            call(&mut ledger, &reader, Request::AgentCheck { context }).unwrap_err(),
+            BrokerError::AccessDenied
+        );
         let Response::AgentContext(other) = call(
             &mut ledger,
             &reader,
@@ -680,7 +686,17 @@ mod tests {
         .unwrap() else {
             panic!()
         };
-        assert!(call(&mut ledger, &reader, Request::AgentCheck { context: other }).is_err());
+        assert_eq!(
+            call(
+                &mut ledger,
+                &reader,
+                Request::AgentCheck {
+                    context: other.clone()
+                }
+            )
+            .unwrap_err(),
+            BrokerError::Busy
+        );
         call(
             &mut ledger,
             &who,
@@ -691,6 +707,68 @@ mod tests {
             },
         )
         .unwrap();
+        // A stale source_revision after publish still reports Busy (not AccessDenied)
+        // while the grant itself remains valid.
+        assert_eq!(
+            call(
+                &mut ledger,
+                &reader,
+                Request::AgentCheck {
+                    context: other.clone()
+                }
+            )
+            .unwrap_err(),
+            BrokerError::Busy
+        );
+        // Revocation takes precedence over source drift so revoked credentials
+        // always fail with AccessDenied even if the view is simultaneously syncing.
+        let Response::AgentStatus(status) =
+            call(&mut ledger, &who, Request::AgentStatus {}).unwrap()
+        else {
+            panic!()
+        };
+        let second_id = status
+            .grants
+            .into_iter()
+            .find(|g| g.label == "two")
+            .unwrap()
+            .id;
+        call(
+            &mut ledger,
+            &who,
+            Request::AgentFence {
+                generation: keys.binding.generation.clone(),
+            },
+        )
+        .unwrap();
+        call(
+            &mut ledger,
+            &who,
+            Request::AgentRevoke {
+                grant_id: second_id,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            call(&mut ledger, &reader, Request::AgentCheck { context: other }).unwrap_err(),
+            BrokerError::AccessDenied
+        );
+        let Response::AgentStatus(status) =
+            call(&mut ledger, &who, Request::AgentStatus {}).unwrap()
+        else {
+            panic!()
+        };
+        call(
+            &mut ledger,
+            &who,
+            Request::AgentPublish {
+                generation: keys.binding.generation.clone(),
+                revision: status.source_revision,
+                complete: true,
+            },
+        )
+        .unwrap();
+        call(&mut ledger, &who, issue("three", &"d".repeat(64))).unwrap();
         // Organization policy does not revoke Agent keys or credentials.
         call(
             &mut ledger,
@@ -705,7 +783,7 @@ mod tests {
             &mut ledger,
             &reader,
             Request::AgentAuthorize {
-                token_hash: "b".repeat(64)
+                token_hash: "d".repeat(64)
             }
         )
         .is_ok());

@@ -409,7 +409,9 @@ impl StorageState {
         self.clear_search_order_cache();
         let independent_reads = self.independent_db_activity.write(caller);
         self.agent_writer.suspend_for_maintenance();
+        let writer = Arc::clone(&self.agent_writer);
         connection::DatabaseMaintenanceGuard::from_parts(pending, foreground, independent_reads)
+            .with_on_release(move || writer.notify_exporter())
     }
 
     pub(crate) fn try_database_maintenance(
@@ -423,11 +425,15 @@ impl StorageState {
         self.clear_search_order_cache();
         let independent_reads = self.independent_db_activity.try_write(caller)?;
         self.agent_writer.suspend_for_maintenance();
-        Some(connection::DatabaseMaintenanceGuard::from_parts(
-            pending,
-            foreground,
-            independent_reads,
-        ))
+        let writer = Arc::clone(&self.agent_writer);
+        Some(
+            connection::DatabaseMaintenanceGuard::from_parts(
+                pending,
+                foreground,
+                independent_reads,
+            )
+            .with_on_release(move || writer.notify_exporter()),
+        )
     }
 
     pub(crate) fn is_database_maintenance_pending(&self) -> bool {

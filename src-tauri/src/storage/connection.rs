@@ -365,6 +365,16 @@ impl Drop for ActivityWriteGuard {
     }
 }
 
+struct MaintenanceReleaseHook(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for MaintenanceReleaseHook {
+    fn drop(&mut self) {
+        if let Some(hook) = self.0.take() {
+            hook();
+        }
+    }
+}
+
 /// Exclusive permit for operations that may close, replace, or compact the
 /// database. The long-query gate is acquired first, then the independent-read
 /// gate; all callers must preserve this order.
@@ -372,6 +382,9 @@ pub(crate) struct DatabaseMaintenanceGuard {
     _independent_reads: ActivityWriteGuard,
     _foreground: ActivityWriteGuard,
     _pending: MaintenanceRequestGuard,
+    // Dropped last so activity gates and the pending counter are already
+    // released before waking background exporters.
+    on_release: Option<MaintenanceReleaseHook>,
 }
 
 impl DatabaseMaintenanceGuard {
@@ -384,7 +397,13 @@ impl DatabaseMaintenanceGuard {
             _independent_reads: independent_reads,
             _foreground: foreground,
             _pending: pending,
+            on_release: None,
         }
+    }
+
+    pub(crate) fn with_on_release(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.on_release = Some(MaintenanceReleaseHook(Some(Box::new(hook))));
+        self
     }
 }
 

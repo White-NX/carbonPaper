@@ -1251,6 +1251,9 @@ pub fn run() {
             }
             if let tauri::RunEvent::Exit = event {
                 agent_access::stop();
+                if let Some(storage) = app_handle.try_state::<Arc<StorageState>>() {
+                    storage.stop_agent_exporter();
+                }
                 if let Some(usage) = app_handle.try_state::<Arc<usage::UsageRuntime>>() {
                     usage.stop();
                 }

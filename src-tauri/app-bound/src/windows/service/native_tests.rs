@@ -283,7 +283,7 @@ async fn native_agent_grants_and_independent_dpapi_keys_survive_reopen_and_revok
             })
             .await
             .unwrap_err(),
-        BrokerError::AccessDenied
+        BrokerError::Busy
     );
     assert_eq!(
         fixture
