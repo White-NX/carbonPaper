@@ -6,14 +6,8 @@ use crate::credential_manager::{
     decrypt_row_key_with_cng_silent, decrypt_with_master_key, CredentialError,
     CredentialManagerState,
 };
-use aes_gcm::{
-    aead::{Aead, Payload},
-    Aes256Gcm, KeyInit, Nonce,
-};
-use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rusqlite::{functions::FunctionFlags, params, Connection};
-use sha2::Sha256;
 use std::{collections::HashMap, sync::Mutex, time::Instant};
 use zeroize::Zeroizing;
 
@@ -22,95 +16,18 @@ const DATASET: &str = "protected_content_dataset_id";
 const MAX_CACHED_KEYS: usize = 64;
 
 pub(super) mod backup;
+mod wire;
+use wire::{aad, open, scope, scope_tag, seal};
+pub(super) use wire::{block_aad, verify_scope};
 
 fn invalid() -> CredentialError {
     CredentialError::CryptoError("Invalid OCR key or payload binding".into())
 }
 
-fn scope(dataset: &str, screenshot: i64, group: i64) -> Result<Vec<u8>, CredentialError> {
-    if !carbonpaper_app_bound::protocol::valid_id(dataset) || screenshot <= 0 || group <= 0 {
-        return Err(invalid());
+impl From<wire::InvalidBinding> for CredentialError {
+    fn from(_: wire::InvalidBinding) -> Self {
+        invalid()
     }
-    let mut bytes = b"carbonpaper/ocr-key/v1\0".to_vec();
-    bytes.extend_from_slice(dataset.as_bytes());
-    bytes.extend_from_slice(&screenshot.to_le_bytes());
-    bytes.extend_from_slice(&group.to_le_bytes());
-    Ok(bytes)
-}
-
-fn scope_tag(
-    key: &[u8],
-    dataset: &str,
-    screenshot: i64,
-    group: i64,
-) -> Result<Vec<u8>, CredentialError> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).map_err(|_| invalid())?;
-    mac.update(&scope(dataset, screenshot, group)?);
-    Ok(mac.finalize().into_bytes().to_vec())
-}
-
-fn verify_scope(
-    key: &[u8],
-    dataset: &str,
-    screenshot: i64,
-    group: i64,
-    tag: &[u8],
-) -> Result<(), CredentialError> {
-    if key.len() != 32 {
-        return Err(invalid());
-    }
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).map_err(|_| invalid())?;
-    mac.update(&scope(dataset, screenshot, group)?);
-    mac.verify_slice(tag).map_err(|_| invalid())
-}
-
-fn aad(dataset: &str, screenshot: i64, group: i64, row: i64) -> Result<Vec<u8>, CredentialError> {
-    if row <= 0 {
-        return Err(invalid());
-    }
-    let mut data = scope(dataset, screenshot, group)?;
-    data.extend_from_slice(b"/text/");
-    data.extend_from_slice(&row.to_le_bytes());
-    Ok(data)
-}
-
-pub(super) fn block_aad(
-    dataset: &str,
-    screenshot: i64,
-    group: i64,
-) -> Result<Vec<u8>, CredentialError> {
-    let mut data = scope(dataset, screenshot, group)?;
-    data.extend_from_slice(b"/block/v2");
-    Ok(data)
-}
-
-fn seal(key: &[u8], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, CredentialError> {
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| invalid())?;
-    let mut nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce);
-    let mut result = nonce.to_vec();
-    result.extend(
-        cipher
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad })
-            .map_err(|_| invalid())?,
-    );
-    Ok(result)
-}
-
-fn open(key: &[u8], aad: &[u8], encrypted: &[u8]) -> Result<Vec<u8>, CredentialError> {
-    if encrypted.len() < 28 {
-        return Err(invalid());
-    }
-    Aes256Gcm::new_from_slice(key)
-        .map_err(|_| invalid())?
-        .decrypt(
-            Nonce::from_slice(&encrypted[..12]),
-            Payload {
-                msg: &encrypted[12..],
-                aad,
-            },
-        )
-        .map_err(|_| invalid())
 }
 
 pub(super) struct WriteKey {
@@ -204,7 +121,15 @@ impl StorageState {
         Decoder::new(&self.credential_state)
     }
     pub(super) fn new_ocr_write_key(&self) -> Result<WriteKey, String> {
-        WriteKey::new(|key| self.wrap_row_key_for_storage(key))
+        WriteKey::new(|key| {
+            let wrapped = self.wrap_row_key_for_storage(key)?;
+            self.agent_writer.stage_row_key(&wrapped, key);
+            Ok(wrapped)
+        })
+    }
+    pub(super) fn ensure_ocr_write_key_staged(&self, key: &WriteKey) {
+        self.agent_writer
+            .ensure_row_key_staged(&key.wrapped, &key.key);
     }
 }
 
@@ -359,7 +284,7 @@ fn decode(
             }
             let key = Zeroizing::new(unwrap(wrapped)?);
             verify_scope(&key, dataset, screenshot, group, tag)?;
-            open(&key, &aad(dataset, screenshot, group, row)?, data)
+            Ok(open(&key, &aad(dataset, screenshot, group, row)?, data)?)
         }
     }
 }

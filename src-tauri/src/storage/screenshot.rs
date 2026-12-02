@@ -603,6 +603,7 @@ impl StorageState {
         &self,
         request: &SaveScreenshotRequest,
     ) -> Result<SaveScreenshotResponse, String> {
+        let _agent_text = self.agent_writer.stage_capture(request);
         // Check for duplicates
         if self.screenshot_exists(&request.image_hash)? {
             return Ok(SaveScreenshotResponse {
@@ -792,6 +793,9 @@ impl StorageState {
                         .ok_or("OCR row ID capacity exhausted")?;
                 }
             }
+            if let Some(key) = ocr_key.as_ref() {
+                self.ensure_ocr_write_key_staged(key);
+            }
             super::ocr_blocks::insert_records(
                 conn,
                 screenshot_id,
@@ -819,6 +823,7 @@ impl StorageState {
         request: &SaveScreenshotRequest,
         image_data: &[u8],
     ) -> Result<SaveScreenshotResponse, String> {
+        let _agent_text = self.agent_writer.stage_capture(request);
         let fn_start = std::time::Instant::now();
 
         // Return duplicate if already exists
@@ -1116,6 +1121,9 @@ impl StorageState {
                     .ok_or("OCR row ID capacity exhausted")?;
             }
             let te0 = std::time::Instant::now();
+            if let Some(key) = ocr_key.as_ref() {
+                self.ensure_ocr_write_key_staged(key);
+            }
             added += super::ocr_blocks::insert_records(
                 &tx,
                 screenshot_id,
@@ -3083,6 +3091,20 @@ impl StorageState {
         freelist_threshold: i64,
         vacuum_pages: i64,
     ) -> Result<IncrementalVacuumResult, String> {
+        // Ordinary idle probes must not fence unattended reads when there is
+        // nothing to compact. Recheck after acquiring maintenance below because
+        // capture or another cleanup may change the freelist in between.
+        if self.agent_access_enabled() {
+            let guard = self.get_connection_named("incremental_vacuum_agent_probe")?;
+            let conn = guard.as_ref().unwrap();
+            let freelist: i64 = conn
+                .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+                .map_err(|e| format!("Failed to read freelist_count: {}", e))?;
+            if freelist <= freelist_threshold {
+                return Ok(IncrementalVacuumResult::default());
+            }
+        }
+
         // Acquire before the maintenance gate and connection. Waiting for the
         // shared rewrite budget must leave foreground database reads available.
         let Some(_rewrite_permit) = self.rewrite_budget.acquire(&self.foreground_db_activity)

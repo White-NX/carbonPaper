@@ -5,6 +5,8 @@
 //! 2. Screenshot metadata and OCR results
 //! 3. OCR data storage and search
 
+mod agent_access;
+pub(crate) use agent_access::AgentPreparationProgress;
 mod ann_build;
 mod background_scheduler;
 pub(crate) mod backup;
@@ -119,6 +121,7 @@ pub struct StorageState {
     pub(crate) processing_stage: Arc<crate::processing_stage::ProcessingStaging>,
     pub(crate) usage_categories: crate::usage::categories::CategoryCache,
     protected: Arc<protected::ProtectedStorage>,
+    pub(crate) agent_writer: Arc<agent_access::AgentWriter>,
     /// Database connection
     db: Mutex<Option<Connection>>,
     /// Data directory (contains database, screenshots, logs, etc.)
@@ -263,14 +266,19 @@ impl StorageState {
     ) -> Self {
         let screenshot_dir = data_dir.join("screenshots");
         let processing_stage = Arc::new(crate::processing_stage::ProcessingStaging::new());
-        let protected =
-            protected::ProtectedStorage::new(credential_state.clone(), processing_stage.clone());
+        let agent_writer = Arc::new(agent_access::AgentWriter::default());
+        let protected = protected::ProtectedStorage::new(
+            credential_state.clone(),
+            processing_stage.clone(),
+            agent_writer.clone(),
+        );
 
         Self {
             backup: backup::Control::default(),
             processing_stage,
             usage_categories: crate::usage::categories::CategoryCache::default(),
             protected,
+            agent_writer,
             db: Mutex::new(None),
             data_dir: Mutex::new(data_dir),
             screenshot_dir: Mutex::new(screenshot_dir),
@@ -380,6 +388,13 @@ impl StorageState {
             .background_read("background_query")
     }
 
+    pub(crate) fn try_foreground_db_read(
+        &self,
+        caller: &'static str,
+    ) -> Option<connection::ActivityReadGuard> {
+        self.foreground_db_activity.try_read(caller)
+    }
+
     pub(crate) fn database_maintenance(
         &self,
         caller: &'static str,
@@ -393,7 +408,10 @@ impl StorageState {
         // independent-read drain finite.
         self.clear_search_order_cache();
         let independent_reads = self.independent_db_activity.write(caller);
+        self.agent_writer.suspend_for_maintenance();
+        let writer = Arc::clone(&self.agent_writer);
         connection::DatabaseMaintenanceGuard::from_parts(pending, foreground, independent_reads)
+            .with_on_release(move || writer.notify_exporter())
     }
 
     pub(crate) fn try_database_maintenance(
@@ -406,11 +424,16 @@ impl StorageState {
         let foreground = self.foreground_db_activity.try_write(caller)?;
         self.clear_search_order_cache();
         let independent_reads = self.independent_db_activity.try_write(caller)?;
-        Some(connection::DatabaseMaintenanceGuard::from_parts(
-            pending,
-            foreground,
-            independent_reads,
-        ))
+        self.agent_writer.suspend_for_maintenance();
+        let writer = Arc::clone(&self.agent_writer);
+        Some(
+            connection::DatabaseMaintenanceGuard::from_parts(
+                pending,
+                foreground,
+                independent_reads,
+            )
+            .with_on_release(move || writer.notify_exporter()),
+        )
     }
 
     pub(crate) fn is_database_maintenance_pending(&self) -> bool {

@@ -28,13 +28,47 @@ pub fn call(request: Request) -> Result<Response> {
     // may deny START; an already running legacy broker must remain usable.
     let _ = service::ensure_started();
     let mut file = open_pipe(PIPE_NAME, deadline)?;
+    verify_and_exchange(&mut file, request, deadline)
+}
+
+/// Non-waiting probe used when a caller only wants to reach an already-running
+/// service without triggering SCM startup or sleeping through a 10-second open
+/// loop. Once connected, peer verification and frame exchange remain bounded by
+/// `exchange_timeout`.
+pub fn call_if_running(request: Request, exchange_timeout: Duration) -> Result<Response> {
+    let deadline = Instant::now() + exchange_timeout;
+    let mut file = open_pipe_once(PIPE_NAME)?;
+    verify_and_exchange(&mut file, request, deadline)
+}
+
+fn open_pipe_once(name: &str) -> Result<File> {
+    std::fs::OpenOptions::new()
+        .access_mode(PIPE_CLIENT_ACCESS)
+        .custom_flags((SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION).0)
+        .open(name)
+        .map_err(|_| BrokerError::Unavailable)
+}
+
+fn verify_and_exchange(file: &mut File, request: Request, deadline: Instant) -> Result<Response> {
     let handle = HANDLE(file.as_raw_handle());
     // Verify the peer before sending data that permits pipe impersonation.
     // SAFETY: file owns the live pipe handle and output storage is initialized.
     unsafe {
         let mut pid = 0;
         GetNamedPipeServerProcessId(handle, &mut pid).map_err(|_| BrokerError::AccessDenied)?;
-        if service::running_pid()? != pid {
+        let expected_pid = loop {
+            match service::running_pid() {
+                Ok(running) => break running,
+                // The service creates its first pipe just before reporting
+                // SERVICE_RUNNING to SCM. Wait briefly for that state transition
+                // rather than failing a valid startup connection immediately.
+                Err(BrokerError::Unavailable) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if expected_pid != pid {
             return Err(BrokerError::AccessDenied);
         }
         let process = identity::inspect_process(pid)?;
@@ -49,7 +83,7 @@ pub fn call(request: Request) -> Result<Response> {
         }
         identity::assert_protected(&expected)?;
     }
-    exchange(&mut file, request, deadline)
+    exchange(file, request, deadline)
 }
 
 fn open_pipe(name: &str, deadline: Instant) -> Result<File> {

@@ -52,6 +52,7 @@ tools/disk-wear-runs/
 /.release-assets/
 /src-tauri/semantic-worker/target/
 /src-tauri/app-bound/target/
+/src-tauri/agent-access/target/
 
 # Artificial Intelligence
 CLAUDE.md
@@ -62,3 +63,9 @@ CLAUDE.md
 *.key
 *.key.pub
 *.dict
+*.pem
+*.p12
+*.pfx
+*.age
+*age-key.txt
+

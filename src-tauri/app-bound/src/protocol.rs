@@ -9,6 +9,7 @@ pub const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 pub const PREPARE_TTL_SECS: i64 = 600;
 pub const LEASE_TTL_SECS: i64 = 300;
 pub const MAX_ACTIVE_TASKS: u64 = 100_000;
+pub const MAX_AGENT_FENCE_BATCH_SIZE: u32 = 256;
 pub const DAY_SECS: i64 = 86_400;
 #[cfg(not(feature = "development-runtime"))]
 pub const SERVICE_NAME: &str = "CarbonPaperKeyService";
@@ -80,6 +81,45 @@ impl BrokerError {
             Self::Protection => "app_bound_protection_failure",
             Self::VersionMismatch => "app_bound_version_mismatch",
             Self::LimitExceeded => "app_bound_limit_exceeded",
+        }
+    }
+
+    /// Fixed setup-process exit codes preserve the cause across UAC, where
+    /// the desktop cannot capture the elevated helper's stderr.
+    pub const fn setup_exit_code(self) -> i32 {
+        match self {
+            Self::Unavailable => 20,
+            Self::AccessDenied => 21,
+            Self::InvalidRequest => 22,
+            Self::Disabled => 23,
+            Self::DatasetMismatch => 24,
+            Self::Retired => 25,
+            Self::LeaseExpired => 26,
+            Self::Busy => 27,
+            Self::Integrity => 28,
+            Self::Storage => 29,
+            Self::Protection => 30,
+            Self::VersionMismatch => 31,
+            Self::LimitExceeded => 32,
+        }
+    }
+
+    pub const fn from_setup_exit_code(code: i32) -> Option<Self> {
+        match code {
+            20 => Some(Self::Unavailable),
+            21 => Some(Self::AccessDenied),
+            22 => Some(Self::InvalidRequest),
+            23 => Some(Self::Disabled),
+            24 => Some(Self::DatasetMismatch),
+            25 => Some(Self::Retired),
+            26 => Some(Self::LeaseExpired),
+            27 => Some(Self::Busy),
+            28 => Some(Self::Integrity),
+            29 => Some(Self::Storage),
+            30 => Some(Self::Protection),
+            31 => Some(Self::VersionMismatch),
+            32 => Some(Self::LimitExceeded),
+            _ => None,
         }
     }
 }
@@ -218,7 +258,67 @@ pub struct BrokerStatus {
     #[serde(default)]
     pub supported_storage_keys: bool,
     #[serde(default)]
+    pub supported_agent_access: bool,
+    #[serde(default)]
     pub supported_task_revisions: bool,
+}
+
+/// The reader is a separately verified executable, never a role supplied over IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeRole {
+    Desktop,
+    McpReader,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentViewBinding {
+    pub dataset_id: String,
+    pub generation: String,
+    pub view_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentGrant {
+    pub id: String,
+    pub label: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: Option<i64>,
+    pub last_used_at_ms: Option<i64>,
+    pub revoked: bool,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentAccessStatus {
+    pub enabled: bool,
+    pub binding: Option<AgentViewBinding>,
+    pub phase: String,
+    pub source_revision: i64,
+    pub applied_revision: i64,
+    pub grants: Vec<AgentGrant>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentViewKeys {
+    pub binding: AgentViewBinding,
+    pub content_key: TaskKey,
+    /// Only the desktop exporter receives outbox write material.
+    pub outbox_key: Option<TaskKey>,
+}
+
+/// Constructed by the protected ledger after secret validation. It is never
+/// accepted as a tool argument and fences both revocation and source changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRequestContext {
+    pub grant_id: String,
+    pub owner: String,
+    pub dataset_id: String,
+    pub generation: String,
+    pub authorization_revision: i64,
+    pub grant_revision: i64,
+    pub source_revision: i64,
 }
 
 fn legacy_consumers() -> u8 {
@@ -276,6 +376,45 @@ pub struct RecapObjectKey {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    AgentStatus {},
+    AgentPrepare {
+        dataset_id: String,
+        view_path: String,
+    },
+    AgentWriterKeys {
+        generation: String,
+    },
+    AgentReaderKeys {
+        generation: String,
+    },
+    AgentFence {
+        generation: String,
+    },
+    AgentFenceBatch {
+        generation: String,
+        count: u32,
+    },
+    AgentPublish {
+        generation: String,
+        revision: i64,
+        complete: bool,
+    },
+    AgentIssue {
+        generation: String,
+        label: String,
+        token_hash: String,
+        expires_at_ms: Option<i64>,
+    },
+    AgentRevoke {
+        grant_id: String,
+    },
+    AgentDisable {},
+    AgentAuthorize {
+        token_hash: String,
+    },
+    AgentCheck {
+        context: AgentRequestContext,
+    },
     RegisterStorageKey {
         binding: StorageKeyBinding,
         key: TaskKey,
@@ -373,6 +512,18 @@ pub enum Request {
 impl Request {
     pub const fn operation(&self) -> &'static str {
         match self {
+            Self::AgentStatus { .. } => "agent_status",
+            Self::AgentPrepare { .. } => "agent_prepare",
+            Self::AgentWriterKeys { .. } => "agent_writer_keys",
+            Self::AgentReaderKeys { .. } => "agent_reader_keys",
+            Self::AgentFence { .. } => "agent_fence",
+            Self::AgentFenceBatch { .. } => "agent_fence_batch",
+            Self::AgentPublish { .. } => "agent_publish",
+            Self::AgentIssue { .. } => "agent_issue",
+            Self::AgentRevoke { .. } => "agent_revoke",
+            Self::AgentDisable { .. } => "agent_disable",
+            Self::AgentAuthorize { .. } => "agent_authorize",
+            Self::AgentCheck { .. } => "agent_check",
             Self::RegisterStorageKey { .. } => "register_storage_key",
             Self::AcquireStorageKey { .. } => "acquire_storage_key",
             Self::PrepareRecapObject { .. } => "prepare_recap_object",
@@ -404,6 +555,14 @@ impl Request {
         !matches!(
             self,
             Self::Status { .. }
+                | Self::AgentStatus { .. }
+                | Self::AgentWriterKeys { .. }
+                | Self::AgentReaderKeys { .. }
+                | Self::AgentAuthorize { .. }
+                | Self::AgentCheck { .. }
+                | Self::AgentFence { .. }
+                | Self::AgentFenceBatch { .. }
+                | Self::AgentPublish { .. }
                 | Self::InspectTask { .. }
                 | Self::RenewLease { .. }
                 | Self::ReleaseLease { .. }
@@ -417,6 +576,11 @@ impl Request {
 #[serde(tag = "result", content = "data", rename_all = "snake_case")]
 pub enum Response {
     Ok,
+    AgentStatus(AgentAccessStatus),
+    AgentKeys(AgentViewKeys),
+    AgentGrant(AgentGrant),
+    AgentContext(AgentRequestContext),
+    AgentRevision(i64),
     Status(BrokerStatus),
     TaskState(TaskState),
     Prepared(PreparedTask),
@@ -482,6 +646,34 @@ pub fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_exit_codes_preserve_errors_and_do_not_guess_legacy_failures() {
+        for error in [
+            BrokerError::Unavailable,
+            BrokerError::AccessDenied,
+            BrokerError::InvalidRequest,
+            BrokerError::Disabled,
+            BrokerError::DatasetMismatch,
+            BrokerError::Retired,
+            BrokerError::LeaseExpired,
+            BrokerError::Busy,
+            BrokerError::Integrity,
+            BrokerError::Storage,
+            BrokerError::Protection,
+            BrokerError::VersionMismatch,
+            BrokerError::LimitExceeded,
+        ] {
+            assert_eq!(
+                BrokerError::from_setup_exit_code(error.setup_exit_code()),
+                Some(error)
+            );
+        }
+        assert_eq!(BrokerError::from_setup_exit_code(0), None);
+        assert_eq!(BrokerError::from_setup_exit_code(1), None);
+        assert_eq!(BrokerError::from_setup_exit_code(-1), None);
+    }
+
     #[test]
     fn consumer_capabilities_preserve_legacy_v1_status_and_bit_assignments() {
         let legacy = serde_json::json!({

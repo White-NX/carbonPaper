@@ -5,16 +5,16 @@ use crate::ml_protocol::MlOcrTextLayout;
 use std::ops::Range;
 use zeroize::Zeroizing;
 
-pub(in crate::storage) const TARGET_BYTES: usize = 128 * 1024;
-pub(in crate::storage) const MAX_BYTES: usize = 512 * 1024;
-pub(in crate::storage) const MAX_ROWS: usize = 512;
+pub(crate) const TARGET_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_ROWS: usize = 512;
 const MAGIC: &[u8; 8] = b"CPORBLK2";
 
 fn invalid() -> String {
     "Invalid OCR block".into()
 }
 
-pub(in crate::storage) struct Record {
+pub(crate) struct Record {
     pub id: i64,
     pub text: String,
     pub text_layout: Option<MlOcrTextLayout>,
@@ -22,7 +22,7 @@ pub(in crate::storage) struct Record {
     pub box_coords: [[f64; 2]; 4],
 }
 
-pub(in crate::storage) struct Metadata {
+pub(crate) struct Metadata {
     pub confidence: f64,
     pub box_coords: [[f64; 2]; 4],
 }
@@ -32,13 +32,13 @@ struct Slot {
     bytes: Range<usize>,
 }
 
-pub(in crate::storage) struct Decoded {
+pub(crate) struct Decoded {
     data: Zeroizing<Vec<u8>>,
     source_size: [u32; 2],
     slots: Vec<Slot>,
 }
 
-pub(in crate::storage) fn varint(output: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn varint(output: &mut Vec<u8>, mut value: u64) {
     while value >= 128 {
         output.push((value as u8 & 127) | 128);
         value >>= 7;
@@ -99,7 +99,7 @@ fn integer_coordinate(value: f64) -> Option<i64> {
     None
 }
 
-pub(in crate::storage) fn record_bytes(
+pub(crate) fn record_bytes(
     record: &Record,
     source_size: [u32; 2],
 ) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -150,7 +150,7 @@ pub(in crate::storage) fn record_bytes(
     Ok(output)
 }
 
-pub(in crate::storage) fn encode(
+pub(crate) fn encode(
     records: &[(i64, Zeroizing<Vec<u8>>)],
     source_size: [u32; 2],
 ) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -193,7 +193,7 @@ pub(in crate::storage) fn encode(
 }
 
 impl Decoded {
-    pub(in crate::storage) fn open(bytes: &[u8]) -> Result<Self, String> {
+    pub(crate) fn open(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 5 || bytes.len() > MAX_BYTES + 5 {
             return Err(invalid());
         }
@@ -255,13 +255,13 @@ impl Decoded {
             slots,
         })
     }
-    pub(in crate::storage) fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.data.len()
     }
-    pub(in crate::storage) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.slots.len()
     }
-    pub(in crate::storage) fn bounds(&self) -> (i64, i64) {
+    pub(crate) fn bounds(&self) -> (i64, i64) {
         (
             self.slots.first().unwrap().id,
             self.slots.last().unwrap().id,
@@ -282,7 +282,7 @@ impl Decoded {
         let length = usize::try_from(reader.integer()?).map_err(|_| invalid())?;
         reader.take(length)
     }
-    pub(in crate::storage) fn text(&self, slot: usize, id: i64) -> Result<&str, String> {
+    pub(crate) fn text(&self, slot: usize, id: i64) -> Result<&str, String> {
         let mut reader = self.body(slot, id)?;
         let text = crate::ocr_layout::decode_block_text(self.text_bytes(&mut reader)?)?;
         if text.chars().count() > 16_384 {
@@ -290,7 +290,7 @@ impl Decoded {
         }
         Ok(text)
     }
-    pub(in crate::storage) fn record(&self, slot: usize, id: i64) -> Result<Record, String> {
+    pub(crate) fn record(&self, slot: usize, id: i64) -> Result<Record, String> {
         let mut reader = self.body(slot, id)?;
         let (text, text_layout) = crate::ocr_layout::decode_block_record(
             self.text_bytes(&mut reader)?,
@@ -308,11 +308,7 @@ impl Decoded {
             box_coords: metadata.box_coords,
         })
     }
-    pub(in crate::storage) fn metadata_for(
-        &self,
-        slot: usize,
-        id: i64,
-    ) -> Result<Metadata, String> {
+    pub(crate) fn metadata_for(&self, slot: usize, id: i64) -> Result<Metadata, String> {
         let mut reader = self.body(slot, id)?;
         self.text_bytes(&mut reader)?;
         Self::metadata(&mut reader)

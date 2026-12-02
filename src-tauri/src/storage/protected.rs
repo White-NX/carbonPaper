@@ -49,6 +49,7 @@ pub(super) struct ProtectedStorage {
     credentials: Arc<CredentialManagerState>,
     staging: RwLock<Arc<crate::processing_stage::ProcessingStaging>>,
     state: Mutex<State>,
+    agent_writer: Arc<super::agent_access::AgentWriter>,
     weak_self: Weak<Self>,
     publication_running: AtomicBool,
     publication_lock: Mutex<()>,
@@ -62,11 +63,13 @@ impl ProtectedStorage {
     pub(super) fn new(
         credentials: Arc<CredentialManagerState>,
         staging: Arc<crate::processing_stage::ProcessingStaging>,
+        agent_writer: Arc<super::agent_access::AgentWriter>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             credentials,
             staging: RwLock::new(staging),
             state: Mutex::new(State::default()),
+            agent_writer,
             weak_self: weak.clone(),
             publication_running: AtomicBool::new(false),
             publication_lock: Mutex::new(()),
@@ -585,13 +588,34 @@ impl ProtectedStorage {
         Ok(())
     }
 
+    pub(super) fn stage_current_vector_key(&self) {
+        let key = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .writes
+                .get("vectors")
+                .and_then(|id| state.keys.get(id))
+                .cloned()
+        };
+        if let Some(key) = key {
+            self.agent_writer.stage_vector_key(&key);
+        }
+    }
+
     pub(super) fn seal(
         &self,
         purpose: &str,
         identity: &str,
         bytes: &[u8],
     ) -> Result<Vec<u8>, String> {
-        self.write_key(purpose)?.seal(identity, bytes)
+        let key = self.write_key(purpose)?;
+        let sealed = key.seal(identity, bytes)?;
+        if purpose == "vectors" {
+            self.agent_writer.stage_vector_key(&key);
+        } else if purpose == "metadata" {
+            self.agent_writer.stage_payload(&sealed, bytes);
+        }
+        Ok(sealed)
     }
 
     /// Domain-separated catalog lookup without exposing titles, URLs or paths.

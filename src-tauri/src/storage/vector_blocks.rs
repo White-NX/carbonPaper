@@ -8,7 +8,10 @@ pub(super) const CURSOR: &str = "storage_vector_block_cursor_v1";
 const PAGE_ROWS: usize = 64;
 const MAX_BLOCK_BYTES: usize = 256 * 1024;
 const MAX_VECTOR_BYTES: usize = 64 * 1024;
-const NOTIFICATIONS: &[&str] = &["derived_embeddings_epoch_after_update"];
+const NOTIFICATIONS: &[&str] = &[
+    "derived_embeddings_epoch_after_update",
+    "agent_vector_UPDATE",
+];
 
 pub(super) fn validate(conn: &Connection) -> Result<(), String> {
     let invalid: bool = conn.query_row(

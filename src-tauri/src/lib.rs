@@ -3,6 +3,7 @@
 //! This crate wires native capture, encrypted storage, monitor/ML processes, IPC,
 //! commands, tray behavior, and application lifecycle into the desktop runtime.
 
+mod agent_access;
 mod ai;
 mod analysis;
 mod ann_format;
@@ -67,6 +68,7 @@ mod screenshot_editor;
 mod windows_platform;
 pub use app_bound::delegate_startup as delegate_protected_runtime;
 pub use app_bound::uninstall_for_package as uninstall_protected_component;
+mod recap_text_contract;
 mod registry_config;
 mod rerank;
 mod resource_utils;
@@ -827,6 +829,7 @@ pub fn run() {
     }
     let data_dir = get_data_dir();
     let _log_guard = logging::init_logging(&data_dir);
+    app_bound::log_startup_diagnostics();
 
     // Resolve the journal-mode override once. The resulting policy is carried by
     // StorageState so reopens after restore or directory migration cannot
@@ -1119,6 +1122,14 @@ pub fn run() {
             commands::recap::recap_get_progress,
             commands::recap::recap_correct,
             commands::mcp::mcp_set_enabled,
+            commands::agent_access::agent_access_get_status,
+            commands::security::security_get_policy,
+            commands::security::security_set_policy,
+            commands::security::security_acknowledge_intro,
+            commands::agent_access::agent_access_set_enabled,
+            commands::agent_access::agent_access_resume,
+            commands::agent_access::agent_access_issue_credential,
+            commands::agent_access::agent_access_revoke_credential,
             commands::mcp::mcp_get_status,
             commands::mcp::mcp_run_smoke_test,
             commands::mcp::mcp_ack_privacy_warning,
@@ -1239,6 +1250,10 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = event {
+                agent_access::stop();
+                if let Some(storage) = app_handle.try_state::<Arc<StorageState>>() {
+                    storage.stop_agent_exporter();
+                }
                 if let Some(usage) = app_handle.try_state::<Arc<usage::UsageRuntime>>() {
                     usage.stop();
                 }
