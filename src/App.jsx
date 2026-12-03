@@ -353,17 +353,19 @@ function App() {
             <WorkspaceTimelines
               activeTab={activeTab}
               onSelectEvent={(evt) => {
-                if (evt?.id === selectedEvent?.id) return;
+                if (evt?.id === selectedEvent?.id) {
+                  setHighlightedEventId(evt?.id ?? null);
+                  return;
+                }
                 navigate(() => {
                   setSelectedEvent(evt);
                   setHighlightedEventId(evt?.id ?? null);
                 });
               }}
-              onClearHighlight={() => setHighlightedEventId(null)}
               jumpTimestamp={timelineJump}
               highlightedEventId={highlightedEventId}
               refreshKey={timelineRefreshKey}
-              sqlPaused={!windowFocused}
+              sqlPaused={!windowFocused || !isAuthenticated}
               searchState={timelineSearch}
               onSelectSearchResult={selectSearchResult}
             />

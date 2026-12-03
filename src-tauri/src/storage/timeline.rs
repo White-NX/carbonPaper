@@ -5,7 +5,7 @@ use crate::credential_manager::{
     RowKeyDecryptTimings,
 };
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -28,6 +28,11 @@ pub struct TimelineRecord {
     pub process_path: Option<String>,
     pub category: Option<String>,
 }
+
+/// Compact [screenshot ID, Unix milliseconds] pairs, ordered by time and ID.
+/// Unlike display records this index is unsampled and contains no ciphertext.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct TimelineIndexEntry(pub i64, pub i64);
 
 struct RawTimelineRow {
     id: i64,
@@ -93,6 +98,71 @@ impl StorageState {
         self.load_timeline_records(cancelled, "detail_ids", |conn, check, timings| {
             read_rows_by_ids(conn, ids, check, timings)
         })
+    }
+
+    pub fn get_timeline_nearest(
+        &self,
+        time_ms: f64,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Vec<TimelineRecord>, String> {
+        self.load_timeline_records(cancelled, "nearest", |conn, check, timings| {
+            read_nearest_rows(conn, time_ms, check, timings)
+        })
+    }
+
+    pub fn get_timeline_index(
+        &self,
+        start_ms: f64,
+        end_ms: f64,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Vec<TimelineIndexEntry>, String> {
+        self.load_timeline_index(cancelled, |conn, check| {
+            read_index_rows(conn, start_ms, end_ms, check)
+        })
+    }
+
+    fn load_timeline_index(
+        &self,
+        cancelled: &Arc<AtomicBool>,
+        read: impl FnOnce(
+            &Connection,
+            &dyn Fn() -> Result<(), String>,
+        ) -> Result<Vec<TimelineIndexEntry>, String>,
+    ) -> Result<Vec<TimelineIndexEntry>, String> {
+        let admitted_session = self.credential_state.session_marker();
+        let check = || {
+            if cancelled.load(Ordering::Acquire) {
+                Err(CANCELLED.to_owned())
+            } else if !self.credential_state.is_session_valid()
+                || self.credential_state.silent_read_auth_required()
+                || self.credential_state.session_marker() != admitted_session
+            {
+                Err("AUTH_REQUIRED".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let mut conn = self.open_read_connection_named("get_timeline_index")?;
+        check()?;
+        let stop = Arc::clone(cancelled);
+        let credentials = Arc::clone(&self.credential_state);
+        let cancellation = SqlCancellation::install(&mut conn, move || {
+            stop.load(Ordering::Acquire)
+                || !credentials.is_session_valid()
+                || credentials.silent_read_auth_required()
+                || credentials.session_marker() != admitted_session
+        })?;
+        // All three index seeks must observe the same database snapshot.
+        let transaction = cancellation
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        let result = read(&transaction, &check);
+        check()?;
+        let rows = result?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        check()?;
+        Ok(rows)
     }
 
     fn load_timeline_records(
@@ -413,6 +483,123 @@ fn read_rows_by_ids(
     timings.sql = started.elapsed();
     timings.sql_vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep);
     result
+}
+
+// Two covering-index seeks keep hover/click selection independent of the
+// sampled display data and of the number of screenshots in the database.
+const NEAREST_BEFORE_SQL: &str = "SELECT id, CAST(strftime('%s', created_at) AS INTEGER)
+    FROM screenshots INDEXED BY idx_screenshots_deleted_created_at
+    WHERE is_deleted = 0 AND created_at <= ?1
+    ORDER BY created_at DESC, id DESC LIMIT 1";
+const NEAREST_AFTER_SQL: &str = "SELECT id, CAST(strftime('%s', created_at) AS INTEGER)
+    FROM screenshots INDEXED BY idx_screenshots_deleted_created_at
+    WHERE is_deleted = 0 AND created_at > ?1
+    ORDER BY created_at ASC, id ASC LIMIT 1";
+
+const INDEX_RANGE_SQL: &str = "SELECT id, CAST(strftime('%s', created_at) AS INTEGER) * 1000
+    FROM screenshots INDEXED BY idx_screenshots_deleted_created_at
+    WHERE is_deleted = 0 AND created_at BETWEEN ?1 AND ?2
+    ORDER BY created_at ASC, id ASC";
+
+fn read_index_rows(
+    conn: &Connection,
+    start_ms: f64,
+    end_ms: f64,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<TimelineIndexEntry>, String> {
+    if !start_ms.is_finite() || !end_ms.is_finite() || start_ms >= end_ms {
+        return Err("Invalid timeline index range".into());
+    }
+    let format = |time: f64| {
+        DateTime::<Utc>::from_timestamp_millis(time.floor() as i64)
+            .map(|date| date.format("%Y-%m-%d %H:%M:%S").to_string())
+            .ok_or_else(|| "Invalid timeline timestamp".to_owned())
+    };
+    let start = format(start_ms)?;
+    let end = format(end_ms)?;
+    let mut result = Vec::new();
+    // Include the immediate outside neighbours so empty spans and viewport
+    // edges resolve against the complete history, just like nearest selection.
+    let before_sql = NEAREST_BEFORE_SQL.replace("created_at <= ?1", "created_at < ?1");
+    let neighbour = |sql: &str, pivot: &str| {
+        check()?;
+        conn.query_row(sql, [pivot], |row| {
+            Ok(TimelineIndexEntry(
+                row.get(0)?,
+                row.get::<_, i64>(1)? * 1000,
+            ))
+        })
+        .optional()
+        .map_err(|error| error.to_string())
+    };
+    if let Some(entry) = neighbour(&before_sql, &start)? {
+        result.push(entry);
+    }
+    let after = neighbour(NEAREST_AFTER_SQL, &end)?;
+    check()?;
+    let mut statement = conn
+        .prepare(INDEX_RANGE_SQL)
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params![start, end], |row| {
+            Ok(TimelineIndexEntry(row.get(0)?, row.get(1)?))
+        })
+        .map_err(|error| error.to_string())?;
+    // Keep the left bracket first and the right bracket last, without sorting
+    // or reading screenshot payloads for a potentially large visible range.
+    for row in rows {
+        check()?;
+        result.push(row.map_err(|error| error.to_string())?);
+    }
+    if let Some(entry) = after {
+        result.push(entry);
+    }
+    check()?;
+    Ok(result)
+}
+
+fn read_nearest_rows(
+    conn: &Connection,
+    time_ms: f64,
+    check: &dyn Fn() -> Result<(), String>,
+    timings: &mut Timings,
+) -> Result<Vec<RawTimelineRow>, String> {
+    if !time_ms.is_finite() {
+        return Err("Invalid timeline timestamp".into());
+    }
+    let target = DateTime::<Utc>::from_timestamp_millis(time_ms.floor() as i64)
+        .ok_or_else(|| "Invalid timeline timestamp".to_owned())?;
+    let pivot = target.format("%Y-%m-%d %H:%M:%S").to_string();
+    let started = Instant::now();
+    let mut steps = 0;
+    let mut nearest: Option<(i64, f64)> = None;
+    for sql in [NEAREST_BEFORE_SQL, NEAREST_AFTER_SQL] {
+        check()?;
+        let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
+        let candidate = statement
+            .query_row([&pivot], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()
+            .map_err(|error| error.to_string())?;
+        steps += statement.get_status(rusqlite::StatementStatus::VmStep);
+        if let Some((id, seconds)) = candidate {
+            let distance = (seconds as f64 * 1000.0 - time_ms).abs();
+            // Equal distances prefer the earlier snapshot.
+            if nearest.is_none_or(|(_, current)| distance < current) {
+                nearest = Some((id, distance));
+            }
+        }
+    }
+    check()?;
+    let seek_time = started.elapsed();
+    let rows = match nearest {
+        Some((id, _)) => read_rows_by_ids(conn, &[id], check, timings)?,
+        None => Vec::new(),
+    };
+    timings.sql += seek_time;
+    timings.sql_vm_steps += steps;
+    Ok(rows)
 }
 
 fn decrypt_string(
