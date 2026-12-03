@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   aggregateAppDistribution,
+  buildOverviewSessions,
   buildSessions,
   collapseSessions,
-  estimateSampleInterval,
   getActivityKey,
   mergeSortedEvents,
   pruneEvents,
+  SNAPSHOT_GROUP_GAP_MS,
+  visibleSessionBlocks,
 } from './timeline_sessions';
+import { createTimelineIndex } from './timeline_index';
 
 const event = (id, timestamp, appName, windowTitle = '') => ({
   id,
@@ -26,35 +29,138 @@ describe('getActivityKey', () => {
   });
 });
 
+it('colors occupied overview buckets, joining adjacent samples of the same app', () => {
+  const bucketMs = 600_000;
+  const sessions = buildOverviewSessions([
+    event(1, 25_000, 'chrome.exe'),
+    event(2, bucketMs + 25_000, 'chrome.exe'),
+    event(3, 3 * bucketMs + 25_000, 'qq.exe'),
+  ], bucketMs, 3 * bucketMs + 90_000);
+  expect(collapseSessions(sessions)).toMatchObject([
+    { appName: 'chrome.exe', start: 0, end: 2 * bucketMs, durationMs: null },
+    { appName: 'qq.exe', start: 3 * bucketMs, end: 3 * bucketMs + 90_000, durationMs: null },
+  ]);
+});
+
+it('hides isolated usage only when neither its app name nor its icon fits', () => {
+  const blocks = [
+    { id: 'capture', start: 0, end: 20, count: 1 },
+    { id: 'joined', start: 20, end: 22, count: 0 },
+    { id: 'narrow', start: 30, end: 54, count: 0, appName: 'Notepad' },
+    { id: 'icon', start: 60, end: 86, count: 0, processIcon: 'icon' },
+    { id: 'label', start: 90, end: 174, count: 0, appName: 'Explorer' },
+    { id: 'unknown', start: 180, end: 300, count: 0 },
+    { id: 'point', start: 320, end: 320, count: 1 },
+  ];
+  expect(visibleSessionBlocks(blocks, 1).map((block) => block.id)).toEqual([
+    'capture', 'joined', 'icon', 'label', 'point',
+  ]);
+  expect(visibleSessionBlocks(blocks, 4).map((block) => block.id)).toContain('narrow');
+});
+
 describe('buildSessions', () => {
-  it('merges consecutive events of the same activity', () => {
+  it('merges consecutive events of the same activity within an exact snapshot group', () => {
     const sessions = buildSessions([
       event(1, 1000, 'msedge', 'GitHub'),
       event(2, 2000, 'msedge', 'GitHub'),
       event(3, 3000, 'Code', 'Timeline.jsx'),
-    ]);
-
+    ], { snapshotGroups: [{ start: 1000, end: 3000 }] });
     expect(sessions).toHaveLength(2);
     expect(sessions[0].count).toBe(2);
     expect(sessions[1].appName).toBe('Code');
   });
 
-  it('extends each session up to the start of the next one', () => {
-    const sessions = buildSessions([
-      event(1, 1000, 'msedge'),
-      event(2, 2000, 'msedge'),
-      event(3, 9000, 'Code'),
-    ]);
-
-    // Last event at 2000 extends to next session start at 9000
-    expect(sessions[0].end).toBe(9000);
+  it('uses unsampled timestamps to group dense old history without inventing a duration', () => {
+    const index = createTimelineIndex([[1, 0], [2, 20_000], [3, 40_000], [4, 60_000]], 0, 70_000);
+    const events = [event(1, 0, 'Code'), event(3, 40_000, 'Code')];
+    const blocks = collapseSessions(buildSessions(events, { snapshotGroups: index.snapshotGroups(SNAPSHOT_GROUP_GAP_MS) }));
+    expect(blocks).toMatchObject([{ start: 0, end: 60_000, durationMs: null }]);
   });
 
-  it('gives the trailing session a tail so it is not zero-width', () => {
-    const sessions = buildSessions([event(1, 5000, 'Code')], { tailMs: 2000 });
+  it.each(['shellhost.exe', 'other.exe'])('preserves the 94-minute hole before %s when zoomed out', (app) => {
+    const later = 5_657_000;
+    const index = createTimelineIndex([[1, 0], [2, later]], 0, later);
+    const events = [event(1, 0, 'shellhost.exe', 'Quick Settings'), event(2, later, app, 'Quick Settings')];
+    const sessions = buildSessions(events, { snapshotGroups: index.snapshotGroups(SNAPSHOT_GROUP_GAP_MS) });
+    expect(collapseSessions(sessions, { minBlockMs: 120_000, maxGapMs: 20_000 })).toMatchObject([
+      { start: 0, end: 0, durationMs: null },
+      { start: later, end: later, durationMs: null },
+    ]);
+  });
 
-    expect(sessions[0].start).toBe(5000);
-    expect(sessions[0].end).toBe(7000);
+  it('uses matching observed bounds and keeps unobserved screenshots as points', () => {
+    const sessions = buildSessions([
+      event(1, 1000, 'ShellHost.exe'),
+      event(2, 7000, 'Code'),
+      event(3, 36_000, 'Edge.exe'),
+      event(4, 12_000_000, 'edge.exe'),
+    ], {
+      snapshotGroups: [{ start: 1000, end: 36_000 }],
+      usage: {
+        covered: [[1250, 11_000_000]],
+        processes: ['shellhost', 'edge.exe'],
+        active: [[1250, 4200, 0], [30_000, 11_000_000, 1]],
+      },
+    });
+    expect(collapseSessions(sessions)).toMatchObject([
+      { start: 1250, end: 4200, durationMs: 2950 },
+      { start: 7000, end: 7000, durationMs: null },
+      { start: 30_000, end: 11_000_000, durationMs: 10_970_000 },
+      { start: 12_000_000, end: 12_000_000, durationMs: null },
+    ]);
+  });
+
+  it('draws adjacent blocks from screenshots between observations and preserves a recorded idle gap', () => {
+    const screenshots = [
+      event(1, 4000, 'msedge.exe', 'Docs'),
+      event(2, 19_000, 'msedge.exe', 'Docs'),
+      event(3, 34_000, 'Code.exe', 'Editor'),
+      event(4, 49_000, 'Code.exe', 'Editor'),
+      event(5, 70_000, 'Code.exe', 'Editor'),
+      event(6, 85_000, 'Code.exe', 'Editor'),
+      event(7, 160_000, 'qq.exe'),
+    ];
+    const usage = { covered: [[0, 2000], [52_000, 68_000]], active: [], processes: [] };
+    expect(collapseSessions(buildSessions(screenshots, { usage }))).toMatchObject([
+      { appName: 'msedge.exe', start: 4000, end: 34_000, count: 2, durationMs: null },
+      { appName: 'Code.exe', start: 34_000, end: 52_000, count: 2, durationMs: null },
+      { appName: 'Code.exe', start: 70_000, end: 85_000, count: 2, durationMs: null },
+      { appName: 'qq.exe', start: 160_000, end: 160_000, count: 1 },
+    ]);
+  });
+
+  it('fills continuous recorded activity across a missing screenshot and folds only up to the next gap', () => {
+    const sessions = buildSessions([
+      event(1, 1000, 'Chrome.EXE', 'Docs'),
+      event(2, 12_000, 'shellhost.exe'),
+      event(3, 17_000, 'qq.exe'),
+    ], {
+      usage: {
+        processes: ['chrome.exe', 'msedge.exe', 'qq.exe'],
+        active: [[0, 8000, 0], [8000, 16_000, 1], [16_000, 22_000, 2], [22_500, 30_000, 1]],
+      },
+    });
+    expect(collapseSessions(sessions)).toMatchObject([
+      { start: 0, end: 8000, appName: 'chrome.exe', count: 1, firstEvent: { id: 1 } },
+      { start: 8000, end: 16_000, appName: 'msedge.exe', count: 0, firstEvent: null },
+      { start: 12_000, end: 12_000, appName: 'shellhost.exe', count: 1 },
+      { start: 16_000, end: 22_000, appName: 'qq.exe', count: 1 },
+      { start: 22_500, end: 30_000, appName: 'msedge.exe', count: 0 },
+    ]);
+    expect(collapseSessions(sessions, { minBlockMs: 10_000 })).toMatchObject([
+      { start: 0, end: 22_000, durationMs: 22_000, count: 2, switches: 2 },
+      { start: 12_000, end: 12_000, appName: 'shellhost.exe', count: 1 },
+      { start: 22_500, end: 30_000, durationMs: 7500, count: 0 },
+    ]);
+  });
+
+  it('shows recorded activity even if there are no screenshots in the range', () => {
+    const sessions = buildSessions([], {
+      usage: { processes: ['qq.exe'], active: [[1000, 9000, 0]] },
+    });
+    expect(collapseSessions(sessions)).toMatchObject([
+      { start: 1000, end: 9000, durationMs: 8000, appName: 'qq.exe', count: 0, firstEvent: null },
+    ]);
   });
 
   it('returns nothing for an empty input', () => {
@@ -62,12 +168,11 @@ describe('buildSessions', () => {
     expect(buildSessions(null)).toEqual([]);
   });
 
-  it('splits a session when the same app changes window', () => {
+  it('splits a group when the same app changes window', () => {
     const sessions = buildSessions([
       event(1, 1000, 'msedge', 'GitHub'),
       event(2, 2000, 'msedge', 'comma.ai'),
-    ]);
-
+    ], { snapshotGroups: [{ start: 1000, end: 2000 }] });
     expect(sessions).toHaveLength(2);
   });
 });
@@ -195,6 +300,15 @@ describe('collapseSessions', () => {
     expect(blocks[0].windowCount).toBe(4);
   });
 
+  it('preserves a wide usage-only span next to a folded block of the same app with screenshots', () => {
+    const spans = activities([['code.exe', 'a.js', 200], ['code.exe', 'b.js', 200], ['code.exe', '', 5000]]);
+    Object.assign(spans[2], { observed: true, count: 0, firstEvent: null });
+    expect(collapseSessions(spans, { minBlockMs: 1000 })).toMatchObject([
+      { start: 0, end: 400, count: 2 },
+      { start: 400, end: 5400, durationMs: 5000, count: 0 },
+    ]);
+  });
+
   it('keeps two wide activities of one app apart', () => {
     const blocks = collapseSessions(
       activities([['wt', 'claude ~/a', 5000], ['wt', 'claude ~/b', 5000]]),
@@ -232,6 +346,17 @@ describe('collapseSessions', () => {
     expect(blocks).toHaveLength(1);
     expect(blocks[0].kind).toBe('mixed');
     expect(blocks[0].apps.every((app) => Number.isFinite(app.ratio))).toBe(true);
+  });
+
+  it('folds gaps below the visible threshold without charging them as usage time', () => {
+    const spans = activities([['a', 'one', 5000], ['a', 'two', 4000]])
+      .map((activity) => ({ ...activity, observed: true }));
+    spans[1].start += 650;
+    spans[1].end += 650;
+    expect(collapseSessions(spans, { minBlockMs: 10_000 })).toHaveLength(2);
+    expect(collapseSessions(spans, { minBlockMs: 10_000, maxGapMs: 700 })).toMatchObject([
+      { start: 0, end: 9650, durationMs: 9000, count: 2 },
+    ]);
   });
 
   it('gives every block a distinct id', () => {
@@ -313,24 +438,6 @@ describe('collapseSessions', () => {
     expect(blocks[0].switches).toBe(79);
     expect(blocks[0].windowCount).toBe(80);
     expect(blocks[2].switches).toBe(19);
-  });
-});
-
-describe('estimateSampleInterval', () => {
-  it('takes the median so idle gaps do not skew it', () => {
-    const events = [
-      event(1, 0, 'a'),
-      event(2, 1000, 'a'),
-      event(3, 2000, 'a'),
-      event(4, 3_600_000, 'a'), // Idle gap
-    ];
-
-    expect(estimateSampleInterval(events)).toBe(1000);
-  });
-
-  it('returns zero when there is nothing to measure', () => {
-    expect(estimateSampleInterval([])).toBe(0);
-    expect(estimateSampleInterval([event(1, 0, 'a')])).toBe(0);
   });
 });
 

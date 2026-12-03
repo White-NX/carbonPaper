@@ -238,10 +238,11 @@ const invokeTimelineRead = async (command, params, signal) => {
     });
 };
 
-export const getTimeline = async (startTime, endTime, maxRecords = null, { signal, includeDetails } = {}) => {
+export const getTimeline = async (startTime, endTime, maxRecords = null, { signal, includeDetails, sampleBucketMs } = {}) => {
     const params = { startTime, endTime };
     if (maxRecords !== null) params.maxRecords = maxRecords;
     if (includeDetails !== undefined) params.includeDetails = includeDetails;
+    if (sampleBucketMs !== undefined) params.sampleBucketMs = sampleBucketMs;
     return invokeTimelineRead('storage_get_timeline', params, signal);
 };
 
@@ -249,14 +250,25 @@ export const getTimelineDetails = async (ids, { signal } = {}) => {
     return invokeTimelineRead('storage_get_timeline_details', { ids }, signal);
 };
 
-/** Unsampled [ID, Unix milliseconds] pairs, including the range neighbours. */
-export const getTimelineIndex = async (startTimeMs, endTimeMs, { signal } = {}) => {
-    return invokeTimelineRead('storage_get_timeline_index', { startTimeMs, endTimeMs }, signal);
+/** [ID, Unix milliseconds] pairs, including the range neighbours. */
+export const getTimelineIndex = async (startTimeMs, endTimeMs, { signal, sampleBucketMs } = {}) => {
+    const params = { startTimeMs, endTimeMs };
+    if (sampleBucketMs !== undefined) params.sampleBucketMs = sampleBucketMs;
+    return invokeTimelineRead('storage_get_timeline_index', params, signal);
+};
+
+/** Usage coverage and active intervals, with a shared process dictionary. */
+export const getTimelineUsage = async (startTimeMs, endTimeMs, { signal } = {}) => {
+    return invokeTimelineRead('storage_get_timeline_usage', {
+        startTimeMs: Math.floor(startTimeMs), endTimeMs: Math.ceil(endTimeMs),
+    }, signal);
 };
 
 /** Resolve against the full history, including screenshots omitted by sampling. */
-export const getTimelineNearest = async (timeMs, { signal } = {}) => {
-    const records = await invokeTimelineRead('storage_get_timeline_nearest', { timeMs }, signal);
+export const getTimelineNearest = async (timeMs, { signal, maxDistanceMs } = {}) => {
+    const params = { timeMs };
+    if (maxDistanceMs !== undefined) params.maxDistanceMs = maxDistanceMs;
+    const records = await invokeTimelineRead('storage_get_timeline_nearest', params, signal);
     return records?.[0] || null;
 };
 

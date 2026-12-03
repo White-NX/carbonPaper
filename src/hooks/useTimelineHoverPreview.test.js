@@ -1,7 +1,8 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fetchImage, fetchThumbnailBatch, getTimelineDetails, getTimelineIndex, getTimelineNearest } from '../lib/monitor_api';
-import useTimelineHoverPreview from './useTimelineHoverPreview';
+import usePreview from './useTimelineHoverPreview';
+import useTimelinePreviewIndex from './useTimelinePreviewIndex';
 
 vi.mock('../lib/monitor_api', () => ({ fetchImage: vi.fn(), fetchThumbnailBatch: vi.fn(), getTimelineDetails: vi.fn(), getTimelineIndex: vi.fn(), getTimelineNearest: vi.fn() }));
 let lookups;
@@ -20,6 +21,12 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 const target = (time, id = 1, zoom = 0.001) => ({ time, zoom, event: { id, timestamp: time }, clientX: 300, clientY: 40, trackTop: 0, trackBottom: 72 });
 const record = (id, timestamp) => ({ id, timestamp: timestamp / 1000, process_name: 'app', window_title: `snapshot-${id}` });
 const advance = (ms = 100) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+function useTimelineHoverPreview(options) {
+  const { enabled, width, revision, viewStart, viewEnd, prefetchPaused, overviewWidth } = options;
+  const previewIndex = useTimelinePreviewIndex({ enabled: enabled && width !== 0, revision, viewStart, viewEnd, paused: prefetchPaused, overviewWidth });
+  return usePreview({ ...options, previewIndex });
+}
 
 it('loads only the actual nearest original after a hover settles, and retains the image through exit', async () => {
   const { result } = renderHook(() => useTimelineHoverPreview({ enabled: true }));
@@ -150,6 +157,75 @@ const thumbnailProps = (events, exact = events) => {
   getTimelineDetails.mockImplementation(async (ids) => exact.filter((event) => ids.includes(event.id)).map((event) => record(event.id, event.timestamp)));
   return { enabled: true, events, viewStart: 4000, viewEnd: 8000, width: 800 };
 };
+
+it('keeps the preview still across short gaps and fades after 180ms even while the pointer moves', async () => {
+  const events = [sampled(1, 5000), sampled(2, 60000)];
+  const props = { ...thumbnailProps(events), viewStart: 0, viewEnd: 90000 };
+  fetchThumbnailBatch.mockResolvedValue({ 1: 'thumbnail-1', 2: 'thumbnail-2' });
+  const { result } = renderHook(() => useTimelineHoverPreview(props));
+  await act(async () => {});
+  act(() => result.current.show({ ...target(5000), clientX: 105 }));
+  await advance(20);
+  act(() => result.current.show({ ...target(30000), clientX: 130 }));
+  expect(result.current.state).toMatchObject({
+    visible: true, target: { clientX: 105 }, event: { id: 1, timestamp: 5000 }, imageSrc: 'thumbnail-1',
+  });
+  expect(result.current.read(30000)).toBeNull();
+  await advance(70);
+  act(() => result.current.show(target(60000)));
+  expect(result.current.state).toMatchObject({ visible: true, event: { id: 2 }, imageSrc: 'thumbnail-2' });
+
+  await advance(20);
+  act(() => result.current.show(target(30000)));
+  await advance(120);
+  act(() => result.current.show(target(31000)));
+  await advance(59);
+  expect(result.current.state.visible).toBe(true);
+  await advance(1);
+  expect(result.current.state).toMatchObject({ visible: false, imageSrc: 'thumbnail-2' });
+  await advance(180);
+  expect(result.current.state.imageSrc).toBeNull();
+  expect(fetchImage).not.toHaveBeenCalled();
+});
+
+it('keeps the previous image while the next exact thumbnail is still loading', async () => {
+  const events = [sampled(1, 24000), sampled(3, 27000), sampled(4, 28000), sampled(5, 32000), sampled(2, 58000)];
+  const props = { ...thumbnailProps(events), viewStart: 0, viewEnd: 60000 };
+  let finishBatch;
+  fetchThumbnailBatch
+    .mockImplementationOnce(async (ids) => Object.fromEntries(ids.map((id) => [id, `thumbnail-${id}`])))
+    .mockImplementationOnce(() => new Promise((resolve) => { finishBatch = resolve; }));
+  const { result } = renderHook(() => useTimelineHoverPreview(props));
+  await act(async () => {});
+  act(() => result.current.show({ ...target(24000), clientX: 200 }));
+  act(() => result.current.show({ ...target(58000), clientX: 300 }));
+  expect(result.current.state).toMatchObject({
+    visible: true, target: { clientX: 200 }, event: { id: 1 }, imageSrc: 'thumbnail-1',
+  });
+  expect(result.current.read(58000).id).toBe(2);
+  await advance(50);
+  await act(async () => finishBatch({ 2: 'thumbnail-2' }));
+  expect(result.current.state).toMatchObject({
+    visible: true, target: { clientX: 300 }, event: { id: 2 }, imageSrc: 'thumbnail-2',
+  });
+  expect(fetchImage).not.toHaveBeenCalled();
+});
+
+it('releases a held thumbnail before requesting a different screenshot at rest', async () => {
+  const events = [sampled(1, 5000), sampled(2, 6000)];
+  fetchThumbnailBatch.mockResolvedValue({ 1: 'thumbnail-1' });
+  const { result } = renderHook(() => useTimelineHoverPreview(thumbnailProps(events)));
+  await act(async () => {});
+  act(() => result.current.show({ ...target(5000), clientX: 200 }));
+  act(() => result.current.show({ ...target(6000), clientX: 201 }));
+  expect(result.current.state).toMatchObject({ event: { id: 1 }, target: { clientX: 200 }, imageSrc: 'thumbnail-1' });
+
+  await advance(100);
+  expect(result.current.state).toMatchObject({ event: { id: 2 }, target: { clientX: 201 }, imageSrc: null });
+  expect(images[0].id).toBe(2);
+  await act(async () => images[0].resolve('original-2'));
+  expect(result.current.state).toMatchObject({ event: { id: 2 }, imageSrc: 'original-2', source: 'original' });
+});
 
 it('selects an unsampled exact ID immediately and never substitutes a sampled thumbnail during decoding', async () => {
   const event = sampled(1, 5000);
@@ -304,6 +380,24 @@ it('preserves immediate exact images through a day-scale sweep and never changes
   expect(result.current.state.event.id).toBe(stoppedId);
   await act(async () => images[0].resolve(`original-${stoppedId}`));
   expect(result.current.state).toMatchObject({ event: { id: stoppedId }, imageSrc: `original-${stoppedId}`, source: 'original' });
+});
+
+it('pins a nearby warm overview thumbnail when the nearest sample is still cold', async () => {
+  const day = 86_400_000;
+  const time = day / 2;
+  getTimelineIndex.mockResolvedValue([[1, time - 200_000], [2, time]]);
+  fetchThumbnailBatch.mockResolvedValue({ 1: 'thumbnail-1' });
+  const { result } = renderHook(() => useTimelineHoverPreview({
+    enabled: true, viewStart: 0, viewEnd: day, width: 800, overviewWidth: 800,
+  }));
+  await act(async () => {});
+  act(() => result.current.show(target(time, 2, 800 / day)));
+  expect(result.current.state).toMatchObject({ event: { id: 1 }, imageSrc: 'thumbnail-1' });
+  await advance();
+  expect(images[0].id).toBe(1);
+  await act(async () => images[0].resolve('original-1'));
+  expect(result.current.state).toMatchObject({ event: { id: 1 }, imageSrc: 'original-1', source: 'original' });
+  expect(result.current.read(time).id).toBe(1);
 });
 
 it('pins an already visible ID through index refresh and selects the updated index on the next movement', async () => {

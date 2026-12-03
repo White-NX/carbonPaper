@@ -1,6 +1,7 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fetchThumbnailBatch } from '../lib/monitor_api';
+import { createTimelineIndex } from '../lib/timeline_index';
 import useTimelinePreviewThumbnails from './useTimelinePreviewThumbnails';
 
 vi.mock('../lib/monitor_api', () => ({ fetchThumbnailBatch: vi.fn() }));
@@ -11,7 +12,8 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 const events = Array.from({ length: 20 }, (_, index) => ({ id: index + 1, timestamp: index * 1000 }));
-const props = { events, viewStart: 2000, viewEnd: 8000, enabled: true };
+const index = createTimelineIndex(events.map(({ id, timestamp }) => [id, timestamp]), 0, 20_000);
+const props = { index, viewStart: 2000, viewEnd: 8000, enabled: true };
 const finish = (batch) => act(async () => batch.resolve(Object.fromEntries(batch.ids.map((id) => [id, `thumb-${id}`]))));
 
 it('loads one small cached-only batch at a time and gives visible frames priority', async () => {

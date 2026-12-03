@@ -1,5 +1,5 @@
-/** Complete, ordered [ID, Unix milliseconds] pairs for one loaded range. */
-export function createTimelineIndex(entries, start, end) {
+/** Ordered [ID, Unix milliseconds] pairs for one loaded range. */
+export function createTimelineIndex(entries, start, end, { sampled = false } = {}) {
   if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) throw new Error('Invalid timeline index range');
   // Retain 16 bytes per screenshot rather than one JS object per history row.
   const size = entries.length;
@@ -26,7 +26,7 @@ export function createTimelineIndex(entries, start, end) {
   };
   const at = (i) => ({ id: data[i * 2], timestamp: data[i * 2 + 1] });
   return {
-    start, end, size, byteLength: data.byteLength,
+    start, end, sampled, size, byteLength: data.byteLength,
     nearest(time) {
       // Undefined means coverage is missing; null means confirmed empty history.
       if (!Number.isFinite(time) || time < start || time > end) return undefined;
@@ -46,7 +46,32 @@ export function createTimelineIndex(entries, start, end) {
       if (last - first > limit) return null;
       return Array.from({ length: last - first }, (_, i) => at(first + i));
     },
+    snapshotGroups(maxGapMs) {
+      const groups = [];
+      for (let i = 0; i < size; i += 1) {
+        const timestamp = data[i * 2 + 1];
+        const previous = groups[groups.length - 1];
+        if (previous && timestamp - previous.end <= maxGapMs) previous.end = timestamp;
+        else groups.push({ start: timestamp, end: timestamp });
+      }
+      return groups;
+    },
   };
+}
+
+/** Warm the center, then each half, then progressively smaller regions. */
+function spreadAcrossViewport(events) {
+  const ordered = events.sort((a, b) => a.timestamp - b.timestamp);
+  const ranges = [[0, ordered.length]];
+  const spread = [];
+  for (const [start, end] of ranges) {
+    if (start >= end) continue;
+    const middle = Math.floor((start + end) / 2);
+    spread.push(ordered[middle]);
+    if (middle > start) ranges.push([start, middle]);
+    if (middle + 1 < end) ranges.push([middle + 1, end]);
+  }
+  return spread;
 }
 
 /** Prefetch the exact IDs a pointer can select at screen/device pixel positions. */
@@ -96,7 +121,13 @@ export function timelineIndexedPreviewEvents(index, start, end, {
     const offset = span * 0.25 * (Math.floor(i / 2) + 1) / Math.max(1, Math.ceil(marginSteps / 2));
     add(index.nearest((side < 0 ? start : end) + side * offset), 1);
   }
-  return [...selected.values()].sort((a, b) => a.priority - b.priority
+  const entries = [...selected.values()];
+  if (index.sampled) {
+    const visible = entries.filter(({ priority }) => priority === 0).map(({ event }) => event);
+    const margins = entries.filter(({ priority }) => priority === 1).map(({ event }) => event);
+    return [...spreadAcrossViewport(visible), ...margins];
+  }
+  return entries.sort((a, b) => a.priority - b.priority
     || Math.abs(a.event.timestamp - center) - Math.abs(b.event.timestamp - center))
     .map(({ event }) => event);
 }

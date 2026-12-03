@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   isTimelinePreviewNearby,
-  nearestTimelineEvent,
   timelineEventFromRecord,
   timelinePreviewPosition,
   timelineWheelAction,
@@ -14,21 +13,13 @@ describe('timeline snapshot coordinates', () => {
     expect(timelineEventFromRecord(null)).toBeNull();
   });
 
-  it('finds the nearest sorted display event and prefers the earlier event on a tie', () => {
-    const events = [100, 200, 500].map((timestamp) => ({ timestamp }));
-    expect(nearestTimelineEvent(events, 349)).toBe(events[1]);
-    expect(nearestTimelineEvent(events, 350)).toBe(events[1]);
-    expect(nearestTimelineEvent(events, 351)).toBe(events[2]);
-    expect(nearestTimelineEvent(events, 0)).toBe(events[0]);
-    expect(nearestTimelineEvent(events, 1000)).toBe(events[2]);
-    expect(nearestTimelineEvent([], 200)).toBeNull();
-  });
-
-  it('bounds hover preview visibility to 16 CSS pixels at the active zoom', () => {
-    expect(isTimelinePreviewNearby(16000, { timestamp: 0 }, 0.001)).toBe(true);
-    expect(isTimelinePreviewNearby(16001, { timestamp: 0 }, 0.001)).toBe(false);
-    expect(isTimelinePreviewNearby(16000, null, 0.001)).toBe(false);
-    expect(isTimelinePreviewNearby(16000, { timestamp: 0 }, 0)).toBe(false);
+  it('bounds selection by both pixel distance and elapsed time', () => {
+    expect(isTimelinePreviewNearby(1600, { timestamp: 0 }, 0.01)).toBe(true);
+    expect(isTimelinePreviewNearby(1601, { timestamp: 0 }, 0.01)).toBe(false);
+    expect(isTimelinePreviewNearby(15_000, { timestamp: 0 }, 0.0001)).toBe(true);
+    expect(isTimelinePreviewNearby(15_001, { timestamp: 0 }, 0.0001)).toBe(false);
+    expect(isTimelinePreviewNearby(1600, null, 0.01)).toBe(false);
+    expect(isTimelinePreviewNearby(1600, { timestamp: 0 }, 0)).toBe(false);
   });
 });
 

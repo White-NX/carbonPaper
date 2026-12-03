@@ -4,11 +4,13 @@ import { ChevronUp, Focus, Play } from 'lucide-react';
 import { Button } from './ui/Button';
 import { getTimeline, getTimelineDetails, getTimelineDensity, getTimelineNearest } from '../lib/monitor_api';
 import {
+  buildOverviewSessions,
   buildSessions,
   collapseSessions,
-  estimateSampleInterval,
   mergeSortedEvents,
   pruneEvents,
+  SNAPSHOT_GROUP_GAP_MS,
+  visibleSessionBlocks,
 } from '../lib/timeline_sessions';
 import {
   SPAN_LADDER_MS,
@@ -16,9 +18,11 @@ import {
   isRangeCovered,
   resolveZoomLevel,
   snapSpanUpMs,
+  TIMELINE_DETAIL_MAX_SPAN_MS,
 } from '../lib/timeline_viewport';
 import { RENDER_OVERSCAN_RATIO } from '../lib/timeline_camera';
 import useTimelineCamera from '../hooks/useTimelineCamera';
+import useTimelinePreviewIndex from '../hooks/useTimelinePreviewIndex';
 import SessionBand from './timeline/SessionBand';
 import DensityBackdrop from './timeline/DensityBackdrop';
 import TimelineHoverPreview from './timeline/TimelineHoverPreview';
@@ -27,7 +31,12 @@ import CompactTimeline from './timeline/CompactTimeline';
 import { getSearchMarkerFitRange } from '../lib/timeline_search';
 import { createTimelineRequestQueue } from '../lib/timeline_requests';
 import { createTimelineBatchQueue } from '../lib/timeline_batch_queue';
-import { nearestTimelineEvent, timelineEventFromRecord, timelineWheelAction } from '../lib/timeline_interaction';
+import {
+  isTimelinePreviewNearby,
+  timelineEventFromRecord,
+  timelinePreviewRadiusMs,
+  timelineWheelAction,
+} from '../lib/timeline_interaction';
 
 const MINUTE = 60000;
 const HOUR = 3600000;
@@ -37,9 +46,6 @@ const DAY = 86400000;
 const SESSION_HEIGHT = 44;
 const AXIS_HEIGHT = 28;
 const TIMELINE_HEIGHT = SESSION_HEIGHT + AXIS_HEIGHT;
-
-/** Use day-sized density buckets when viewing more than eight hours. */
-const SESSION_TIER_MAX_SPAN = 8 * HOUR;
 
 /** Minimum pixel width target before collapsing session blocks. */
 const SESSION_MIN_BLOCK_PX = 32;
@@ -52,6 +58,8 @@ const SESSION_MIN_BLOCK_PX = 32;
  * whether two fetches may be merged.
  */
 const TIMELINE_SAMPLE_LIMIT = 500;
+const OVERVIEW_SAMPLE_LIMIT = 200;
+const OVERVIEW_SAMPLE_REFRESH_MS = MINUTE;
 
 /** How much wider than the viewport each kind of fetch reaches. */
 const EVENT_PREFETCH_FACTOR = 2.5;
@@ -135,9 +143,11 @@ const Timeline = ({
 
   const [width, setWidth] = useState(0);
   const [events, setEvents] = useState([]);
+  const [overviewBucketMs, setOverviewBucketMs] = useState(null);
   const [rangePending, setRangePending] = useState(false);
   const [densityBuckets, setDensityBuckets] = useState([]);
   const [selectedSnapshot, setSelectedSnapshot] = useState(null);
+  const [emptyTime, setEmptyTime] = useState(null);
   const [selectionError, setSelectionError] = useState(false);
 
   const [centerTime, setCenterTime] = useState(Date.now());
@@ -175,8 +185,10 @@ const Timeline = ({
   const detailsCacheRef = useRef(new Map());
   const eventsRef = useRef(events);
   eventsRef.current = events;
+  const visibleSpan = width > 0 ? width / zoom : HOUR;
+  const isOverview = visibleSpan > TIMELINE_DETAIL_MAX_SPAN_MS;
   const pipelinePausedRef = useRef(true);
-  pipelinePausedRef.current = Boolean(sqlPaused) || rangePending;
+  pipelinePausedRef.current = Boolean(sqlPaused) || rangePending || isOverview !== Boolean(overviewBucketMs);
 
   /** Elements the camera moves, and the axis it repositions label by label. */
   const sessionStageRef = useRef(null);
@@ -188,7 +200,6 @@ const Timeline = ({
     [],
   );
 
-  const visibleSpan = width > 0 ? width / zoom : HOUR;
   const viewStart = centerTime - visibleSpan / 2;
   const viewEnd = centerTime + visibleSpan / 2;
   const overscanPx = width * RENDER_OVERSCAN_RATIO;
@@ -198,7 +209,8 @@ const Timeline = ({
       || (selectedSnapshot?.id === highlightedEventId ? selectedSnapshot : null)
     : highlightedEventId === undefined ? selectedSnapshot : null;
   const selectedTime = selectedEvent?.timestamp ?? (highlightedEventId != null ? jumpTimestamp?.time : null) ?? null;
-  selectionTimeRef.current = selectedTime;
+  const playheadTime = emptyTime ?? selectedTime ?? centerTime;
+  selectionTimeRef.current = emptyTime ?? selectedTime;
 
   const detailsQueue = useMemo(() => createTimelineBatchQueue(getTimelineDetails, {
     batchSize: 12,
@@ -247,7 +259,7 @@ const Timeline = ({
     };
   }, [syncLoaders, detailsQueue]);
 
-  useEffect(() => { syncLoaders(); }, [events, sqlPaused, rangePending, syncLoaders]);
+  useEffect(() => { syncLoaders(); }, [events, sqlPaused, rangePending, isOverview, overviewBucketMs, syncLoaders]);
 
   const timeToX = useCallback(
     (time) => width / 2 + (time - centerTime) * zoom,
@@ -324,6 +336,16 @@ const Timeline = ({
     onCommit: handleCameraCommit,
     onFrame: handleCameraFrame,
   });
+  const prefetchPaused = (!isOverview && rangePending) || isDragging || camera.isFlying();
+  const previewIndex = useTimelinePreviewIndex({
+    enabled: !sqlPaused && width > 0,
+    paused: prefetchPaused,
+    revision: refreshKey,
+    viewStart,
+    viewEnd,
+    overviewWidth: isOverview ? width : 0,
+    includeUsage: !isOverview,
+  });
 
   useEffect(() => {
     if (active && !compact && !sqlPaused) return;
@@ -342,10 +364,13 @@ const Timeline = ({
   // ── Data Fetching ──────────────────────────────────────────
 
   const eventRequests = useMemo(() => createTimelineRequestQueue(
-    ({ start, end }, signal) => getTimeline(start, end, TIMELINE_SAMPLE_LIMIT, { signal, includeDetails: false }),
+    ({ start, end, sampleBucketMs }, signal) => getTimeline(
+      start, end, sampleBucketMs ? OVERVIEW_SAMPLE_LIMIT : TIMELINE_SAMPLE_LIMIT,
+      { signal, includeDetails: false, sampleBucketMs: sampleBucketMs ?? undefined },
+    ),
     { onBusyChange: (pending) => {
       if (syncLoadersRef.current) setRangePending(pending);
-    }, onResult: (records, { start, end, sampleMs }) => {
+    }, onResult: (records, { start, end, sampleMs, sampleBucketMs }) => {
       const mapped = (records || [])
         .filter((record) => record.timestamp != null)
         .map((record) => ({ ...timelineEventFromRecord(record), ...detailsCacheRef.current.get(record.id) }))
@@ -356,8 +381,9 @@ const Timeline = ({
       // dense island inside a sparse surround, so that one zoom level looks
       // different depending on the route the user took to reach it. Only samples
       // of matching width are merged; a change of width replaces outright.
-      const sameFidelity = loadedSampleMsRef.current === sampleMs;
-      loadedSampleMsRef.current = sampleMs;
+      const sameFidelity = !sampleBucketMs && loadedSampleMsRef.current === sampleMs;
+      loadedSampleMsRef.current = sampleBucketMs ? null : sampleMs;
+      setOverviewBucketMs(sampleBucketMs);
 
       setEvents((prev) => {
         const next = sameFidelity ? pruneEvents(mergeSortedEvents(prev, mapped), start, end) : mapped;
@@ -377,8 +403,8 @@ const Timeline = ({
     } },
   ), []);
 
-  const fetchEventsRange = useCallback((start, end, sampleMs, refresh) => {
-    eventRequests.request({ start, end, sampleMs }, { refresh });
+  const fetchEventsRange = useCallback((range, refresh) => {
+    eventRequests.request(range, { refresh });
   }, [eventRequests]);
 
   const fetchDensityRange = useCallback(async (start, end, bucketMs) => {
@@ -417,35 +443,38 @@ const Timeline = ({
    */
   const ensureEvents = useCallback((center, span, force = false, refresh = false) => {
     if (!span) return;
-
+    const overview = span > TIMELINE_DETAIL_MAX_SPAN_MS;
     const requestSpan = span * EVENT_PREFETCH_FACTOR;
-    const sampleMs = snapSpanUpMs(requestSpan / TIMELINE_SAMPLE_LIMIT);
+    // Rounding both edges outwards can add up to two buckets.
+    const sampleMs = snapSpanUpMs(requestSpan / (overview ? OVERVIEW_SAMPLE_LIMIT - 2 : TIMELINE_SAMPLE_LIMIT));
+    const sampleBucketMs = overview ? sampleMs : null;
     const requested = requestedEventsRef.current;
 
-    const covered = requested?.sampleMs === sampleMs
+    const covered = requested?.sampleMs === sampleMs && requested.sampleBucketMs === sampleBucketMs
       && isRangeCovered(
         requested,
         center - span / 2,
         center + span / 2,
         span * REFETCH_MARGIN_RATIO,
       );
-    if (covered && !force) return;
+    const now = Date.now();
+    if (covered && (!force || (overview && refresh
+      && (requested.end < now || now - requested.requestedAt < OVERVIEW_SAMPLE_REFRESH_MS)))) return;
 
-    const start = center - requestSpan / 2;
-    const end = center + requestSpan / 2;
-    requestedEventsRef.current = { start, end, sampleMs };
-    requestEvents(start, end, sampleMs, refresh);
+    const from = center - requestSpan / 2;
+    const to = center + requestSpan / 2;
+    const start = overview ? Math.floor(from / sampleMs) * sampleMs : from;
+    const end = overview ? Math.ceil(to / sampleMs) * sampleMs : to;
+    const range = { start, end, sampleMs, sampleBucketMs, requestedAt: now };
+    requestedEventsRef.current = range;
+    requestEvents(range, refresh);
   }, [requestEvents]);
 
   const ensureDensity = useCallback((center, span, force = false) => {
     if (!span) return;
 
     const requestSpan = span * DENSITY_PREFETCH_FACTOR;
-    const rawBucket = span / DENSITY_BUCKETS_PER_SCREEN;
-    // Ensure bucket width is at least one day for day tier
-    const bucketMs = span > SESSION_TIER_MAX_SPAN
-      ? Math.max(DAY, snapSpanUpMs(rawBucket))
-      : snapSpanUpMs(rawBucket);
+    const bucketMs = snapSpanUpMs(span / DENSITY_BUCKETS_PER_SCREEN);
     const requested = requestedDensityRef.current;
 
     const covered = requested?.bucketMs === bucketMs
@@ -475,6 +504,7 @@ const Timeline = ({
   useEffect(() => {
     if (refreshKey === undefined || !width) return;
     setEvents([]);
+    setOverviewBucketMs(null);
     detailsCacheRef.current.clear();
     detailsQueue.reset();
     requestedEventsRef.current = null;
@@ -527,10 +557,15 @@ const Timeline = ({
 
   // ── Derived Data ───────────────────────────────────────────
 
-  const sampleInterval = useMemo(() => estimateSampleInterval(events), [events]);
+  const snapshotGroups = useMemo(
+    () => previewIndex.index?.sampled === false ? previewIndex.index.snapshotGroups(SNAPSHOT_GROUP_GAP_MS) : undefined,
+    [previewIndex.index],
+  );
   const activities = useMemo(
-    () => buildSessions(events, { tailMs: sampleInterval }),
-    [events, sampleInterval],
+    () => isOverview
+      ? buildOverviewSessions(events, overviewBucketMs)
+      : buildSessions(overviewBucketMs ? [] : events, { snapshotGroups, usage: previewIndex.usage }),
+    [events, snapshotGroups, previewIndex.usage, isOverview, overviewBucketMs],
   );
   /**
    * Fold threshold for the session band, snapped so it holds still while the user
@@ -545,22 +580,27 @@ const Timeline = ({
     if (!width || visibleSpan <= 0) return { level: -1, minBlockMs: 0 };
     const level = resolveZoomLevel(visibleSpan, zoomLevelRef.current);
     zoomLevelRef.current = level;
-    return { level, minBlockMs: (SPAN_LADDER_MS[level] * SESSION_MIN_BLOCK_PX) / width };
+    return { level, minBlockMs: SPAN_LADDER_MS[level] * SESSION_MIN_BLOCK_PX / width };
   }, [visibleSpan, width]);
 
+  const minBlockMs = isOverview ? 0 : fold.minBlockMs;
+  const foldedBlocks = useMemo(() => collapseSessions(activities, { minBlockMs }), [activities, minBlockMs]);
   const sessionBlocks = useMemo(
-    () => collapseSessions(activities, { minBlockMs: fold.minBlockMs }),
-    [activities, fold.minBlockMs],
+    () => isOverview ? foldedBlocks : visibleSessionBlocks(foldedBlocks, zoom),
+    [foldedBlocks, isOverview, zoom],
   );
 
   /** Find session block matching the highlighted screenshot event. */
   const activeSessionId = useMemo(() => {
-    if (selectedTime == null) return null;
-    const block = sessionBlocks.find(
-      (item) => selectedTime >= item.start && selectedTime < item.end,
+    if (emptyTime != null || selectedTime == null) return null;
+    const match = selectedEvent && sessionBlocks.find((block) => (
+      block.segments.some((segment) => segment.firstEvent?.id === selectedEvent.id)
+    ));
+    const block = match || sessionBlocks.find(
+      (item) => selectedTime >= item.start && (selectedTime < item.end || selectedTime === item.start),
     );
     return block ? block.id : null;
-  }, [selectedTime, sessionBlocks]);
+  }, [emptyTime, selectedTime, selectedEvent, sessionBlocks]);
 
   // ── Navigation ───────────────────────────────────────────────
 
@@ -661,6 +701,7 @@ const Timeline = ({
   useEffect(() => {
     if (!active || !width || !jumpTimestamp?.time || jumpTokenRef.current === jumpTimestamp) return;
     jumpTokenRef.current = jumpTimestamp;
+    setEmptyTime(null);
     setIsFollowingNow(false);
     flyTo(jumpTimestamp.time, Math.max(camera.read().zoom, 0.005));
     hideHoverPreview();
@@ -693,17 +734,21 @@ const Timeline = ({
 
   // ── Pointer Interaction ─────────────────────────────────────
 
-  const selectSnapshot = useCallback((event) => {
-    if (!event || selectionPausedRef.current) return;
+  const selectSnapshot = useCallback((event, time) => {
+    if (selectionPausedRef.current) return;
     setSelectedSnapshot(event);
+    setEmptyTime(event ? null : time);
     setSelectionError(false);
     selectCallbackRef.current?.(event);
   }, []);
 
   const selectionRequests = useMemo(() => createTimelineRequestQueue(
-    ({ start }, signal) => getTimelineNearest(start, { signal }),
+    ({ start, radius }, signal) => getTimelineNearest(start, { signal, maxDistanceMs: radius }),
     {
-      onResult: (record) => selectSnapshot(timelineEventFromRecord(record)),
+      onResult: (record, { start, radius }) => {
+        const event = timelineEventFromRecord(record);
+        selectSnapshot(event && Math.abs(event.timestamp - start) <= radius ? event : null, start);
+      },
       onError: () => { if (!selectionPausedRef.current) setSelectionError(true); },
     },
   ), [selectSnapshot]);
@@ -716,8 +761,12 @@ const Timeline = ({
   useEffect(() => {
     selectionRequests.cancel();
     setSelectedSnapshot(null);
+    setEmptyTime(null);
     setSelectionError(false);
   }, [refreshKey, selectionRequests]);
+  useEffect(() => {
+    if (highlightedEventId != null) setEmptyTime(null);
+  }, [highlightedEventId]);
 
   const pointerTime = useCallback((clientX) => {
     const rect = containerRef.current?.getBoundingClientRect();
@@ -770,7 +819,7 @@ const Timeline = ({
       hoverCursorRef.current.style.opacity = '1';
     }
     hoverPreviewRef.current?.show({
-      time, zoom: camera.read().zoom, event: nearestTimelineEvent(eventsRef.current, time),
+      time, zoom: camera.read().zoom,
       clientX: event.clientX, clientY: event.clientY, trackTop: rect.top, trackBottom: rect.bottom,
     });
   }, [camera, pointerTime, hideHoverPreview, sqlPaused, suspendSearchFit]);
@@ -826,11 +875,12 @@ const Timeline = ({
     suspendSearchFit();
     setIsFollowingNow(false);
     setSelectionError(false);
+    const zoom = camera.read().zoom;
     const resolved = hoverPreviewRef.current?.read(time);
-    if (resolved) selectSnapshot(resolved);
-    else selectionRequests.request({ start: time, end: time });
+    if (isTimelinePreviewNearby(time, resolved, zoom, width)) selectSnapshot(resolved, time);
+    else selectionRequests.request({ start: time, end: time, radius: timelinePreviewRadiusMs(zoom, width) });
     hideHoverPreview();
-  }, [pointerTime, hideHoverPreview, selectSnapshot, selectionRequests, sqlPaused, suspendSearchFit]);
+  }, [camera, width, pointerTime, hideHoverPreview, selectSnapshot, selectionRequests, sqlPaused, suspendSearchFit]);
 
   const handleZoomToSession = useCallback((session) => {
     if (dragMovedRef.current > DRAG_SLOP_PX) return;
@@ -953,11 +1003,12 @@ const Timeline = ({
             stageRef={markerStageRef}
             onSelectMarker={(marker) => {
               if (!marker?.result) return;
+              setEmptyTime(null);
               setSelectedSnapshot({ id: marker.result.screenshot_id, timestamp: marker.time });
               onSelectSearchResult?.(marker.result);
             }}
           />
-          <div ref={playheadRef} data-testid="timeline-playhead" className="tl-playhead" style={{ left: timeToX(selectedTime ?? centerTime) }}>
+          <div ref={playheadRef} data-testid="timeline-playhead" className="tl-playhead" style={{ left: timeToX(playheadTime) }}>
             <span className="tl-playhead-head" />
           </div>
           <div ref={hoverCursorRef} className="tl-hover-cursor" />
@@ -981,8 +1032,8 @@ const Timeline = ({
                 </div>
               ))}
             </div>
-            <div ref={playheadAxisRef} className="tl-axis-playhead" style={{ left: timeToX(selectedTime ?? centerTime) }}>
-              <time className="tl-playhead-time">{new Date(selectedTime ?? centerTime).toLocaleTimeString(undefined, { hour12: false })}</time>
+            <div ref={playheadAxisRef} className="tl-axis-playhead" style={{ left: timeToX(playheadTime) }}>
+              <time className="tl-playhead-time">{new Date(playheadTime).toLocaleTimeString(undefined, { hour12: false })}</time>
             </div>
           </div>
           <div className="tl-toolbar" data-timeline-tool>
@@ -1058,7 +1109,8 @@ const Timeline = ({
       <TimelineHoverPreview ref={hoverPreviewRef} enabled={!sqlPaused} revision={refreshKey}
         events={events} viewStart={viewStart} viewEnd={viewEnd} width={width}
         trackLeft={containerRef.current?.getBoundingClientRect().left || 0}
-        prefetchPaused={rangePending || isDragging || camera.isFlying()} onBusyChange={handlePreviewBusyChange} />
+        prefetchPaused={prefetchPaused} previewIndex={previewIndex}
+        onBusyChange={handlePreviewBusyChange} />
     </div>
   );
 };

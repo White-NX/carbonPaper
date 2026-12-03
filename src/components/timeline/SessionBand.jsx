@@ -1,16 +1,11 @@
 import React, { useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getProcessColor, stripePattern, withAlpha } from '../../lib/timeline_palette';
+import { SESSION_APP_ICON_PX, SESSION_APP_NAME_PX, sessionIconSlots } from '../../lib/timeline_sessions';
 
-/** Minimum rendered width for a session block in pixels. */
-const MIN_RENDER_PX = 1;
-const SHOW_ICON_PX = 26;
-const SHOW_NAME_PX = 84;
+const SNAPSHOT_MARK_PX = 2;
 const SHOW_DURATION_PX = 132;
 const SHOW_DETAIL_PX = 200;
-
-/** Gap between adjacent app session blocks in pixels. */
-const APP_GAP_PX = 2;
 
 /** Tick rendering limits inside a block. */
 const MIN_TICK_GAP_PX = 4;
@@ -31,10 +26,6 @@ const FOLD_HINT_MIN_PX = 14;
 /** Opacity of the folded-block hint strokes. */
 const FOLD_HINT_ALPHA = 0.5;
 
-/** Max stacked app icons for mixed blocks. */
-const MAX_STACKED_ICONS = 3;
-/** Horizontal spacing increment per stacked icon. */
-const STACKED_ICON_STEP_PX = 11;
 /** Max colors rendered in mixed block stripes. */
 const MIXED_STRIPE_COLORS = 3;
 
@@ -162,6 +153,18 @@ export default function SessionBand({
     return fresh;
   }, [blocks, foldLevel]);
 
+  const { starts, ends } = useMemo(() => {
+    const starts = new Set();
+    const ends = new Map();
+    // A screenshot point can sit between two adjoining blocks in the sorted list.
+    for (const block of blocks) {
+      if (block.start === block.end) continue;
+      starts.add(block.start);
+      ends.set(block.end, block.appName);
+    }
+    return { starts, ends };
+  }, [blocks]);
+
   const formatDuration = useCallback((ms) => {
     const totalSeconds = Math.max(0, Math.round(ms / 1000));
     if (totalSeconds < 60) {
@@ -206,51 +209,58 @@ export default function SessionBand({
       data-keep-selection="true"
     >
       <div ref={stageRef} className="absolute inset-0" style={{ willChange: 'transform' }}>
-        {blocks.map((block, index) => {
+        {blocks.map((block) => {
           const left = timeToX(block.start);
           const right = timeToX(block.end);
           if (right < -overscanPx || left > width + overscanPx) return null;
+          const hasDuration = block.start < block.end;
+          const joinLeft = hasDuration && ends.has(block.start);
+          const joinRight = hasDuration && starts.has(block.end);
+          const usageOnly = block.count === 0;
+          const tiny = right - left < SNAPSHOT_MARK_PX;
+          if (!hasDuration || (tiny && !joinLeft && !joinRight)) {
+            const markLeft = Math.max(-overscanPx, left);
+            const markWidth = Math.max(SNAPSHOT_MARK_PX, Math.min(width + overscanPx, right) - markLeft);
+            const markColor = block.appName ? getProcessColor(block.appName) : 'var(--ide-muted)';
+            const background = block.kind === 'mixed'
+              ? stripePattern(block.apps.slice(0, MIXED_STRIPE_COLORS).map((app) => getProcessColor(app.appName)),
+                usageOnly ? 0.32 : 0.65)
+              : usageOnly ? withAlpha(markColor, 0.4) : markColor;
+            return (
+              <span key={block.id} data-timeline-item="snapshot"
+                className={`absolute bottom-1 h-3 rounded-full ${tiny ? '-translate-x-1/2' : ''} ${activeId === block.id ? 'ring-1 ring-ide-accent' : ''}`}
+                style={{ left: markLeft, width: markWidth, background }}
+                title={showTooltips ? buildTooltip(block, describeSegments) : undefined} />
+            );
+          }
 
           // Adjust for blocks partially outside the drawn area
           const visibleLeft = Math.max(-overscanPx, left);
-          const visibleWidth = Math.min(width + overscanPx, right) - visibleLeft;
-          if (visibleWidth <= 0) return null;
-
-          const previous = blocks[index - 1] || null;
-          const next = blocks[index + 1] || null;
-          // Join adjacent blocks of the same app seamlessly
-          const joinLeft = Boolean(block.appName) && previous?.appName === block.appName;
-          const joinRight = Boolean(block.appName) && next?.appName === block.appName;
+          const renderWidth = Math.min(width + overscanPx, right) - visibleLeft;
+          if (renderWidth <= 0) return null;
 
           const isMixed = block.kind === 'mixed';
           const isActive = activeId !== null && activeId === block.id;
           const color = isMixed ? null : getProcessColor(block.appName);
-
-          // No gap when clipped at the right edge
-          const gap = joinRight || right > width + overscanPx ? 0 : APP_GAP_PX;
-          const renderWidth = Math.max(MIN_RENDER_PX, visibleWidth - gap);
+          const fillAlpha = usageOnly ? 0.15 : 0.32;
+          const stripeAlpha = usageOnly ? 0.2 : 0.4;
 
           const background = isMixed
             ? stripePattern(
               (block.apps || [])
                 .slice(0, MIXED_STRIPE_COLORS)
                 .map((app) => getProcessColor(app.appName)),
-              isActive ? 0.56 : 0.4,
+              isActive ? 0.56 : stripeAlpha,
             )
-            : withAlpha(color, isActive ? 0.5 : 0.32);
+            : withAlpha(color, isActive ? 0.5 : fillAlpha);
 
-          const showIcon = renderWidth >= SHOW_ICON_PX;
-          const showName = renderWidth >= SHOW_NAME_PX;
-          const showDuration = renderWidth >= SHOW_DURATION_PX;
+          const showIcon = renderWidth >= SESSION_APP_ICON_PX;
+          const showName = renderWidth >= SESSION_APP_NAME_PX;
+          const showDuration = block.durationMs != null && renderWidth >= SHOW_DURATION_PX;
           const showDetail = renderWidth >= SHOW_DETAIL_PX;
 
           // Stack icons for mixed blocks when space permits
-          const stacked = isMixed
-            ? (block.apps || []).slice(0, Math.max(1, Math.min(
-              MAX_STACKED_ICONS,
-              Math.floor((renderWidth - SHOW_ICON_PX) / STACKED_ICON_STEP_PX) + 1,
-            )))
-            : [];
+          const stacked = isMixed ? (block.apps || []).slice(0, sessionIconSlots(renderWidth)) : [];
           const hiddenApps = isMixed ? Math.max(0, block.appCount - stacked.length) : 0;
 
           const icon = isMixed ? null : iconSource(block.processIcon);
@@ -269,8 +279,8 @@ export default function SessionBand({
             <div
               key={block.id}
               data-timeline-item="session"
-              className={`tl-session absolute top-1 bottom-1 flex items-center gap-1.5 overflow-hidden pl-1.5 transition-colors ${
-                showFoldHint ? 'pr-2.5' : 'pr-1'
+              className={`tl-session absolute top-1 bottom-1 flex items-center gap-1.5 overflow-hidden transition-colors ${
+                showIcon ? `pl-1.5 ${showFoldHint ? 'pr-2.5' : 'pr-1'}` : ''
               } ${isActive ? 'ring-1 ring-ide-accent' : ''} ${
                 freshIds?.has(block.id) ? 'tl-fold-in' : ''
               }`}
@@ -293,10 +303,10 @@ export default function SessionBand({
                 onZoomTo?.(block);
               }}
             >
-              {!isMixed && !joinLeft && (
+              {!isMixed && (!joinLeft || ends.get(block.start) !== block.appName) && (
                 <span
                   className="tl-steady tl-steady-left pointer-events-none absolute left-0 top-0 bottom-0 w-0.5"
-                  style={{ backgroundColor: color }}
+                  style={{ backgroundColor: withAlpha(color, usageOnly ? 0.52 : 1) }}
                 />
               )}
 
@@ -387,7 +397,7 @@ export default function SessionBand({
 
               {showDuration && (
                 <span className="tl-steady tl-steady-right relative ml-auto shrink-0 pl-1 font-mono text-[9.5px] leading-none text-ide-muted">
-                  {formatDuration(block.end - block.start)}
+                  {formatDuration(block.durationMs)}
                 </span>
               )}
             </div>

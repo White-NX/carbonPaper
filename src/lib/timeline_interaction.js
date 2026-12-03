@@ -1,4 +1,7 @@
+import { TIMELINE_DETAIL_MAX_SPAN_MS } from './timeline_viewport';
+
 const HOVER_PREVIEW_RADIUS_PX = 16;
+const MAX_PREVIEW_DISTANCE_MS = 15_000;
 
 /** Timeline positions and records use milliseconds; storage records use seconds. */
 export function timelineEventFromRecord(record) {
@@ -17,28 +20,19 @@ export function timelineEventFromRecord(record) {
   };
 }
 
-/** A provisional hover target from sorted display data. Exact selection uses storage. */
-export function nearestTimelineEvent(events, time) {
-  if (!events?.length || !Number.isFinite(time)) return null;
-  let low = 0;
-  let high = events.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (events[middle].timestamp < time) low = middle + 1;
-    else high = middle;
-  }
-  const before = events[low - 1];
-  const after = events[low];
-  if (!before) return after;
-  if (!after) return before;
-  return time - before.timestamp <= after.timestamp - time ? before : after;
+export function timelinePreviewRadiusMs(zoom, viewportWidth = 0) {
+  if (!Number.isFinite(zoom) || zoom <= 0) return 0;
+  const pixelRadius = HOVER_PREVIEW_RADIUS_PX / zoom;
+  return viewportWidth / zoom > TIMELINE_DETAIL_MAX_SPAN_MS
+    ? pixelRadius
+    : Math.min(MAX_PREVIEW_DISTANCE_MS, pixelRadius);
 }
 
-/** A fixed CSS-pixel radius keeps hover previews predictable at every zoom. */
-export function isTimelinePreviewNearby(time, event, zoom) {
+/** Detail views also bound the elapsed time so brief gaps remain selectable. */
+export function isTimelinePreviewNearby(time, event, zoom, viewportWidth) {
   return Number.isFinite(time) && Number.isFinite(event?.timestamp)
     && Number.isFinite(zoom) && zoom > 0
-    && Math.abs(event.timestamp - time) * zoom <= HOVER_PREVIEW_RADIUS_PX;
+    && Math.abs(event.timestamp - time) <= timelinePreviewRadiusMs(zoom, viewportWidth);
 }
 
 /**

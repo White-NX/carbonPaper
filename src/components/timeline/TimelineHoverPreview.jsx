@@ -1,4 +1,4 @@
-import React, { forwardRef, useImperativeHandle, useLayoutEffect, useRef } from 'react';
+import React, { forwardRef, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { ImageOff, Loader2, Monitor } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -7,26 +7,29 @@ import { timelinePreviewPosition } from '../../lib/timeline_interaction';
 import { getProcessColor } from '../../lib/timeline_palette';
 
 const TimelineHoverPreview = forwardRef(function TimelineHoverPreview({
-  enabled, revision, onBusyChange, events, viewStart, viewEnd, width, trackLeft, prefetchPaused,
+  enabled, revision, onBusyChange, events, viewStart, viewEnd, width, trackLeft, prefetchPaused, previewIndex,
 }, ref) {
   const { t, i18n } = useTranslation();
-  const preview = useTimelineHoverPreview({ enabled, revision, onBusyChange, events, viewStart, viewEnd, width, trackLeft, prefetchPaused });
+  const preview = useTimelineHoverPreview({
+    enabled, revision, onBusyChange, events, viewStart, viewEnd, width, trackLeft, prefetchPaused, previewIndex,
+  });
+  const { state } = preview;
+  const timeFormat = useMemo(() => new Intl.DateTimeFormat(i18n.language, {
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  }), [i18n.language]);
   const cardRef = useRef(null);
-  const positionRef = useRef(null);
-  const position = () => {
-    if (!cardRef.current || !positionRef.current) return;
-    const next = timelinePreviewPosition(positionRef.current, window.innerWidth, window.innerHeight);
+  useLayoutEffect(() => {
+    if (!cardRef.current || !state.target) return;
+    const next = timelinePreviewPosition(state.target, window.innerWidth, window.innerHeight);
     Object.assign(cardRef.current.style, { left: `${next.left}px`, top: `${next.top}px`, width: `${next.width}px` });
     cardRef.current.style.setProperty('--tl-preview-image-height', `${next.imageHeight}px`);
-  };
+  }, [state.target, enabled]);
   useImperativeHandle(ref, () => ({
-    show: (target) => { positionRef.current = target; position(); preview.show(target); },
+    show: preview.show,
     hide: preview.hide,
     read: preview.read,
   }));
-  useLayoutEffect(position);
 
-  const { state } = preview;
   if (!enabled || (!state.event && !state.visible)) return null;
   const icon = state.event?.processIcon;
   return createPortal(
@@ -49,7 +52,7 @@ const TimelineHoverPreview = forwardRef(function TimelineHoverPreview({
           : <Monitor size={15} className="shrink-0" style={{ color: getProcessColor(state.event?.appName) }} />}
         <span className="min-w-0 flex-1 truncate text-xs font-medium text-ide-text">{state.event?.appName || t('timeline.snapshotPreview')}</span>
         <time className="shrink-0 font-mono text-[11px] text-ide-accent">
-          {state.event && new Date(state.event.timestamp).toLocaleTimeString(i18n.language, { hour12: false })}
+          {state.event && timeFormat.format(state.event.timestamp)}
         </time>
       </div>
       <div className="truncate px-1 pt-1 text-[11px] text-ide-muted">

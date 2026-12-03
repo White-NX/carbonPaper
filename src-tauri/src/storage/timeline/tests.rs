@@ -231,14 +231,14 @@ fn headers_and_details_recheck_cancellation_revocation_and_the_admitted_session(
     );
     assert_eq!(
         storage
-            .get_timeline_index(1767225600000.0, 1767225660000.0, &stop)
+            .get_timeline_index(1767225600000.0, 1767225660000.0, None, &stop)
             .unwrap_err(),
         "AUTH_REQUIRED"
     );
     credential.update_auth_time();
     assert_eq!(
         storage
-            .get_timeline_index(1767225600000.0, 1767225660000.0, &stop)
+            .get_timeline_index(1767225600000.0, 1767225660000.0, None, &stop)
             .unwrap(),
         [TimelineIndexEntry(1, 1767225600000)]
     );
@@ -265,7 +265,7 @@ fn headers_and_details_recheck_cancellation_revocation_and_the_admitted_session(
     );
     assert_eq!(
         storage
-            .get_timeline_index(1767225600000.0, 1767225660000.0, &stop)
+            .get_timeline_index(1767225600000.0, 1767225660000.0, None, &stop)
             .unwrap_err(),
         CANCELLED
     );
@@ -282,14 +282,19 @@ fn headers_and_details_recheck_cancellation_revocation_and_the_admitted_session(
         });
         assert_eq!(result.unwrap_err(), "AUTH_REQUIRED");
         credential.update_auth_time();
-        let result = storage.load_timeline_index(&stop, |conn, check| {
-            let rows = read_index_rows(conn, 1767225600000.0, 1767225660000.0, check)?;
-            credential.invalidate_session();
-            if unlock_again {
-                credential.update_auth_time();
-            }
-            Ok(rows)
-        });
+        let result = storage.read_timeline_range(
+            "test_index_revoke",
+            &stop,
+            credential.session_marker(),
+            |conn, check| {
+                let rows = read_index_rows(conn, 1767225600000.0, 1767225660000.0, None, check)?;
+                credential.invalidate_session();
+                if unlock_again {
+                    credential.update_auth_time();
+                }
+                Ok(rows)
+            },
+        );
         assert_eq!(result.unwrap_err(), "AUTH_REQUIRED");
     }
     assert!(storage
@@ -461,7 +466,7 @@ fn index_reads_are_unsampled_covering_and_independent_of_encrypted_payloads() {
         DROP TABLE page_icons;",
     )
     .unwrap();
-    let rows = read_index_rows(&conn, 1767225600000.0, 1767226800000.0, &|| Ok(())).unwrap();
+    let rows = read_index_rows(&conn, 1767225600000.0, 1767226800000.0, None, &|| Ok(())).unwrap();
     assert_eq!(rows.len(), 1019);
     assert!(rows
         .windows(2)
@@ -498,7 +503,7 @@ fn index_includes_exact_outside_neighbours_and_duplicate_timestamp_order() {
     )
     .unwrap();
     let base = 1767225600000.0;
-    let rows = read_index_rows(&conn, base + 95000.25, base + 125000.75, &|| Ok(())).unwrap();
+    let rows = read_index_rows(&conn, base + 95000.25, base + 125000.75, None, &|| Ok(())).unwrap();
     assert_eq!(
         rows,
         [
@@ -507,12 +512,12 @@ fn index_includes_exact_outside_neighbours_and_duplicate_timestamp_order() {
             TimelineIndexEntry(6, 1767225750000)
         ]
     );
-    let rows = read_index_rows(&conn, base + 90000.0, base + 150000.0, &|| Ok(())).unwrap();
+    let rows = read_index_rows(&conn, base + 90000.0, base + 150000.0, None, &|| Ok(())).unwrap();
     assert_eq!(
         rows.iter().map(|entry| entry.0).collect::<Vec<_>>(),
         [3, 4, 21, 5, 6, 22, 7]
     );
-    let gap = read_index_rows(&conn, base + 85000.0, base + 86000.0, &|| Ok(())).unwrap();
+    let gap = read_index_rows(&conn, base + 85000.0, base + 86000.0, None, &|| Ok(())).unwrap();
     assert_eq!(gap.iter().map(|entry| entry.0).collect::<Vec<_>>(), [3, 4]);
     for (offset, expected) in [
         (90000.0, 21),
@@ -521,12 +526,36 @@ fn index_includes_exact_outside_neighbours_and_duplicate_timestamp_order() {
         (135000.1, 6),
         (150000.0, 22),
     ] {
-        let nearest =
-            read_nearest_rows(&conn, base + offset, &|| Ok(()), &mut Timings::default()).unwrap();
+        let nearest = read_nearest_rows(
+            &conn,
+            base + offset,
+            None,
+            &|| Ok(()),
+            &mut Timings::default(),
+        )
+        .unwrap();
         assert_eq!(nearest[0].id, expected);
     }
+    assert!(read_nearest_rows(
+        &conn,
+        base + 105_000.0,
+        Some(14_999.0),
+        &|| Ok(()),
+        &mut Timings::default(),
+    )
+    .unwrap()
+    .is_empty());
+    let nearby = read_nearest_rows(
+        &conn,
+        base + 105_000.0,
+        Some(15_000.0),
+        &|| Ok(()),
+        &mut Timings::default(),
+    )
+    .unwrap();
+    assert_eq!(nearby[0].id, 21);
     assert_eq!(
-        read_index_rows(&conn, base, base + 1000.0, &|| Err(CANCELLED.into())).unwrap_err(),
+        read_index_rows(&conn, base, base + 1000.0, None, &|| Err(CANCELLED.into())).unwrap_err(),
         CANCELLED
     );
     for (start, end) in [
@@ -535,6 +564,6 @@ fn index_includes_exact_outside_neighbours_and_duplicate_timestamp_order() {
         (base, base),
         (base + 1.0, base),
     ] {
-        assert!(read_index_rows(&conn, start, end, &|| Ok(())).is_err());
+        assert!(read_index_rows(&conn, start, end, None, &|| Ok(())).is_err());
     }
 }

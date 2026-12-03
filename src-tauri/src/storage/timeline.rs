@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,6 +90,18 @@ impl StorageState {
         })
     }
 
+    pub fn get_timeline_overview_headers(
+        &self,
+        range_ms: Range<f64>,
+        bucket_ms: i64,
+        limit: i64,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Vec<TimelineRecord>, String> {
+        self.load_timeline_records(cancelled, "overview_headers", |conn, check, timings| {
+            read_overview_headers(conn, range_ms, bucket_ms, limit, check, timings)
+        })
+    }
+
     pub fn get_timeline_details(
         &self,
         ids: &[i64],
@@ -103,10 +115,11 @@ impl StorageState {
     pub fn get_timeline_nearest(
         &self,
         time_ms: f64,
+        max_distance_ms: Option<f64>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Vec<TimelineRecord>, String> {
         self.load_timeline_records(cancelled, "nearest", |conn, check, timings| {
-            read_nearest_rows(conn, time_ms, check, timings)
+            read_nearest_rows(conn, time_ms, max_distance_ms, check, timings)
         })
     }
 
@@ -114,36 +127,42 @@ impl StorageState {
         &self,
         start_ms: f64,
         end_ms: f64,
+        sample_bucket_ms: Option<i64>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Vec<TimelineIndexEntry>, String> {
-        self.load_timeline_index(cancelled, |conn, check| {
-            read_index_rows(conn, start_ms, end_ms, check)
+        let session = self.credential_state.session_marker();
+        self.read_timeline_range("get_timeline_index", cancelled, session, |conn, check| {
+            read_index_rows(conn, start_ms, end_ms, sample_bucket_ms, check)
         })
     }
 
-    fn load_timeline_index(
+    pub(super) fn check_timeline_read(
         &self,
+        cancelled: &AtomicBool,
+        session: Option<Instant>,
+    ) -> Result<(), String> {
+        if cancelled.load(Ordering::Acquire) {
+            Err(CANCELLED.to_owned())
+        } else if !self.credential_state.is_session_valid()
+            || self.credential_state.silent_read_auth_required()
+            || self.credential_state.session_marker() != session
+        {
+            Err("AUTH_REQUIRED".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn read_timeline_range<T>(
+        &self,
+        purpose: &'static str,
         cancelled: &Arc<AtomicBool>,
-        read: impl FnOnce(
-            &Connection,
-            &dyn Fn() -> Result<(), String>,
-        ) -> Result<Vec<TimelineIndexEntry>, String>,
-    ) -> Result<Vec<TimelineIndexEntry>, String> {
-        let admitted_session = self.credential_state.session_marker();
-        let check = || {
-            if cancelled.load(Ordering::Acquire) {
-                Err(CANCELLED.to_owned())
-            } else if !self.credential_state.is_session_valid()
-                || self.credential_state.silent_read_auth_required()
-                || self.credential_state.session_marker() != admitted_session
-            {
-                Err("AUTH_REQUIRED".to_owned())
-            } else {
-                Ok(())
-            }
-        };
+        session: Option<Instant>,
+        read: impl FnOnce(&Connection, &dyn Fn() -> Result<(), String>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let check = || self.check_timeline_read(cancelled, session);
         check()?;
-        let mut conn = self.open_read_connection_named("get_timeline_index")?;
+        let mut conn = self.open_read_connection_named(purpose)?;
         check()?;
         let stop = Arc::clone(cancelled);
         let credentials = Arc::clone(&self.credential_state);
@@ -151,9 +170,9 @@ impl StorageState {
             stop.load(Ordering::Acquire)
                 || !credentials.is_session_valid()
                 || credentials.silent_read_auth_required()
-                || credentials.session_marker() != admitted_session
+                || credentials.session_marker() != session
         })?;
-        // All three index seeks must observe the same database snapshot.
+        // Boundary seeks and range rows must come from the same snapshot.
         let transaction = cancellation
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
@@ -178,18 +197,7 @@ impl StorageState {
         let started = Instant::now();
         let mut timings = Timings::default();
         let admitted_session = self.credential_state.session_marker();
-        let check = || {
-            if cancelled.load(Ordering::Acquire) {
-                Err(CANCELLED.to_owned())
-            } else if !self.credential_state.is_session_valid()
-                || self.credential_state.silent_read_auth_required()
-                || self.credential_state.session_marker() != admitted_session
-            {
-                Err("AUTH_REQUIRED".to_owned())
-            } else {
-                Ok(())
-            }
-        };
+        let check = || self.check_timeline_read(cancelled, admitted_session);
         let result = (|| {
             check()?;
             let raw = {
@@ -350,6 +358,63 @@ fn timeline_rows_sql_with_details(bucket: Option<i64>, include_details: bool) ->
     )
 }
 
+fn read_overview_headers(
+    conn: &Connection,
+    range_ms: Range<f64>,
+    bucket_ms: i64,
+    limit: i64,
+    check: &dyn Fn() -> Result<(), String>,
+    timings: &mut Timings,
+) -> Result<Vec<RawTimelineRow>, String> {
+    if bucket_ms <= 0 || bucket_ms % 1000 != 0 {
+        return Err("Invalid timeline sample bucket".into());
+    }
+    let timestamp_seconds = |ms: f64| {
+        if !ms.is_finite() || ms % bucket_ms as f64 != 0.0 {
+            return Err("Unaligned timeline sample range".to_owned());
+        }
+        DateTime::<Utc>::from_timestamp_millis(ms as i64)
+            .map(|date| date.timestamp())
+            .ok_or_else(|| "Invalid timeline timestamp".to_owned())
+    };
+    let start = timestamp_seconds(range_ms.start)?;
+    let end = timestamp_seconds(range_ms.end)?;
+    let bucket = bucket_ms / 1000;
+    if end <= start || (end - start) / bucket > limit.clamp(1, 500) {
+        return Err("Invalid timeline sample range".into());
+    }
+    check()?;
+    // One covering-index seek per bucket, even across years of dense history.
+    let sql = format!(
+        "WITH RECURSIVE buckets(bucket_start) AS (
+             VALUES(?1)
+             UNION ALL SELECT bucket_start + ?3 FROM buckets WHERE bucket_start + ?3 < ?2
+         )
+         SELECT {} FROM buckets CROSS JOIN screenshots s ON s.id = (
+             SELECT id FROM screenshots INDEXED BY idx_screenshots_deleted_created_at
+             WHERE is_deleted = 0
+               AND created_at >= datetime(bucket_start, 'unixepoch')
+               AND created_at < datetime(bucket_start + ?3, 'unixepoch')
+             ORDER BY created_at, id LIMIT 1
+         )
+         ORDER BY s.created_at, s.id",
+        timeline_projection(false),
+    );
+    let started = Instant::now();
+    let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
+    let result = statement
+        .query_map(params![start, end, bucket], RawTimelineRow::from_row)
+        .map_err(|error| error.to_string())?
+        .map(|row| {
+            check()?;
+            row.map_err(|error| error.to_string())
+        })
+        .collect();
+    timings.sql = started.elapsed();
+    timings.sql_vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+    result
+}
+
 fn read_rows(
     conn: &Connection,
     start_ts: f64,
@@ -501,22 +566,78 @@ const INDEX_RANGE_SQL: &str = "SELECT id, CAST(strftime('%s', created_at) AS INT
     WHERE is_deleted = 0 AND created_at BETWEEN ?1 AND ?2
     ORDER BY created_at ASC, id ASC";
 
+const INDEX_NEXT_SAMPLE_SQL: &str = "SELECT id, CAST(strftime('%s', created_at) AS INTEGER) * 1000
+    FROM screenshots INDEXED BY idx_screenshots_deleted_created_at
+    WHERE is_deleted = 0 AND created_at BETWEEN datetime(?1, 'unixepoch') AND ?2
+    ORDER BY created_at ASC, id ASC LIMIT 1";
+const MAX_INDEX_BUCKETS: i64 = 2046;
+
+fn read_index_sample_rows(
+    conn: &Connection,
+    start: i64,
+    end: i64,
+    end_text: &str,
+    bucket: i64,
+    check: &dyn Fn() -> Result<(), String>,
+    entries: &mut Vec<TimelineIndexEntry>,
+) -> Result<(), String> {
+    let mut statement = conn
+        .prepare(INDEX_NEXT_SAMPLE_SQL)
+        .map_err(|error| error.to_string())?;
+    let mut pivot = start;
+    // Seek directly past the selected capture's bucket. Empty buckets and the
+    // remaining captures in occupied buckets need no scan or row-key unwrap.
+    while pivot <= end {
+        check()?;
+        let entry = statement
+            .query_row(params![pivot, end_text], |row| {
+                Ok(TimelineIndexEntry(row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(entry) = entry else { break };
+        let next = ((entry.1 / 1000).div_euclid(bucket) + 1) * bucket;
+        if next <= pivot {
+            return Err("Invalid timeline sample timestamp".into());
+        }
+        pivot = next;
+        entries.push(entry);
+    }
+    Ok(())
+}
+
 fn read_index_rows(
     conn: &Connection,
     start_ms: f64,
     end_ms: f64,
+    sample_bucket_ms: Option<i64>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<Vec<TimelineIndexEntry>, String> {
     if !start_ms.is_finite() || !end_ms.is_finite() || start_ms >= end_ms {
         return Err("Invalid timeline index range".into());
     }
-    let format = |time: f64| {
+    let utc = |time: f64| {
         DateTime::<Utc>::from_timestamp_millis(time.floor() as i64)
-            .map(|date| date.format("%Y-%m-%d %H:%M:%S").to_string())
             .ok_or_else(|| "Invalid timeline timestamp".to_owned())
     };
-    let start = format(start_ms)?;
-    let end = format(end_ms)?;
+    let start_time = utc(start_ms)?;
+    let end_time = utc(end_ms)?;
+    let bucket_seconds = match sample_bucket_ms {
+        Some(ms) if ms > 0 && ms % 1000 == 0 => {
+            let bucket = ms / 1000;
+            let buckets = end_time.timestamp().div_euclid(bucket)
+                - start_time.timestamp().div_euclid(bucket)
+                + 1;
+            if buckets > MAX_INDEX_BUCKETS {
+                return Err("Too many timeline index buckets".into());
+            }
+            Some(bucket)
+        }
+        Some(_) => return Err("Invalid timeline index bucket".into()),
+        None => None,
+    };
+    let start = start_time.format("%Y-%m-%d %H:%M:%S").to_string();
+    let end = end_time.format("%Y-%m-%d %H:%M:%S").to_string();
     let mut result = Vec::new();
     // Include the immediate outside neighbours so empty spans and viewport
     // edges resolve against the complete history, just like nearest selection.
@@ -537,19 +658,31 @@ fn read_index_rows(
     }
     let after = neighbour(NEAREST_AFTER_SQL, &end)?;
     check()?;
-    let mut statement = conn
-        .prepare(INDEX_RANGE_SQL)
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map(params![start, end], |row| {
-            Ok(TimelineIndexEntry(row.get(0)?, row.get(1)?))
-        })
-        .map_err(|error| error.to_string())?;
     // Keep the left bracket first and the right bracket last, without sorting
     // or reading screenshot payloads for a potentially large visible range.
-    for row in rows {
-        check()?;
-        result.push(row.map_err(|error| error.to_string())?);
+    if let Some(bucket) = bucket_seconds {
+        read_index_sample_rows(
+            conn,
+            start_time.timestamp(),
+            end_time.timestamp(),
+            &end,
+            bucket,
+            check,
+            &mut result,
+        )?;
+    } else {
+        let mut statement = conn
+            .prepare(INDEX_RANGE_SQL)
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![start, end], |row| {
+                Ok(TimelineIndexEntry(row.get(0)?, row.get(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            check()?;
+            result.push(row.map_err(|error| error.to_string())?);
+        }
     }
     if let Some(entry) = after {
         result.push(entry);
@@ -561,10 +694,13 @@ fn read_index_rows(
 fn read_nearest_rows(
     conn: &Connection,
     time_ms: f64,
+    max_distance_ms: Option<f64>,
     check: &dyn Fn() -> Result<(), String>,
     timings: &mut Timings,
 ) -> Result<Vec<RawTimelineRow>, String> {
-    if !time_ms.is_finite() {
+    if !time_ms.is_finite()
+        || max_distance_ms.is_some_and(|distance| !distance.is_finite() || distance < 0.0)
+    {
         return Err("Invalid timeline timestamp".into());
     }
     let target = DateTime::<Utc>::from_timestamp_millis(time_ms.floor() as i64)
@@ -593,10 +729,11 @@ fn read_nearest_rows(
     }
     check()?;
     let seek_time = started.elapsed();
-    let rows = match nearest {
-        Some((id, _)) => read_rows_by_ids(conn, &[id], check, timings)?,
-        None => Vec::new(),
-    };
+    let rows =
+        match nearest.filter(|(_, distance)| max_distance_ms.is_none_or(|max| *distance <= max)) {
+            Some((id, _)) => read_rows_by_ids(conn, &[id], check, timings)?,
+            None => Vec::new(),
+        };
     timings.sql += seek_time;
     timings.sql_vm_steps += steps;
     Ok(rows)

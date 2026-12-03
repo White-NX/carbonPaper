@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import Timeline from './Timeline';
 import WorkspaceTimelines from './WorkspaceTimelines';
 import { useSelectedSnapshot } from '../hooks/useSelectedSnapshot';
-import { fetchImage, fetchThumbnailBatch, getTimeline, getTimelineDetails, getTimelineDensity, getTimelineIndex, getTimelineNearest } from '../lib/monitor_api';
+import { fetchImage, fetchThumbnailBatch, getTimeline, getTimelineDetails, getTimelineDensity, getTimelineIndex, getTimelineNearest, getTimelineUsage } from '../lib/monitor_api';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key) => key, i18n: { language: 'en' } }) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()) }));
@@ -12,7 +12,7 @@ vi.mock('../lib/monitor_api', () => ({
   getTimeline: vi.fn(), getTimelineDetails: vi.fn(async () => []),
   getTimelineDensity: vi.fn(async () => []), fetchThumbnailBatch: vi.fn(async () => ({})),
   getTimelineNearest: vi.fn(), fetchImage: vi.fn(async () => 'data:image/png;base64,original'),
-  getTimelineIndex: vi.fn(), getScreenshotDetails: vi.fn(),
+  getTimelineIndex: vi.fn(), getTimelineUsage: vi.fn(), getScreenshotDetails: vi.fn(),
 }));
 vi.mock('../hooks/useTimelineCamera', async () => {
   const { useEffect, useMemo, useRef } = await import('react');
@@ -51,7 +51,7 @@ vi.mock('./timeline/DensityBackdrop', () => ({
 }));
 vi.mock('./timeline/SessionBand', () => ({
   default: ({ blocks }) => <div data-testid="events">{blocks.flatMap((block) => block.segments.map((segment) =>
-    <span key={`${block.id}-${segment.start}`} data-timeline-item="session">{segment.windowTitle}</span>))}</div>,
+    <span key={`${block.id}-${segment.start}`} data-timeline-item="session">{segment.windowTitle ?? segment.appName}</span>))}</div>,
 }));
 vi.mock('./timeline/SearchMarkerLayer', () => ({
   default: ({ markers = [], onSelectMarker }) => <div data-testid="markers">{markers.map((marker) => (
@@ -77,6 +77,7 @@ beforeEach(() => {
   reads = [];
   getTimelineDetails.mockReset().mockResolvedValue([]);
   getTimelineIndex.mockReset().mockResolvedValue([]);
+  getTimelineUsage.mockReset().mockResolvedValue({ covered: [], active: [], processes: [] });
   fetchThumbnailBatch.mockReset().mockResolvedValue({});
   fetchImage.mockReset().mockResolvedValue('data:image/png;base64,original');
   getTimelineNearest.mockReset().mockResolvedValue({ id: 42, timestamp: 1767225660, process_name: 'app', window_title: 'actual nearest' });
@@ -223,7 +224,7 @@ it('discards details from before an explicit reset and after unmount', async () 
 
 it('pauses hidden timeline reads and shortcuts, then resumes the existing viewport', async () => {
   const view = render(<Timeline />);
-  fireEvent.keyDown(window, { key: '2' });
+  fireEvent.wheel(screen.getByTestId('timeline-track'), { ctrlKey: true, deltaY: 120 });
   await advance();
   const overview = screen.getByTestId('viewport');
   const before = { start: overview.dataset.start, end: overview.dataset.end };
@@ -241,6 +242,107 @@ it('pauses hidden timeline reads and shortcuts, then resumes the existing viewpo
   expect(screen.getByTestId('viewport').dataset.end).toBe(before.end);
   await advance();
   expect(reads).toHaveLength(2);
+});
+
+it('shows sampled application colors in the overview without requesting full history', async () => {
+  render(<Timeline />);
+  await advance();
+  getTimelineIndex.mockClear();
+  getTimelineUsage.mockClear();
+  fireEvent.keyDown(window, { key: '2' });
+  await advance();
+  expect(reads[0].signal.aborted).toBe(true);
+  await act(async () => reads[0].resolve(record('stale')));
+  expect(reads).toHaveLength(2);
+  const [start, end, limit, { sampleBucketMs }] = getTimeline.mock.lastCall;
+  expect(sampleBucketMs).toBeGreaterThan(0);
+  expect(start % sampleBucketMs).toBe(0);
+  expect(end % sampleBucketMs).toBe(0);
+  expect((end - start) / sampleBucketMs).toBeLessThanOrEqual(limit);
+  getTimelineDetails.mockResolvedValueOnce([{ id: 73, process_name: 'chrome.exe', window_title: 'Overview sample' }]);
+  await act(async () => { reads[1].resolve([{ id: 73, timestamp: 1767225540 }]); });
+  expect(getTimelineDensity).toHaveBeenLastCalledWith(expect.any(Number), expect.any(Number), 7_200_000, expect.any(Number));
+  const [previewStart, previewEnd, { sampleBucketMs: previewBucketMs }] = getTimelineIndex.mock.lastCall;
+  expect((previewEnd - previewStart) / previewBucketMs).toBeGreaterThan(1000);
+  expect(previewBucketMs).toBeLessThan(sampleBucketMs);
+  expect(getTimelineUsage).not.toHaveBeenCalled();
+  expect(screen.getByTestId('events')).toHaveTextContent('chrome.exe');
+  expect(screen.getByTestId('events')).not.toHaveTextContent('stale');
+});
+
+it('previews the exact nearby screenshot when the overview index has not loaded and opens it on click', async () => {
+  const nearest = { id: 74, timestamp: 1767220200, process_name: 'chrome.exe', window_title: 'Earlier screenshot' };
+  getTimelineNearest.mockResolvedValue(nearest);
+  getTimelineIndex.mockImplementation((_start, _end, { sampleBucketMs }) => (
+    sampleBucketMs ? new Promise(() => {}) : Promise.resolve([])
+  ));
+  const onSelect = vi.fn();
+  render(<Timeline onSelectEvent={onSelect} />);
+  fireEvent.keyDown(window, { key: '2' });
+  const track = screen.getByTestId('timeline-track');
+  fireEvent.pointerMove(track, { clientX: 400, clientY: 20 });
+  await advance();
+  expect(getTimelineNearest).toHaveBeenCalledOnce();
+  expect(getTimelineNearest).toHaveBeenCalledWith(1767225600000, {
+    signal: expect.any(AbortSignal), maxDistanceMs: 16 * 7 * 86_400_000 / 800,
+  });
+  expect(screen.getByRole('tooltip')).toHaveTextContent('Earlier screenshot');
+  expect(fetchImage).toHaveBeenCalledWith(74);
+
+  fireEvent.pointerDown(track, { clientX: 400, clientY: 20, button: 0 });
+  fireEvent.pointerUp(track, { clientX: 400, clientY: 20, button: 0 });
+  fireEvent.click(track, { clientX: 400, clientY: 20, button: 0 });
+  expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: 74 }));
+  expect(getTimelineNearest).toHaveBeenCalledOnce();
+});
+
+it('sweeps dense overview thumbnails and opens the displayed screenshot in full resolution', async () => {
+  const start = Date.now();
+  const span = 30 * 86_400_000;
+  const frames = Array.from({ length: 80 }, (_, i) => {
+    const x = 320 + i;
+    return { id: i + 100, x, time: start + (x - 400) * span / 800 };
+  });
+  getTimelineIndex.mockImplementation(async (_start, _end, { sampleBucketMs }) => (
+    sampleBucketMs ? frames.map(({ id, time }) => [id, time]) : []
+  ));
+  fetchThumbnailBatch.mockImplementation(async (ids) => Object.fromEntries(
+    ids.map((id) => [id, `data:image/jpeg;base64,thumb${id}`]),
+  ));
+  const onSelect = vi.fn();
+  render(<Timeline onSelectEvent={onSelect} />);
+  await advance();
+  getTimelineIndex.mockClear();
+  fireEvent.keyDown(window, { key: '3' });
+  await advance();
+  await act(async () => reads[0].resolve([]));
+  await act(async () => reads[1].resolve([{ id: 11, timestamp: frames[0].time / 1000 }]));
+
+  const track = screen.getByTestId('timeline-track');
+  const sweep = frames.filter((_, i) => i % 5 === 0);
+  for (const { id, x } of sweep) {
+    fireEvent.pointerMove(track, { clientX: x, clientY: 20 });
+    expect(screen.getByRole('img', { name: 'timeline.snapshotPreview' })).toHaveAttribute('data-preview-id', String(id));
+    await act(async () => vi.advanceTimersByTimeAsync(25));
+  }
+  const { id, x } = sweep.at(-1);
+  const card = screen.getByRole('tooltip');
+  const image = within(card).getByRole('img');
+  expect(image).toHaveAttribute('data-preview-source', 'thumbnail');
+  expect(getTimelineNearest).not.toHaveBeenCalled();
+  expect(fetchImage).not.toHaveBeenCalled();
+
+  await act(async () => vi.advanceTimersByTimeAsync(100));
+  expect(getTimelineNearest).not.toHaveBeenCalled();
+  expect(fetchImage).toHaveBeenCalledExactlyOnceWith(id);
+  expect(screen.getByRole('tooltip')).toBe(card);
+  expect(within(card).getByRole('img')).toBe(image);
+  expect(image).toHaveAttribute('data-preview-id', String(id));
+  expect(image).toHaveAttribute('data-preview-source', 'original');
+  fireEvent.pointerDown(track, { clientX: x, clientY: 20, button: 0 });
+  fireEvent.pointerUp(track, { clientX: x, clientY: 20, button: 0 });
+  fireEvent.click(track, { clientX: x, clientY: 20, button: 0 });
+  expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id }));
 });
 
 it('defers a source screenshot jump until the home timeline is visible', async () => {
@@ -378,13 +480,45 @@ it('selects the actual nearest snapshot on a bar click and moves the playhead to
   await act(async () => reads[0].resolve(record('sampled event')));
   const track = screen.getByTestId('timeline-track');
   const viewport = { ...screen.getByTestId('viewport').dataset };
-  fireEvent.pointerDown(track, { clientX: 510, clientY: 20, button: 0 });
-  fireEvent.pointerUp(track, { clientX: 510, clientY: 20, button: 0 });
-  await act(async () => fireEvent.click(screen.getByText('sampled event'), { clientX: 510, clientY: 20, button: 0 }));
-  expect(getTimelineNearest).toHaveBeenCalledWith(1767225710000, { signal: expect.any(AbortSignal) });
+  fireEvent.pointerDown(track, { clientX: 470, clientY: 20, button: 0 });
+  fireEvent.pointerUp(track, { clientX: 470, clientY: 20, button: 0 });
+  await act(async () => fireEvent.click(screen.getByText('sampled event'), { clientX: 470, clientY: 20, button: 0 }));
+  expect(getTimelineNearest).toHaveBeenCalledWith(1767225670000, { signal: expect.any(AbortSignal), maxDistanceMs: 15000 });
   expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: 42, timestamp: 1767225660000 }));
   expect(screen.getByTestId('timeline-playhead')).toHaveStyle({ left: '460px' });
   expect(screen.getByTestId('viewport').dataset).toMatchObject(viewport);
+});
+
+it.each(['empty', 'usage-only', 'isolated narrow'])('sets the playhead in a %s interval without opening a distant screenshot', async (interval) => {
+  const onSelect = vi.fn();
+  getTimelineIndex.mockResolvedValue([[1, 1767225600000], [42, 1767225900000]]);
+  getTimelineNearest.mockResolvedValue(null);
+  if (interval !== 'empty') {
+    getTimelineUsage.mockResolvedValue({
+      processes: ['msedge.exe'],
+      active: interval === 'usage-only'
+        ? [[1767225680000, 1767225780000, 0]]
+        : [[1767225720000, 1767225740000, 0]],
+    });
+  }
+  render(<Timeline onSelectEvent={onSelect} />);
+  await advance();
+  await act(async () => reads[0].resolve(record('sampled event')));
+  if (interval === 'usage-only') expect(screen.getByTestId('events')).toHaveTextContent('msedge.exe');
+  const track = screen.getByTestId('timeline-track');
+  if (interval === 'isolated narrow') {
+    expect(screen.getByTestId('events')).not.toHaveTextContent('msedge.exe');
+    const viewport = { ...screen.getByTestId('viewport').dataset };
+    fireEvent.doubleClick(track, { clientX: 530, clientY: 20 });
+    expect(screen.getByTestId('viewport').dataset).toMatchObject(viewport);
+  }
+  fireEvent.pointerMove(track, { clientX: 530, clientY: 20 });
+  expect(screen.queryByRole('tooltip')).toBeNull();
+  await act(async () => fireEvent.click(track, { clientX: 530, clientY: 20, button: 0 }));
+  expect(getTimelineNearest).toHaveBeenCalledWith(1767225730000, { signal: expect.any(AbortSignal), maxDistanceMs: 15000 });
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(null);
+  expect(screen.getByTestId('timeline-playhead')).toHaveStyle({ left: '530px' });
+  expect(fetchImage).not.toHaveBeenCalled();
 });
 
 it('pans on a drag and suppresses the resulting click without changing the selected snapshot', async () => {

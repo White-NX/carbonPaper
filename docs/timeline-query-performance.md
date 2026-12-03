@@ -35,40 +35,36 @@ it no longer repeats the grouping for each matching screenshot. Each response
 is capped at 500 records. Timestamp fields retain Unix seconds and RFC 3339 UTC
 semantics.
 
-## Exact hover identity
+## Hover preview identity
 
-`storage_get_timeline_index` reads every live screenshot ID and timestamp in the
-requested range from the existing covering time index, plus its immediate outside
-neighbours. The response consists of `[id, timestamp_ms]` pairs with explicit Unix
-milliseconds, sorted by timestamp and ID. It has no 500-record sampling cap and
-does not load screenshot payloads or unwrap CNG row keys. All three seeks share
-one read transaction and retain the timeline authentication, admitted-session and
-SQL cancellation checks.
+`storage_get_timeline_index` returns `[id, timestamp_ms]` pairs sorted by time and
+ID, plus the immediate outside neighbours. Detail views read every live
+screenshot in the requested range. Overview views use about one bucket per CSS
+pixel, with up to 2,046 buckets and two neighbours. Covering-index seeks skip the
+remaining captures in occupied buckets and jump over empty ones. Each index read
+uses one transaction with authentication, session and cancellation checks. The
+query reads only IDs and times.
 
 The frontend retains one index with a quarter-screen margin on each side in a
-compact array using 16 bytes per screenshot. Binary search resolves the pointer's
-exact ID before showing any image. Equal distances prefer the earlier timestamp;
-duplicate timestamps follow storage's last-ID-before / first-ID-after rule.
-Prefetch targets the exact IDs at screen/device-pixel positions, including both
-sides of floating-point midpoint boundaries. The compressed thumbnail cache is
-capped at 2,048 entries and 32 MiB; foreground originals retain the existing
-six-entry / 16 MiB cap. A missing exact thumbnail shows a loading state and receives
-queue priority. Evicted thumbnails can reload without bypassing missing-image
-retry backoff.
+compact array using 16 bytes per screenshot. In detail views, binary search
+chooses the exact nearest ID, with ties matching the storage lookup. Overview
+prefetch warms spaced positions across the viewport before filling in the gaps.
+While it warms, a cached screenshot within four CSS pixels can serve as the
+preview and becomes the selection at that pointer position. The compressed
+thumbnail cache is capped at 2,048 entries and 32 MiB. Foreground originals retain
+the six-entry / 16 MiB cap.
 
-The hover card appears only within 16 CSS pixels of the exact screenshot time,
-using the live camera zoom to convert the millisecond gap into screen distance.
-An unresolved target or a wider gap stays hidden and does not load an original
-or uncached labels. Index refreshes can reveal a new nearby capture while the
-pointer remains in a previously empty gap.
+The live camera zoom converts the 16-CSS-pixel hover radius to time. Detail views
+also cap that radius at 15 seconds. During movement the card can briefly hold its
+previous frame while a thumbnail loads. At rest the card shows the chosen frame
+or its loading state. A wider gap fades out without starting a full-image read.
 
-Originals and uncached labels wait for the existing 100 ms hover delay and load by
-the selected ID. Index refreshes run every five seconds, but cannot replace a
-stationary hover's chosen ID. Pointer-down hides the card while preserving that
-identity for click selection. A new pointer target or explicit records revision
-can select a new ID. Thumbnail arrivals and original decoding only fill or upgrade
-the chosen image; another screenshot is never used as its placeholder. Lock,
-inactive timelines, revision changes and unmount clear the index and image caches.
+Originals and uncached labels wait for the 100 ms hover delay and load by the
+selected ID. Detail indexes refresh every five seconds. Overviews near the
+present refresh at most once a minute. The selection stays fixed while the
+pointer remains at that position. Pointer-down hides the card while preserving
+the ID for click selection. Lock, inactive timelines, revision changes and
+unmount clear the index and image caches.
 
 Within one response, repeated references to a page icon reuse its decrypted text.
 A metadata process icon takes precedence and avoids decrypting the page icon.

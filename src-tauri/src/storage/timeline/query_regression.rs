@@ -31,6 +31,30 @@ fn fixture(rows: i64) -> (tempfile::TempDir, StorageState, Connection) {
 }
 
 #[test]
+fn overview_headers_seek_once_per_bucket_and_skip_empty_buckets() {
+    let (_temp, _storage, conn) = fixture(16_000);
+    conn.execute_batch(
+        "UPDATE screenshots SET created_at = datetime(1767225601 + id % 3598, 'unixepoch');
+         UPDATE screenshots SET created_at = '2026-01-01 00:00:00', is_deleted = 1 WHERE id = 1;
+         UPDATE screenshots SET created_at = '2026-01-01 00:00:01' WHERE id = 2;
+         UPDATE screenshots SET created_at = '2026-01-01 02:00:00' WHERE id = 3;
+         UPDATE screenshots SET created_at = '2026-01-01 03:00:00' WHERE id = 4;",
+    )
+    .unwrap();
+    let range = 1767225600000.0..1767236400000.0;
+    let bucket_ms = 3_600_000;
+    let mut timings = Timings::default();
+    assert!(
+        read_overview_headers(&conn, range.clone(), bucket_ms, 2, &|| Ok(()), &mut timings)
+            .is_err()
+    );
+    let rows = read_overview_headers(&conn, range, bucket_ms, 3, &|| Ok(()), &mut timings).unwrap();
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [2, 3]);
+    assert!(rows.iter().all(|row| row.key_enc.is_none()));
+    assert!(timings.sql_vm_steps < 500, "{}", timings.sql_vm_steps);
+}
+
+#[test]
 #[ignore = "offline query-plan comparison; synthetic rows only"]
 fn compare_regressed_query_plan() {
     for count in [1000, 4000] {
@@ -231,6 +255,41 @@ fn detail_id_batches_use_primary_key_seeks_before_and_after_analyze() {
 }
 
 #[test]
+fn overview_preview_index_seeks_occupied_buckets_and_preserves_range_neighbours() {
+    let (_temp, _storage, conn) = fixture(20_000);
+    conn.execute("UPDATE screenshots SET is_deleted = 1 WHERE id = 20", [])
+        .unwrap();
+    let base = 1767225600000.0;
+    let start = base + 2.0 * 60_000.0;
+    let end = base + 19_985.0 * 60_000.0;
+    let rows = read_index_rows(&conn, start, end, Some(1_200_000), &|| Ok(())).unwrap();
+    let expected: Vec<_> = [1, 2, 21]
+        .into_iter()
+        .chain((40..=19_980).step_by(20))
+        .chain([19_986])
+        .map(|id| TimelineIndexEntry(id, base as i64 + id * 60_000))
+        .collect();
+    assert_eq!(rows, expected);
+    assert!(read_index_rows(&conn, start, end, Some(1000), &|| Ok(())).is_err());
+
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {INDEX_NEXT_SAMPLE_SQL}"))
+        .unwrap()
+        .query_map(params![1767225600, "2026-01-14 12:31:00"], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("; ");
+    assert!(
+        plan.contains("COVERING INDEX idx_screenshots_deleted_created_at"),
+        "{plan}"
+    );
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+}
+
+#[test]
 fn nearest_snapshot_seeks_stay_bounded_and_skip_deleted_rows() {
     let (_temp, _storage, conn) = fixture(20000);
     conn.execute("UPDATE screenshots SET is_deleted = 1 WHERE id = 19999", [])
@@ -250,7 +309,7 @@ fn nearest_snapshot_seeks_stay_bounded_and_skip_deleted_rows() {
         ] {
             let mut timings = Timings::default();
             let rows =
-                read_nearest_rows(&conn, seconds * 1000.0, &|| Ok(()), &mut timings).unwrap();
+                read_nearest_rows(&conn, seconds * 1000.0, None, &|| Ok(()), &mut timings).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, expected);
             assert!(
@@ -281,18 +340,23 @@ fn nearest_snapshot_seeks_stay_bounded_and_skip_deleted_rows() {
 fn nearest_snapshot_handles_empty_history_invalid_times_and_cancellation() {
     let (_temp, _storage, conn) = fixture(1);
     conn.execute("DELETE FROM screenshots", []).unwrap();
-    assert!(
-        read_nearest_rows(&conn, 1767225600000.0, &|| Ok(()), &mut Timings::default())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(read_nearest_rows(
+        &conn,
+        1767225600000.0,
+        None,
+        &|| Ok(()),
+        &mut Timings::default()
+    )
+    .unwrap()
+    .is_empty());
     for time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
-        assert!(read_nearest_rows(&conn, time, &|| Ok(()), &mut Timings::default()).is_err());
+        assert!(read_nearest_rows(&conn, time, None, &|| Ok(()), &mut Timings::default()).is_err());
     }
     let mut timings = Timings::default();
     let result = read_nearest_rows(
         &conn,
         1767225600000.0,
+        None,
         &|| Err(CANCELLED.into()),
         &mut timings,
     );

@@ -84,6 +84,7 @@ pub use semantic_cache::SEMANTIC_CACHE_IDLE_TTL;
 pub use timeline::{TimelineIndexEntry, TimelineRecord};
 pub use types::*;
 pub(crate) use usage::categories::StoredCategory;
+pub use usage::TimelineUsage;
 pub(crate) use usage::UsageWriter;
 pub(crate) use vector_query_metrics::VectorQueryMetrics;
 
