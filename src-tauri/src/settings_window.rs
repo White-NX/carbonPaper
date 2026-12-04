@@ -53,7 +53,9 @@ fn navigation_target(tab: Option<String>, section: Option<String>) -> Navigation
                     | "capture"
                     | "organize"
                     | "ai"
+                    | "agent"
                     | "privacy"
+                    | "storage"
                     | "maintenance"
                     | "advanced"
                     | "about"
@@ -385,12 +387,16 @@ mod tests {
         let target = navigation_target(Some("unknown".into()), Some("https://example.com".into()));
         assert_eq!(target.tab, "general");
         assert!(target.section.is_none());
-        assert_eq!(
-            navigation_target(Some("advanced".into()), Some("ocr-repair".into()))
-                .section
-                .as_deref(),
-            Some("ocr-repair")
-        );
+        for (tab, section) in [
+            ("advanced", "ocr-repair"),
+            ("storage", "process-storage"),
+            ("agent", "credentials"),
+            ("ai", "ai-providers"),
+        ] {
+            let target = navigation_target(Some(tab.into()), Some(section.into()));
+            assert_eq!(target.tab, tab);
+            assert_eq!(target.section.as_deref(), Some(section));
+        }
     }
     #[test]
     fn small_high_dpi_screens_can_fit_the_window() {

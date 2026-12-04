@@ -118,11 +118,12 @@ describe('AiSearchPanel', () => {
     expect(c.start).toHaveBeenCalledWith('aiSearch.landing.cards.day.question');
   });
 
-  it('keeps guide questions available before configuration while preventing requests', () => {
+  it('offers model setup and disables the composer and guide questions before configuration', () => {
     const c = controller({ settings: { providers: [] }, provider: null });
     render(<AiSearchPanel controller={c} header={Header} />);
-    fireEvent.click(screen.getByRole('button', { name: 'aiSearch.landing.cards.day.question' }));
-    expect(screen.getByRole('textbox')).toHaveValue('aiSearch.landing.cards.day.question');
+    expect(screen.getByRole('button', { name: 'aiSearch.setup.button' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'aiSearch.landing.cards.day.question' })).toBeDisabled();
+    expect(screen.getByRole('textbox')).toBeDisabled();
     expect(screen.getByRole('button', { name: /aiSearch.send/ })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
     expect(c.start).not.toHaveBeenCalled();

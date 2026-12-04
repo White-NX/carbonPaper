@@ -261,10 +261,32 @@
 }
 
 .settings-surface { container-type: inline-size; }
+.settings-navigation, .settings-surface {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ide-border) transparent;
+}
 .settings-storage-overview { flex-direction: row; }
 .settings-choices { grid-template-columns: repeat(var(--settings-columns, 2), minmax(0, 1fr)); }
 .settings-disclosure > summary::-webkit-details-marker { display: none; }
 .settings-disclosure[open] > summary .settings-disclosure-chevron { transform: rotate(180deg); }
+.recap-budget-slider { appearance: none; background: transparent; }
+.recap-budget-slider::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(to right, var(--ide-accent) var(--recap-budget-position), var(--ide-border) 0);
+}
+.recap-budget-slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -6.5px;
+  border: 2px solid var(--ide-panel);
+  border-radius: 50%;
+  background: var(--ide-accent);
+  box-shadow: 0 0 0 1px var(--ide-accent);
+}
+.recap-budget-meter::-webkit-meter-bar { height: 6px; border: 0; border-radius: 999px; background: var(--ide-border); }
+.recap-budget-meter::-webkit-meter-optimum-value { border-radius: 999px; background: var(--ide-accent); }
 .settings-surface :is(button, input, select, textarea, summary, a):focus-visible {
   @apply outline-none brightness-90 dark:brightness-125;
 }

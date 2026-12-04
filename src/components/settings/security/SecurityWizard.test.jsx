@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { acknowledgeSecurityIntro } from '../../../lib/agent_access_api';
@@ -40,7 +40,14 @@ describe('security feature wizard', () => {
     render(<Harness />);
     await chooseSettings();
     await userEvent.click(screen.getByRole('radio', { name: /^自定义 / }));
-    fireEvent.change(screen.getByRole('combobox', { name: '自动锁定' }), { target: { value: '3600' } });
+    const timeout = screen.getByRole('combobox', { name: '自动锁定' });
+    await userEvent.click(timeout);
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeVisible();
+    expect(timeout).toHaveFocus();
+    await userEvent.click(timeout);
+    await userEvent.click(screen.getByRole('option', { name: '1 小时' }));
     expect(security.apply).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('button', { name: '保留当前设置' }));
     await waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
@@ -68,7 +75,8 @@ describe('security feature wizard', () => {
     render(<Harness />);
     await chooseSettings();
     await userEvent.click(screen.getByRole('radio', { name: /^自定义 / }));
-    fireEvent.change(screen.getByRole('combobox', { name: '自动锁定' }), { target: { value: '300' } });
+    await userEvent.click(screen.getByRole('combobox', { name: '自动锁定' }));
+    await userEvent.click(screen.getByRole('option', { name: '5 分钟' }));
     await userEvent.click(screen.getByRole('switch', { name: '无人值守智能体访问' }));
     await userEvent.click(screen.getByRole('button', { name: '接受风险并开启' }));
     await userEvent.click(screen.getByRole('button', { name: '应用设置' }));

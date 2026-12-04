@@ -295,10 +295,10 @@
       "missingProvider": "Previous model service removed",
       "manageModels": "Manage model services",
       "title": "Daily recap settings",
-      "description": "Organize completed periods and connect related tasks across the day.",
+      "description": "Summarize activity by period and bring it together in a daily recap.",
       "enabled": "Enable daily recaps",
       "provider": "Recap model",
-      "defaultProvider": "Use the default AI model",
+      "defaultProvider": "Use the default model",
       "language": "Recap language",
       "advanced": "Advanced settings",
       "request_output_tokens": "Output limit per request (including thinking, tokens)",
@@ -325,7 +325,52 @@
       "keySaved": "Saved; leave unchanged to keep the key",
       "keyPlaceholder": "Enter an API key",
       "semanticSearch": "Enable recap semantic search",
-      "semanticSearchHint": "Prepare a local index automatically to find recaps by meaning. Keyword search remains available when disabled."
+      "semanticSearchHint": "Prepare a local index automatically to find recaps by meaning. Keyword search remains available when disabled.",
+      "modelRequired": "Add a model service to enable and generate daily recaps.",
+      "chooseReplacement": "Choose another recap model",
+      "generationTiming": "When recaps are generated",
+      "scheduleHelp": "Recaps cover completed periods every four hours. Generation waits while a full-screen app is running.",
+      "manageBackground": "Open background processing",
+      "screeningConfig": "Screening settings",
+      "dailyBudget": "Daily usage limit",
+      "advancedBudget": "Advanced budget",
+      "customBudget": "Custom",
+      "choosePreset": "Choose a preset",
+      "applyPreset": "Apply preset",
+      "usageTitle": "Used today",
+      "usageUnavailable": "Today's usage is temporarily unavailable.",
+      "tokens": "tokens",
+      "capUsage": "{{used}} / {{limit}} tokens",
+      "usageLabels": {
+        "input": "Generation input",
+        "output": "Generation output",
+        "screening": "Screening input"
+      },
+      "usageReached": "Generation has reached its daily limit. Raise the limit to try again.",
+      "budgetGroups": {
+        "daily": "Daily limits",
+        "batch": "Per recap run",
+        "requests": "Requests and evidence"
+      },
+      "budgetRules": "Generation shares a daily allowance. Backfilled recaps count on the day they are generated. Request output includes reasoning and is limited by the model’s context.",
+      "pendingBudgetEdit": "Save or cancel your advanced budget edits first.",
+      "presetConflict": "This preset is below a current per-run limit. Lower that per-run limit to apply it.",
+      "presetPreview": "{{input}} input tokens and {{output}} output tokens per day.",
+      "saveBudget": "Save budget",
+      "presets": {
+        "economy": {
+          "name": "Economy",
+          "description": "For days with fewer records."
+        },
+        "balanced": {
+          "name": "Balanced",
+          "description": "For most workdays."
+        },
+        "ample": {
+          "name": "Ample",
+          "description": "Allows more for days with many records."
+        }
+      }
     },
     "errors": {
       "RECAP_INVALID_SUMMARY": "The period summary could not be generated. View activity details or try again.",
@@ -367,7 +412,7 @@
       "RECAP_WAITING_FOR_IDLE": "Processing will continue after the fullscreen app blocking background tasks closes.",
       "RECAP_INVALID_CORRECTION": "Choose a valid task and name.",
       "RECAP_NOTHING_TO_UNDO": "There is no correction to undo.",
-      "AI_NO_PROVIDER": "Configure a model in AI settings first.",
+      "AI_NO_PROVIDER": "Add a model in Model services first.",
       "AI_PROVIDER_NOT_FOUND": "The selected model was removed. Choose another model.",
       "AI_REMOTE_CONSENT_REQUIRED": "Allow screen text to be sent to the selected model services.",
       "AI_BUSY": "A recap is already being prepared.",
@@ -608,10 +653,12 @@
       "ai_embedding": "AI Embedding",
       "features": "Features",
       "capture": "Capture",
-      "organize": "Organize",
-      "privacy": "Privacy & Access",
-      "maintenance": "Maintenance",
-      "ai": "AI"
+      "organize": "Organize and recap",
+      "privacy": "Privacy and security",
+      "maintenance": "Search and maintenance",
+      "ai": "Model services",
+      "agent": "Agent access",
+      "storage": "Storage and backup"
     },
     "security": {
       "protection": {
@@ -675,7 +722,7 @@
       },
       "access": {
         "title": "Unattended Agent access",
-        "description": "Allow separately authorized Agents to read prepared text history independently of app locking.",
+        "description": "Agents with a credential can read prepared text records while the app is locked.",
         "active": "Unattended permission is active. Locking CarbonPaper leaves these credentials valid. Disabling permission revokes all of them.",
         "requirements": "Unattended access requires available protected components. Install or repair them under “Continue organizing after restart” in Privacy settings.",
         "preparing": "Preparing text history…",
@@ -687,9 +734,17 @@
           "waiting": "Text history needs an unlocked app to finish preparation. Unlock CarbonPaper, then continue preparation.",
           "error": "Preparation was interrupted. Continue preparation to retry.",
           "unavailable": "Protected components are unavailable. Install or repair them in Privacy settings.",
-          "disabled": "Unattended permission is off. Change the security level in Privacy settings to enable it."
+          "disabled": "Unattended access is off."
         },
-        "manageComponents": "Manage required components"
+        "manageComponents": "Manage required components",
+        "allow": "Allow unattended access",
+        "requiresComponents": "Protected components are required for unattended access.",
+        "enableConfirmation": "Agents with a credential can still read prepared text records while the app is locked. Windows verification is required.",
+        "disableTitle": "Turn off unattended access?",
+        "disableConfirmation": "Turning off access revokes all current unattended credentials.",
+        "disableAction": "Turn off access",
+        "enabledNotice": "Unattended access is on.",
+        "disabledNotice": "Unattended access is off."
       },
       "warning": {
         "title": "Enable unattended access?",
@@ -720,7 +775,7 @@
         "replace": "Replace",
         "revoke": "Revoke",
         "replaceMessage": "Replacing “{{label}}” copies a new credential once, then invalidates the previous credential. Update the Agent’s secret configuration.",
-        "delivery": "Windows verification is required. The credential is copied once to the Windows clipboard; paste it into the Agent’s local secret configuration. A lost credential must be replaced.",
+        "delivery": "Windows verification is required. The credential is copied once.",
         "preparing": "You can create or replace credentials and configure the Agent now. Credentials become usable once text history is ready.",
         "created": "Credential copied to the Windows clipboard. Paste it into the Agent’s local secret configuration now.",
         "replaced": "New credential copied. The previous credential has been revoked.",
@@ -775,7 +830,7 @@
         "selectDevice": "Select an available device"
       },
       "background_processing": {
-        "title": "Background organization",
+        "title": "Background processing",
         "label": "Continue organizing while locked",
         "description": "After one successful unlock, CarbonPaper can keep organizing records for this app session. Unlock again after restarting.",
         "refresh": "Refresh status",
@@ -1007,10 +1062,10 @@
         "noStats": "No process statistics available",
         "unknownProcess": "Unknown process",
         "others": "Others",
-        "itemSummary": "{{count}} shots · {{percent}}%",
+        "itemSummary": "{{count}} snapshots ({{percent}}%)",
         "queueRunning": "Background cleanup: OCR {{ocr}}, screenshots {{screenshots}}",
         "back": "Back",
-        "detailSubtitle": "Monthly thumbnail pagination",
+        "detailSubtitle": "Snapshots by month",
         "deleteProcess": "Delete process screenshots",
         "deleteMonth": "Delete this month",
         "deleteSelected": "Delete {{count}} screenshots",
@@ -1232,39 +1287,39 @@
       },
       "content_filter": {
         "title": "Content Filter",
-        "level_label": "Privacy Protection Level",
+        "level_label": "Keyword filtering",
         "levels": {
           "standard": {
             "title": "Standard Protection",
-            "description": "Filter the selected categories of explicit content and personal information before sharing screenshot text with AI tools."
+            "description": "Filter all keyword categories."
           },
           "minimal": {
             "title": "Minimal Filtering",
-            "description": "Filter illicit transactions, violent threats and related content while keeping more ordinary discussion."
+            "description": "Filter illegal transactions and conduct, as well as violence, hatred, and harm."
           },
           "off": {
             "title": "Off",
-            "description": "All screenshot content may be sent to your AI provider."
+            "description": "Keyword filtering is off. Personal information detection has its own setting."
           },
           "custom": {
             "title": "Custom",
-            "description": "Category selection has been manually customized."
+            "description": "Filter the selected categories."
           }
         },
-        "advanced_toggle": "Advanced Options",
+        "advanced_toggle": "Filter categories",
         "filter_mode": {
-          "label": "Filter Behavior",
+          "label": "When content matches",
           "reject": {
             "title": "Reject Entire Snapshot",
-            "description": "Withhold the whole snapshot when it contains sensitive content or personal information."
+            "description": "Skip the entire snapshot when it contains matching terms or personal information."
           },
           "remove_paragraph": {
             "title": "Remove Affected Paragraphs",
-            "description": "Remove only the text paragraphs that contain sensitive content or personal information; the rest of the snapshot is still returned."
+            "description": "Remove paragraphs that contain matching terms or personal information."
           },
           "mask": {
             "title": "Mask Sensitive Words",
-            "description": "Cover sensitive words and personal information where they appear; the surrounding text is still returned."
+            "description": "Mask matching terms and personal information while keeping the surrounding text."
           }
         },
         "categories": {
@@ -1276,7 +1331,7 @@
         },
         "pii": {
           "title": "Personal Information Detection",
-          "description": "Find phone numbers, ID numbers, bank card numbers, passwords and other personal information in content returned to AI tools, and handle it with the selected filter behavior.",
+          "description": "Apply the selected method to personal information in query results.",
           "entity_types_label": "Entity Types to Detect",
           "entity_types": {
             "PHONE_NUMBER": "Phone Numbers",
@@ -1289,10 +1344,11 @@
           },
           "long_numbers": {
             "title": "Hide Long Numbers",
-            "description": "Replace numbers of 11 or more digits that match no specific type, such as order and tracking numbers."
+            "description": "Mask unrecognized numbers with 11 or more digits."
           }
         }
-      }
+      },
+      "connectionSection": "Connection service"
     },
     "backup": {
       "error_password_mismatch": "Passwords do not match",
@@ -1437,7 +1493,7 @@
       "privacy": "Manage unlocking and background access.",
       "advanced": "Adjust processing performance and inspect components when needed.",
       "about": "Version, updates, and project information.",
-      "ai": "Connect model service and manage access for external AI assistants."
+      "ai": "Choose the models used by AI search and Daily Recap."
     },
     "feedback": {
       "loading": "Loading…",
@@ -1461,7 +1517,7 @@
       "unknown": "Status unavailable"
     },
     "maintenance": {
-      "manageIndexes": "Manage search indexes",
+      "manageIndexes": "Search indexes",
       "thumbnails": {
         "title": "Screenshot previews",
         "description": "Prepare thumbnails to make browsing your screenshot history smoother.",
@@ -1470,7 +1526,8 @@
         "stop": "Stop",
         "resume": "Continue preparing",
         "stopped": "Preparation stopped. You can continue at any time."
-      }
+      },
+      "tasks": "Maintenance tasks"
     },
     "about": {
       "updates": "App updates",
@@ -1506,15 +1563,14 @@
       "advanced": "Advanced settings",
       "providers": {
         "title": "Model services",
-        "description": "Choose a service and enter your API key to get started. Ollama and LM Studio running on this computer are also supported.",
         "add": "Add service",
         "empty": "No model service yet. Add one to use AI search.",
         "default_badge": "Default",
-        "local_badge": "This computer",
         "limited": "This model cannot look things up on its own, so AI search answers from a single search.",
         "make_default": "Make default",
         "edit": "Edit",
-        "delete": "Delete"
+        "delete": "Delete",
+        "configured": "Configured services"
       },
       "fields": {
         "preset": "Common services",
@@ -1557,9 +1613,8 @@
         "search_providers": "Search services",
         "no_matches": "No matching options",
         "narrow_search": "Type a name to find more options",
-        "common_services": "Common cloud services",
-        "local_services": "Local services",
-        "more_services": "More cloud services",
+        "common_services": "Common services",
+        "more_services": "More services",
         "discover": "Refresh service models",
         "discovered": "This service's model list is up to date.",
         "discovery_failed": "The model list is unavailable. You can choose an existing model or enter an ID.",
@@ -1588,6 +1643,18 @@
         "consent_message": "Allow AI to send relevant snapshot images to {{name}} to understand charts, layouts and other visual details. This takes effect when saved and can be turned off at any time.",
         "consent_accept": "Allow image access"
       }
+    },
+    "navigation": {
+      "application": "Application",
+      "connections": "Security and connections",
+      "data": "Data and system",
+      "pages": "Settings pages"
+    },
+    "modelsRequired": {
+      "title": "Set up a model first",
+      "loading": "Reading model settings…",
+      "readFailed": "Model settings are temporarily unavailable.",
+      "openFailed": "Could not open model settings. Try again."
     }
   },
   "dateTimePicker": {
@@ -2240,7 +2307,7 @@
     "placeholder": "Describe what to auto-archive (e.g. online orders and receipts)",
     "find": "Search Candidates",
     "intro": "Enter a description and calibrate samples to automatically archive matching snapshots.",
-    "modelMissing": "Reranking model is not installed. Please download it from Settings → Features.",
+    "modelMissing": "Download the reranking model from Organize and recap in Settings.",
     "examplesTitle": "Examples",
     "exampleReceipts": "Online orders and receipts",
     "exampleTravel": "Travel plans and itineraries",
@@ -2531,8 +2598,8 @@
     },
     "setup": {
       "title": "Connect a model service first",
-      "description": "AI search runs on your own model service. It can be an online one such as DeepSeek, or Ollama running on this computer.",
-      "button": "Open settings"
+      "description": "Add a model service to ask questions about your records.",
+      "button": "Set up a model"
     },
     "consent": {
       "title": "Send what the search finds to {{name}}?",
@@ -2663,6 +2730,6 @@
       "recommendation": "Choose “Relaxed (recommended)” unless unattended access is essential. It keeps the app unlocked after verification and preserves ordinary session-based Agent access.",
       "revoke": "Revoke an individual credential in Agent access settings, or disable unattended permission to revoke all credentials. Text already returned cannot be recalled."
     },
-    "credentials": "After enabling, create a separate credential for each Agent in AI → Agent access. Background organization and privacy filters are configured independently."
+    "credentials": "Manage unattended credentials under Agent access in Settings."
   }
 }

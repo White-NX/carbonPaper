@@ -36,6 +36,29 @@ async function addPreset(id) {
 }
 
 describe('simplified model services', () => {
+  it('notifies open model-dependent pages when saving the first service and deleting it', async () => {
+    let current = { providers: [], default_provider_id: null };
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'ai_get_model_catalog') return { providers: [] };
+      if (command === 'ai_save_provider') current = { providers: [{ ...args.provider, id: 'p' }], default_provider_id: 'p' };
+      if (command === 'ai_delete_provider') current = { providers: [], default_provider_id: null };
+      return current;
+    });
+    render(<AiProvidersSection />);
+    await screen.findByText('settings.ai.providers.empty');
+    fireEvent.click(screen.getByRole('button', { name: 'settings.ai.providers.add' }));
+    selectOption('settings.ai.fields.preset', 'kimi');
+    fireEvent.change(screen.getByLabelText('settings.ai.fields.api_key'), { target: { value: 'test-key' } });
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+    const remove = await screen.findByRole('button', { name: 'settings.ai.providers.delete Kimi' });
+    await waitFor(() => expect(remove).toBeEnabled());
+    fireEvent.click(remove);
+    await screen.findByText('settings.ai.providers.empty');
+    expect(invoke).toHaveBeenCalledWith('ai_delete_provider', { id: 'p' });
+    expect(invoke.mock.calls.filter(([command]) => command === 'settings_preferences_changed'))
+      .toEqual(Array(2).fill(['settings_preferences_changed', { keys: ['models'] }]));
+  });
+
   it.each([
     ['anthropic', 'claude-sonnet-5-5', 'https://api.anthropic.com', 'anthropic'],
     ['deepseek', 'deepseek-flash', 'https://api.deepseek.com/v1', 'openai_compatible'],
@@ -78,7 +101,7 @@ describe('simplified model services', () => {
     expect(custom).toHaveValue('glm-5.3');
     fireEvent.change(custom, { target: { value: 'my-model' } });
     fireEvent.change(screen.getByLabelText('settings.ai.fields.base_url'), { target: { value: 'https://example.com/v1' } });
-    fireEvent.change(screen.getByRole('combobox', { name: 'settings.ai.fields.context_mode' }), { target: { value: 'manual' } });
+    selectOption('settings.ai.fields.context_mode', 'manual');
     fireEvent.change(screen.getByLabelText('settings.ai.fields.context_tokens'), { target: { value: '64000' } });
     fireEvent.change(screen.getByLabelText('settings.ai.fields.api_key'), { target: { value: 'test-key' } });
     fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
@@ -193,7 +216,7 @@ describe('model discovery and image permission', () => {
     fireEvent.click(screen.getByText('settings.ai.advanced'));
     const permission = screen.getByRole('switch', { name: 'settings.ai.images.allow' });
     expect(permission).toHaveAttribute('aria-checked', 'false');
-    fireEvent.change(screen.getByRole('combobox', { name: 'settings.ai.images.capability' }), { target: { value: 'supported' } });
+    selectOption('settings.ai.images.capability', 'supported');
     expect(permission).toHaveAttribute('aria-checked', 'false');
     fireEvent.click(permission);
     const dialog = screen.getByRole('dialog', { name: 'settings.ai.images.consent_title' });
@@ -216,7 +239,7 @@ describe('model discovery and image permission', () => {
 async function edit({ manual = false } = {}) {
   fireEvent.click(await screen.findByRole('button', { name: 'settings.ai.providers.edit Local' }));
   fireEvent.click(screen.getByText('settings.ai.advanced'));
-  if (manual) fireEvent.change(screen.getByRole('combobox', { name: 'settings.ai.fields.context_mode' }), { target: { value: 'manual' } });
+  if (manual) selectOption('settings.ai.fields.context_mode', 'manual');
   return screen.getByRole('spinbutton', { name: 'settings.ai.fields.context_tokens' });
 }
 
@@ -241,13 +264,12 @@ describe('AI context budget settings', () => {
     expect(input).toHaveValue(1048576);
     selectOption('settings.ai.fields.model', 'small');
     expect(input).toHaveValue(64000);
-    const mode = screen.getByRole('combobox', { name: 'settings.ai.fields.context_mode' });
-    fireEvent.change(mode, { target: { value: 'manual' } });
+    selectOption('settings.ai.fields.context_mode', 'manual');
     expect(input).toBeEnabled();
     fireEvent.change(input, { target: { value: '48000' } });
     selectOption('settings.ai.fields.model', 'large');
     expect(input).toHaveValue(48000);
-    fireEvent.change(mode, { target: { value: 'auto' } });
+    selectOption('settings.ai.fields.context_mode', 'auto');
     expect(input).toHaveValue(1048576);
     fireEvent.change(screen.getByLabelText('settings.ai.fields.api_key'), { target: { value: 'test-key' } });
     fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
@@ -267,7 +289,7 @@ describe('AI context budget settings', () => {
     await waitFor(() => expect(screen.getByRole('combobox', { name: 'settings.ai.fields.model' })).toBeInTheDocument());
     expect(input).toBeEnabled();
     expect(input).toHaveValue(32768);
-    fireEvent.change(screen.getByRole('combobox', { name: 'settings.ai.fields.context_mode' }), { target: { value: 'auto' } });
+    selectOption('settings.ai.fields.context_mode', 'auto');
     expect(input).toBeDisabled();
     expect(input).toHaveValue(128000);
     fireEvent.click(screen.getByRole('button', { name: 'common.save' }));

@@ -1,6 +1,7 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { SettingsSegmentedControl, SettingsSwitch } from '../SettingsControls';
+import { SettingsSelect, SettingsSwitch } from '../SettingsControls';
+import { SettingsRow } from '../SettingsPrimitives';
 
 export default function ResourcePolicyCard({
   resourcePolicy,
@@ -22,21 +23,9 @@ export default function ResourcePolicyCard({
 
   return (
     <div className="space-y-3">
-      <div>
-        <label className="block font-semibold text-ide-text mb-1">{t('settings.general.resourcePolicy.label')}</label>
-        <p className="text-xs text-ide-muted">{t('settings.general.resourcePolicy.description')}</p>
-      </div>
-
-      <SettingsSegmentedControl
-        label={t('settings.general.resourcePolicy.label')}
-        value={resourcePolicy}
-        options={resourcePolicyOptions}
-        onChange={onResourcePolicyChange}
-        columns={4}
-        disabled={resourcePolicyLoading || gameModeLoading}
-      />
-
-      <p className="text-xs text-ide-muted">{selectedResourcePolicy.description}</p>
+      <SettingsRow label={t('settings.general.resourcePolicy.label')} description={selectedResourcePolicy.description}
+        control={<SettingsSelect value={resourcePolicy} options={resourcePolicyOptions} onChange={onResourcePolicyChange}
+          disabled={resourcePolicyLoading || gameModeLoading} />} />
 
       {resourcePolicy === 'custom' && (
         <div className="space-y-3 rounded-lg border border-ide-border/70 bg-ide-panel/40 p-3">

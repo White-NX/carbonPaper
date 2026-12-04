@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { Copy, Globe, Loader2, RefreshCw } from 'lucide-react';
+import { Copy, Loader2, RefreshCw } from 'lucide-react';
 import { withAuth } from '../../lib/auth_api';
 import { SettingsButton, SettingsSwitch } from './SettingsControls';
 import { SettingsDisclosure, SettingsDivider, SettingsGroup, SettingsRow, SettingsSection, SettingsStatus } from './SettingsPrimitives';
@@ -94,7 +94,7 @@ export default function BrowserExtensionSection() {
   });
 
   return (
-    <SettingsSection id="browser-extension" title={t('settings.extension.title')} icon={Globe}>
+    <SettingsSection id="browser-extension" title={t('settings.extension.title')}>
       <SettingsGroup>
         <SettingsRow label={t('settings.extension.enhance.global')} description={t('settings.extension.enhance.description')}
           control={<SettingsSwitch checked={enhanceEnabled === true} disabled={enhanceEnabled === null || saving || Boolean(installing)} onChange={toggle} />} />
@@ -129,7 +129,7 @@ export default function BrowserExtensionSection() {
         </SettingsDisclosure>
         <SettingsDisclosure title={t('settings.extension.connectionDetails')}>
           {sessions?.length ? <ul className="space-y-2 text-xs text-ide-muted">{sessions.map((session) =>
-            <li key={session.nmh_pid + '-' + session.cmd_pipe_name} className="break-all">{session.browser_exe_name || session.browser_exe_path} · {t('settings.extension.sessions.pid', { pid: session.browser_pid })}</li>)}</ul>
+            <li key={session.nmh_pid + '-' + session.cmd_pipe_name} className="break-all">{session.browser_exe_name || session.browser_exe_path} ({t('settings.extension.sessions.pid', { pid: session.browser_pid })})</li>)}</ul>
             : <p className="text-xs text-ide-muted">{t('settings.extension.sessions.empty')}</p>}
         </SettingsDisclosure>
       </SettingsGroup>
