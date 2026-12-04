@@ -1947,6 +1947,7 @@
   },
   "authMask": {
     "title": "已锁定",
+    "locked_status": "已锁定",
     "description": "CarbonPaper 会加密保存你的截图和识别出的文字。请通过 Windows Hello 验证身份后继续。",
     "authenticating": "正在验证...",
     "unlock_button": "通过验证解锁",

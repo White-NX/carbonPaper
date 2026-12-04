@@ -1947,6 +1947,7 @@
   },
   "authMask": {
     "title": "CarbonPaper is locked",
+    "locked_status": "Locked",
     "description": "CarbonPaper keeps your screenshots and recognized text encrypted. Verify your identity with Windows Hello to continue.",
     "authenticating": "Authenticating...",
     "unlock_button": "Unlock with PIN",
