@@ -222,6 +222,7 @@ export function useSelectedSnapshot() {
     setSelectedEvent(null);
     setSelectedDetails(null);
     setSelectedImageSrc(null);
+    setHighlightedEventId(null);
   }, []);
 
   const bumpTimelineRefresh = useCallback(() => {
