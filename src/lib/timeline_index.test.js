@@ -6,6 +6,9 @@ it('matches storage ties and duplicate timestamp IDs, including subsecond pointe
   for (const [time, id] of [[0, 1], [999.9, 1], [1000, 2], [1500, 2], [1500.1, 3], [1999, 3], [2000, 4], [3500, 4], [3500.1, 5], [6000, 5]]) {
     expect(index.nearest(time).id).toBe(id);
   }
+  expect(index.nearest(999.9, true)).toBeNull();
+  expect(index.nearest(1999.9, true).id).toBe(2);
+  expect(index.nearest(2000, true).id).toBe(4);
   expect(index.byteLength).toBe(5 * 16);
 });
 
@@ -17,7 +20,8 @@ it('distinguishes missing coverage from empty history and uses outside neighbour
   const gap = createTimelineIndex([[1, -100000], [2, 101000]], 0, 1000);
   expect(gap.nearest(500).id).toBe(1);
   expect(gap.nearest(501).id).toBe(2);
-  expect(timelineIndexedPreviewEvents(gap, 0, 1000).map((event) => event.id)).toEqual([1, 2]);
+  expect(gap.nearest(501, true).id).toBe(1);
+  expect(timelineIndexedPreviewEvents(gap, 0, 1000).map((event) => event.id)).toEqual([1]);
 });
 
 it('prefetches exact device-pixel targets omitted by coarse timeline samples', () => {

@@ -265,9 +265,10 @@ export const getTimelineUsage = async (startTimeMs, endTimeMs, { signal } = {}) 
 };
 
 /** Resolve against the full history, including screenshots omitted by sampling. */
-export const getTimelineNearest = async (timeMs, { signal, maxDistanceMs } = {}) => {
+export const getTimelineNearest = async (timeMs, { signal, maxDistanceMs, atOrBefore } = {}) => {
     const params = { timeMs };
     if (maxDistanceMs !== undefined) params.maxDistanceMs = maxDistanceMs;
+    if (atOrBefore) params.atOrBefore = true;
     const records = await invokeTimelineRead('storage_get_timeline_nearest', params, signal);
     return records?.[0] || null;
 };

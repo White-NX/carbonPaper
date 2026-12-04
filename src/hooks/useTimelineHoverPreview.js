@@ -4,7 +4,7 @@ import { createTimelineBatchQueue } from '../lib/timeline_batch_queue';
 import { subscribeTimelineImageInvalidation } from '../lib/timeline_image_cache';
 import { createTimelineRequestQueue } from '../lib/timeline_requests';
 import {
-  isTimelinePreviewNearby, timelineEventFromRecord, timelinePreviewRadiusMs,
+  isTimelinePreviewNearby, timelineEventFromRecord, timelinePreviewLookup,
 } from '../lib/timeline_interaction';
 import { createTimelinePreviewCache } from '../lib/timeline_preview_cache';
 import useTimelinePreviewThumbnails from './useTimelinePreviewThumbnails';
@@ -202,10 +202,10 @@ export default function useTimelineHoverPreview({
     const target = targetRef.current;
     if (!enabledRef.current || target?.time !== time || selected === undefined
       || (resolvedRef.current?.time === time && resolvedRef.current.event)) return;
-    const radius = timelinePreviewRadiusMs(target.zoom, target.width);
-    let candidate = isTimelinePreviewNearby(time, selected, target.zoom, target.width) ? selected : null;
+    const { lookup } = target;
+    let candidate = isTimelinePreviewNearby(time, selected, lookup) ? selected : null;
     const sampled = indexRef.current.index;
-    if (candidate && !foregroundRef.current && sampled?.sampled
+    if (candidate && !lookup.atOrBefore && !foregroundRef.current && sampled?.sampled
       && !thumbnails.has(candidate.id) && !cache.has(candidate.id)) {
       // While the viewport warms, a cached capture within a few pixels keeps
       // the sweep moving. This becomes the selection for this pointer position.
@@ -220,7 +220,7 @@ export default function useTimelineHoverPreview({
       }
     }
     const event = decorate(candidate);
-    resolvedRef.current = { time, event, radius, resolvedAt: performance.now() };
+    resolvedRef.current = { time, event, lookup, resolvedAt: performance.now() };
     if (!event) {
       hold();
       thumbnails.prioritize(null);
@@ -238,7 +238,7 @@ export default function useTimelineHoverPreview({
   }, [decorate, cache, thumbnails, startForeground, hold, present]);
 
   const nearestQueue = useMemo(() => createTimelineRequestQueue(
-    ({ start, radius }, signal) => getTimelineNearest(start, { signal, maxDistanceMs: radius }),
+    ({ start, lookup }, signal) => getTimelineNearest(start, { signal, ...lookup }),
     {
       onResult: (record, { start }) => {
         if (!enabledRef.current || targetRef.current?.time !== start) return;
@@ -254,7 +254,8 @@ export default function useTimelineHoverPreview({
   const show = useCallback((target) => {
     if (!enabledRef.current) return;
     const previousTarget = targetRef.current;
-    const nextTarget = { ...target, width };
+    const lookup = timelinePreviewLookup(target.zoom, width);
+    const nextTarget = { ...target, width, lookup };
     targetRef.current = nextTarget;
     if (previousTarget?.time === target.time && previousTarget.zoom === target.zoom && previousTarget.width === width) {
       setState((previous) => previous.visible && previous.target === previousTarget
@@ -263,15 +264,15 @@ export default function useTimelineHoverPreview({
     }
     cancelTimer(hoverTimerRef);
     const previous = resolvedRef.current;
-    const radius = timelinePreviewRadiusMs(target.zoom, width);
     nearestQueue.cancel();
     imageQueue.setIds([], { paused: true });
     detailsQueue.setIds([], { paused: true });
     foregroundRef.current = false;
     resolvedRef.current = null;
-    const indexed = indexRef.current.read(target.time);
+    const indexed = indexRef.current.read(target.time, lookup.atOrBefore);
     const selected = indexed !== undefined ? indexed
-      : previous?.time === target.time && previous.radius === radius
+      : previous?.time === target.time && previous.lookup.atOrBefore === lookup.atOrBefore
+        && previous.lookup.maxDistanceMs === lookup.maxDistanceMs
         && performance.now() - previous.resolvedAt < 500 ? previous.event : undefined;
     if (selected !== undefined) resolve(target.time, selected);
     else {
@@ -282,7 +283,7 @@ export default function useTimelineHoverPreview({
     hoverTimerRef.current = setTimeout(() => {
       foregroundRef.current = true;
       if (resolvedRef.current?.time === target.time) startForeground();
-      else nearestQueue.request({ start: target.time, end: target.time, radius });
+      else nearestQueue.request({ start: target.time, end: target.time, lookup });
       notifyBusy();
     }, HOVER_DELAY_MS);
   }, [width, resolve, imageQueue, detailsQueue, nearestQueue, thumbnails, notifyBusy, startForeground, hold]);
@@ -292,7 +293,7 @@ export default function useTimelineHoverPreview({
   useEffect(() => {
     const target = targetRef.current;
     if (target && !resolvedRef.current?.event) {
-      resolve(target.time, index.read(target.time));
+      resolve(target.time, index.read(target.time, target.lookup.atOrBefore));
       if (resolvedRef.current?.event) nearestQueue.cancel();
     }
   }, [index.index, index.read, resolve, nearestQueue]);
@@ -352,13 +353,13 @@ export default function useTimelineHoverPreview({
     };
   }, [enabled, revision, clear, cache, metadata, imageQueue, detailsQueue, nearestQueue]);
 
-  const read = useCallback((time) => {
+  const read = useCallback((time, atOrBefore) => {
     const resolved = resolvedRef.current;
     // Pointer-down hides the card before click selects it. Retain that chosen
     // identity until a new hover or revision, even after a long stationary hover.
-    if (resolved?.time === time) return resolved.event;
+    if (resolved?.time === time && (atOrBefore == null || resolved.lookup.atOrBefore === atOrBefore)) return resolved.event;
     if (indexRef.current.index?.sampled) return null;
-    return decorate(indexRef.current.read(time)) || null;
+    return decorate(indexRef.current.read(time, atOrBefore)) || null;
   }, [decorate]);
   const reportImageError = useCallback((id, source = 'original') => {
     if (source === 'thumbnail') thumbnails.remove(id);

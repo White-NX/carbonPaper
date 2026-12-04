@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isTimelinePreviewNearby,
   timelineEventFromRecord,
+  timelinePreviewLookup,
   timelinePreviewPosition,
   timelineWheelAction,
 } from './timeline_interaction';
@@ -13,13 +14,18 @@ describe('timeline snapshot coordinates', () => {
     expect(timelineEventFromRecord(null)).toBeNull();
   });
 
-  it('bounds selection by both pixel distance and elapsed time', () => {
-    expect(isTimelinePreviewNearby(1600, { timestamp: 0 }, 0.01)).toBe(true);
-    expect(isTimelinePreviewNearby(1601, { timestamp: 0 }, 0.01)).toBe(false);
-    expect(isTimelinePreviewNearby(15_000, { timestamp: 0 }, 0.0001)).toBe(true);
-    expect(isTimelinePreviewNearby(15_001, { timestamp: 0 }, 0.0001)).toBe(false);
-    expect(isTimelinePreviewNearby(1600, null, 0.01)).toBe(false);
-    expect(isTimelinePreviewNearby(1600, { timestamp: 0 }, 0)).toBe(false);
+  it('carries a detail capture forward up to the grouping limit and keeps the overview pixel radius', () => {
+    const event = { timestamp: 1000 };
+    const detail = timelinePreviewLookup(0.02, 800);
+    expect(isTimelinePreviewNearby(999, event, detail)).toBe(false);
+    expect(isTimelinePreviewNearby(1000, event, detail)).toBe(true);
+    expect(isTimelinePreviewNearby(31_000, event, detail)).toBe(true);
+    expect(isTimelinePreviewNearby(31_001, event, detail)).toBe(false);
+    expect(isTimelinePreviewNearby(1000, null, detail)).toBe(false);
+
+    const overview = timelinePreviewLookup(800 / 86_400_000, 800);
+    expect(isTimelinePreviewNearby(0, event, overview)).toBe(true);
+    expect(isTimelinePreviewNearby(event.timestamp - overview.maxDistanceMs - 1, event, overview)).toBe(false);
   });
 });
 

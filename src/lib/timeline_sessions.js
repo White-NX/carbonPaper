@@ -92,6 +92,26 @@ function groupSnapshots(events) {
   return groups;
 }
 
+/** Join adjacent observations of one app when either side has no capture to label it. */
+function mergeUsageOnlySessions(observed) {
+  const sessions = [];
+  for (const activity of observed) {
+    const previous = sessions[sessions.length - 1];
+    if (previous?.end === activity.start && (!previous.count || !activity.count)
+      && processKey(previous.appName) === processKey(activity.appName)) {
+      if (previous.count) {
+        previous.end = activity.end;
+      } else {
+        activity.start = previous.start;
+        sessions[sessions.length - 1] = activity;
+      }
+    } else {
+      sessions.push(activity);
+    }
+  }
+  return sessions;
+}
+
 /** Attach screenshots to measured activity and fill uncovered runs from captures. */
 export function buildSessions(events, { snapshotGroups, usage = null } = {}) {
   const screenshots = events || [];
@@ -100,7 +120,7 @@ export function buildSessions(events, { snapshotGroups, usage = null } = {}) {
   const covered = usage?.covered ?? active;
   const processNames = usage?.processes || [];
   const processKeys = processNames.map(processKey);
-  const sessions = active.map(([start, end, process]) => {
+  const observed = active.map(([start, end, process]) => {
     const appName = processNames[process];
     return {
       key: getActivityKey(appName, null),
@@ -115,6 +135,7 @@ export function buildSessions(events, { snapshotGroups, usage = null } = {}) {
       firstEvent: null,
     };
   });
+  const unobserved = [];
   let groupIndex = 0;
   let usageIndex = 0;
   let coverageIndex = 0;
@@ -129,7 +150,7 @@ export function buildSessions(events, { snapshotGroups, usage = null } = {}) {
     let activity;
     for (let i = usageIndex; app && active[i]?.[0] < timestamp + 1000; i += 1) {
       if (processKeys[active[i][2]] === app) {
-        activity = sessions[i];
+        activity = observed[i];
         break;
       }
     }
@@ -162,15 +183,16 @@ export function buildSessions(events, { snapshotGroups, usage = null } = {}) {
       }
       snapshotGroup = group;
       snapshotActivity = activityFromEvent(event, timestamp, Math.min(group.end, nextCoverage));
-      sessions.push(snapshotActivity);
+      unobserved.push(snapshotActivity);
       continue;
     }
 
     if (snapshotActivity && snapshotGroup === group) snapshotActivity.end = Math.min(snapshotActivity.end, timestamp);
     snapshotActivity = null;
-    sessions.push(activityFromEvent(event, timestamp, timestamp));
+    unobserved.push(activityFromEvent(event, timestamp, timestamp));
   }
-  return sessions.sort((left, right) => left.start - right.start || right.end - left.end);
+  return mergeUsageOnlySessions(observed).concat(unobserved)
+    .sort((left, right) => left.start - right.start || right.end - left.end);
 }
 
 /**

@@ -34,7 +34,7 @@ import { createTimelineBatchQueue } from '../lib/timeline_batch_queue';
 import {
   isTimelinePreviewNearby,
   timelineEventFromRecord,
-  timelinePreviewRadiusMs,
+  timelinePreviewLookup,
   timelineWheelAction,
 } from '../lib/timeline_interaction';
 
@@ -745,11 +745,11 @@ const Timeline = ({
   }, []);
 
   const selectionRequests = useMemo(() => createTimelineRequestQueue(
-    ({ start, radius }, signal) => getTimelineNearest(start, { signal, maxDistanceMs: radius }),
+    ({ start, lookup }, signal) => getTimelineNearest(start, { signal, ...lookup }),
     {
-      onResult: (record, { start, radius }) => {
+      onResult: (record, { start, lookup }) => {
         const event = timelineEventFromRecord(record);
-        selectSnapshot(event && Math.abs(event.timestamp - start) <= radius ? event : null, start);
+        selectSnapshot(isTimelinePreviewNearby(start, event, lookup) ? event : null, start);
       },
       onError: () => { if (!selectionPausedRef.current) setSelectionError(true); },
     },
@@ -894,13 +894,13 @@ const Timeline = ({
     suspendSearchFit();
     setIsFollowingNow(false);
     setSelectionError(false);
-    if (preview) {
+    const lookup = timelinePreviewLookup(camera.read().zoom, width);
+    if (preview && (!lookup.atOrBefore || isTimelinePreviewNearby(time, preview.snapshot, lookup))) {
       selectSnapshot(preview.snapshot, time);
     } else {
-      const zoom = camera.read().zoom;
-      const resolved = hoverPreviewRef.current?.read(time);
-      if (isTimelinePreviewNearby(time, resolved, zoom, width)) selectSnapshot(resolved, time);
-      else selectionRequests.request({ start: time, end: time, radius: timelinePreviewRadiusMs(zoom, width) });
+      const resolved = hoverPreviewRef.current?.read(time, lookup.atOrBefore);
+      if (isTimelinePreviewNearby(time, resolved, lookup)) selectSnapshot(resolved, time);
+      else selectionRequests.request({ start: time, end: time, lookup });
     }
     hideHoverPreview();
   }, [camera, width, pointerTime, hideHoverPreview, selectSnapshot, selectionRequests, sqlPaused, suspendSearchFit]);

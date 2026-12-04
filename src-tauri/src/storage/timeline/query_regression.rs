@@ -298,20 +298,29 @@ fn nearest_snapshot_seeks_stay_bounded_and_skip_deleted_rows() {
         if analyzed {
             conn.execute_batch("ANALYZE").unwrap();
         }
-        for (seconds, expected) in [
-            (1767225600.0, 1),
-            (1767225600.0 + 120.0, 2),
-            (1767225600.0 + 150.0, 2),
-            (1767225600.0 + 150.001, 3),
-            (1767225600.0 + 19999.0 * 60.0, 19998),
-            (1767225600.0 + 19999.0 * 60.0 + 0.001, 20000),
-            (1767225600.0 + 30000.0 * 60.0, 20000),
+        for (seconds, at_or_before, expected) in [
+            (1767225600.0, false, Some(1)),
+            (1767225600.0 + 120.0, false, Some(2)),
+            (1767225600.0 + 150.0, false, Some(2)),
+            (1767225600.0 + 150.001, false, Some(3)),
+            (1767225600.0 + 19999.0 * 60.0, false, Some(19998)),
+            (1767225600.0 + 19999.0 * 60.0 + 0.001, false, Some(20000)),
+            (1767225600.0 + 30000.0 * 60.0, false, Some(20000)),
+            (1767225600.0 - 0.001, true, None),
+            (1767225600.0 + 19999.0 * 60.0 + 0.001, true, Some(19998)),
         ] {
             let mut timings = Timings::default();
-            let rows =
-                read_nearest_rows(&conn, seconds * 1000.0, None, &|| Ok(()), &mut timings).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].id, expected);
+            let rows = read_nearest_rows(
+                &conn,
+                seconds * 1000.0,
+                None,
+                at_or_before,
+                &|| Ok(()),
+                &mut timings,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), usize::from(expected.is_some()));
+            assert_eq!(rows.first().map(|row| row.id), expected);
             assert!(
                 timings.sql_vm_steps < 250,
                 "nearest selection scanned history: {} steps",
@@ -344,19 +353,29 @@ fn nearest_snapshot_handles_empty_history_invalid_times_and_cancellation() {
         &conn,
         1767225600000.0,
         None,
+        false,
         &|| Ok(()),
         &mut Timings::default()
     )
     .unwrap()
     .is_empty());
     for time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
-        assert!(read_nearest_rows(&conn, time, None, &|| Ok(()), &mut Timings::default()).is_err());
+        assert!(read_nearest_rows(
+            &conn,
+            time,
+            None,
+            false,
+            &|| Ok(()),
+            &mut Timings::default()
+        )
+        .is_err());
     }
     let mut timings = Timings::default();
     let result = read_nearest_rows(
         &conn,
         1767225600000.0,
         None,
+        false,
         &|| Err(CANCELLED.into()),
         &mut timings,
     );

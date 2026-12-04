@@ -116,6 +116,10 @@ describe('monitor_api command wrappers', () => {
     await assertion;
     invoke.mockResolvedValue([]);
     await expect(getTimelineNearest(1767225600123)).resolves.toBeNull();
+    await getTimelineNearest(1767225600123, { atOrBefore: true, maxDistanceMs: 30_000 });
+    expect(invoke).toHaveBeenLastCalledWith('storage_get_timeline_nearest', {
+      timeMs: 1767225600123, atOrBefore: true, maxDistanceMs: 30_000, requestId: expect.any(String),
+    });
   });
 
   it('requests lightweight timeline headers only when the caller opts in', async () => {

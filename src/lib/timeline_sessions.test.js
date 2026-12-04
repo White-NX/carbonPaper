@@ -163,6 +163,26 @@ describe('buildSessions', () => {
     ]);
   });
 
+  it('joins iconless browser intervals to adjacent captures without bridging a gap or another app', () => {
+    const sessions = buildSessions([
+      { ...event(1, 5000, 'msedge.exe', 'First tab'), processIcon: 'first-icon' },
+      { ...event(2, 10_000, 'msedge.exe', 'Second tab'), processIcon: 'second-icon' },
+    ], {
+      usage: {
+        processes: ['msedge.exe', 'MSEdge', 'code.exe'],
+        active: [[0, 4000, 1], [4000, 7000, 0], [7000, 9000, 0], [9000, 12_000, 0],
+          [12_000, 15_000, 0], [16_000, 20_000, 0], [20_000, 24_000, 2], [24_000, 28_000, 0]],
+      },
+    });
+    expect(collapseSessions(sessions)).toMatchObject([
+      { start: 0, end: 9000, count: 1, durationMs: 9000, windowTitle: 'First tab', processIcon: 'first-icon' },
+      { start: 9000, end: 15_000, count: 1, durationMs: 6000, windowTitle: 'Second tab', processIcon: 'second-icon' },
+      { start: 16_000, end: 20_000, count: 0, appName: 'msedge.exe' },
+      { start: 20_000, end: 24_000, count: 0, appName: 'code.exe' },
+      { start: 24_000, end: 28_000, count: 0, appName: 'msedge.exe' },
+    ]);
+  });
+
   it('returns nothing for an empty input', () => {
     expect(buildSessions([])).toEqual([]);
     expect(buildSessions(null)).toEqual([]);

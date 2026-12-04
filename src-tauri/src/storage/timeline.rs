@@ -116,10 +116,11 @@ impl StorageState {
         &self,
         time_ms: f64,
         max_distance_ms: Option<f64>,
+        at_or_before: bool,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Vec<TimelineRecord>, String> {
         self.load_timeline_records(cancelled, "nearest", |conn, check, timings| {
-            read_nearest_rows(conn, time_ms, max_distance_ms, check, timings)
+            read_nearest_rows(conn, time_ms, max_distance_ms, at_or_before, check, timings)
         })
     }
 
@@ -550,7 +551,7 @@ fn read_rows_by_ids(
     result
 }
 
-// Two covering-index seeks keep hover/click selection independent of the
+// Covering-index seeks keep hover/click selection independent of the
 // sampled display data and of the number of screenshots in the database.
 const NEAREST_BEFORE_SQL: &str = "SELECT id, CAST(strftime('%s', created_at) AS INTEGER)
     FROM screenshots INDEXED BY idx_screenshots_deleted_created_at
@@ -695,6 +696,7 @@ fn read_nearest_rows(
     conn: &Connection,
     time_ms: f64,
     max_distance_ms: Option<f64>,
+    at_or_before: bool,
     check: &dyn Fn() -> Result<(), String>,
     timings: &mut Timings,
 ) -> Result<Vec<RawTimelineRow>, String> {
@@ -709,7 +711,12 @@ fn read_nearest_rows(
     let started = Instant::now();
     let mut steps = 0;
     let mut nearest: Option<(i64, f64)> = None;
-    for sql in [NEAREST_BEFORE_SQL, NEAREST_AFTER_SQL] {
+    let queries: &[_] = if at_or_before {
+        &[NEAREST_BEFORE_SQL]
+    } else {
+        &[NEAREST_BEFORE_SQL, NEAREST_AFTER_SQL]
+    };
+    for &sql in queries {
         check()?;
         let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
         let candidate = statement

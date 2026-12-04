@@ -28,14 +28,17 @@ function useTimelineHoverPreview(options) {
   return usePreview({ ...options, previewIndex });
 }
 
-it('loads only the actual nearest original after a hover settles, and retains the image through exit', async () => {
+it('loads only the previous original after a detail hover settles, and retains the image through exit', async () => {
   const { result } = renderHook(() => useTimelineHoverPreview({ enabled: true }));
   act(() => result.current.show(target(5000)));
   await advance(99);
   expect(lookups).toHaveLength(0);
   expect(images).toHaveLength(0);
   await advance(1);
-  await act(async () => lookups[0].resolve(record(2, 6000)));
+  expect(getTimelineNearest).toHaveBeenCalledWith(5000, {
+    signal: expect.any(AbortSignal), atOrBefore: true, maxDistanceMs: 30_000,
+  });
+  await act(async () => lookups[0].resolve(record(2, 4000)));
   expect(images[0].id).toBe(2);
   expect(result.current.read(5000).id).toBe(2);
   await act(async () => images[0].resolve('original-2'));
@@ -166,19 +169,19 @@ it('keeps the preview still across short gaps and fades after 180ms even while t
   await act(async () => {});
   act(() => result.current.show({ ...target(5000), clientX: 105 }));
   await advance(20);
-  act(() => result.current.show({ ...target(30000), clientX: 130 }));
+  act(() => result.current.show({ ...target(36000), clientX: 130 }));
   expect(result.current.state).toMatchObject({
     visible: true, target: { clientX: 105 }, event: { id: 1, timestamp: 5000 }, imageSrc: 'thumbnail-1',
   });
-  expect(result.current.read(30000)).toBeNull();
+  expect(result.current.read(36000)).toBeNull();
   await advance(70);
   act(() => result.current.show(target(60000)));
   expect(result.current.state).toMatchObject({ visible: true, event: { id: 2 }, imageSrc: 'thumbnail-2' });
 
   await advance(20);
-  act(() => result.current.show(target(30000)));
+  act(() => result.current.show(target(36000)));
   await advance(120);
-  act(() => result.current.show(target(31000)));
+  act(() => result.current.show(target(37000)));
   await advance(59);
   expect(result.current.state.visible).toBe(true);
   await advance(1);
@@ -235,9 +238,9 @@ it('selects an unsampled exact ID immediately and never substitutes a sampled th
   vi.stubGlobal('Image', class { decode() { return new Promise((resolve) => { finishDecode = resolve; }); } });
   const { result } = renderHook(() => useTimelineHoverPreview(thumbnailProps([event], [event, exact])));
   await act(async () => {});
-  act(() => result.current.show({ ...target(5600), event }));
+  act(() => result.current.show({ ...target(6600), event }));
   expect(result.current.state).toMatchObject({ event: { id: 2, timestamp: 6000 }, imageSrc: null });
-  expect(result.current.read(5600).id).toBe(2);
+  expect(result.current.read(6600).id).toBe(2);
   await advance();
   expect(lookups).toHaveLength(0);
   expect(images[0].id).toBe(2);
@@ -254,7 +257,7 @@ it('shows the exact prefetched thumbnail immediately and upgrades only that ID t
   fetchThumbnailBatch.mockResolvedValue({ 1: 'thumbnail-1', 2: 'thumbnail-2' });
   const { result } = renderHook(() => useTimelineHoverPreview(thumbnailProps(events)));
   await act(async () => {});
-  act(() => result.current.show({ ...target(5600), event: events[0] }));
+  act(() => result.current.show({ ...target(6600), event: events[0] }));
   expect(result.current.state).toMatchObject({ event: events[1], imageSrc: 'thumbnail-2', source: 'thumbnail' });
   await advance();
   expect(getTimelineNearest).not.toHaveBeenCalled();

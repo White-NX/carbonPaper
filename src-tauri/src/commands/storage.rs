@@ -373,6 +373,7 @@ pub async fn storage_get_timeline_nearest(
     time_ms: f64,
     request_id: String,
     max_distance_ms: Option<f64>,
+    at_or_before: Option<bool>,
 ) -> Result<Vec<storage::TimelineRecord>, String> {
     check_auth_required(&credential_state)?;
     if !time_ms.is_finite() || request_id.len() > 128 {
@@ -382,7 +383,12 @@ pub async fn storage_get_timeline_nearest(
     let cancelled = ticket.cancelled.clone();
     let state = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        state.get_timeline_nearest(time_ms, max_distance_ms, &cancelled)
+        state.get_timeline_nearest(
+            time_ms,
+            max_distance_ms,
+            at_or_before.unwrap_or(false),
+            &cancelled,
+        )
     })
     .await
     .map_err(|error| format!("Task join error: {error:?}"))?

@@ -291,7 +291,7 @@ it('previews the exact nearby screenshot when the overview index has not loaded 
   await advance();
   expect(getTimelineNearest).toHaveBeenCalledOnce();
   expect(getTimelineNearest).toHaveBeenCalledWith(1767225600000, {
-    signal: expect.any(AbortSignal), maxDistanceMs: 16 * 7 * 86_400_000 / 800,
+    signal: expect.any(AbortSignal), atOrBefore: false, maxDistanceMs: 16 * 7 * 86_400_000 / 800,
   });
   expect(screen.getByRole('tooltip')).toHaveTextContent('Earlier screenshot');
   expect(fetchImage).toHaveBeenCalledWith(74);
@@ -528,7 +528,7 @@ it('preserves the home viewport and search collapse preference across page chang
   expect(within(screen.getByRole('region', { name: 'timeline.label' })).getByRole('slider')).toBeInTheDocument();
 });
 
-it('selects the actual nearest snapshot on a bar click and moves the playhead to its time', async () => {
+it('looks up the preceding snapshot on a cold bar click and moves the playhead to its time', async () => {
   const onSelect = vi.fn();
   render(<Timeline onSelectEvent={onSelect} />);
   await advance();
@@ -538,7 +538,9 @@ it('selects the actual nearest snapshot on a bar click and moves the playhead to
   fireEvent.pointerDown(track, { clientX: 470, clientY: 20, button: 0 });
   fireEvent.pointerUp(track, { clientX: 470, clientY: 20, button: 0 });
   await act(async () => fireEvent.click(screen.getByText('sampled event'), { clientX: 470, clientY: 20, button: 0 }));
-  expect(getTimelineNearest).toHaveBeenCalledWith(1767225670000, { signal: expect.any(AbortSignal), maxDistanceMs: 15000 });
+  expect(getTimelineNearest).toHaveBeenCalledWith(1767225670000, {
+    signal: expect.any(AbortSignal), atOrBefore: true, maxDistanceMs: 30_000,
+  });
   expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: 42, timestamp: 1767225660000 }));
   expect(screen.getByTestId('timeline-playhead')).toHaveStyle({ left: '460px' });
   expect(screen.getByTestId('viewport').dataset).toMatchObject(viewport);
@@ -570,7 +572,9 @@ it.each(['empty', 'usage-only', 'isolated narrow'])('sets the playhead in a %s i
   fireEvent.pointerMove(track, { clientX: 530, clientY: 20 });
   expect(screen.queryByRole('tooltip')).toBeNull();
   await act(async () => fireEvent.click(track, { clientX: 530, clientY: 20, button: 0 }));
-  expect(getTimelineNearest).toHaveBeenCalledWith(1767225730000, { signal: expect.any(AbortSignal), maxDistanceMs: 15000 });
+  expect(getTimelineNearest).toHaveBeenCalledWith(1767225730000, {
+    signal: expect.any(AbortSignal), atOrBefore: true, maxDistanceMs: 30_000,
+  });
   expect(onSelect).toHaveBeenCalledExactlyOnceWith(null);
   expect(screen.getByTestId('timeline-playhead')).toHaveStyle({ left: '530px' });
   expect(fetchImage).not.toHaveBeenCalled();
@@ -678,23 +682,44 @@ it('renders a viewport thumbnail before the exact original and reuses the image 
   expect(screen.getByRole('tooltip')).toHaveTextContent('actual nearest');
 });
 
-it('opens the exact cached hover snapshot on a quick click without another nearest lookup', async () => {
+it('previews and opens the last capture between marks at maximum zoom', async () => {
   const onSelect = vi.fn();
-  getTimelineIndex.mockResolvedValue([[1, 1767225600000], [42, 1767225602000]]);
-  fetchThumbnailBatch.mockResolvedValue({ 42: 'data:image/jpeg;base64,thumbnail' });
+  getTimelineIndex.mockResolvedValue([[1, 1767225600000], [42, 1767225610000]]);
+  fetchThumbnailBatch.mockResolvedValue({ 1: 'data:image/jpeg;base64,first', 42: 'data:image/jpeg;base64,second' });
+  getTimeline.mockResolvedValue(record('sampled event'));
+  render(<Timeline onSelectEvent={onSelect} />);
+  fireEvent.keyDown(window, { key: '0' });
+  await advance();
+  const track = screen.getByTestId('timeline-track');
+  fireEvent.pointerMove(track, { clientX: 580, clientY: 20 });
+  expect(screen.getByRole('img', { name: 'timeline.snapshotPreview' })).toHaveAttribute('data-preview-id', '1');
+  fireEvent.pointerDown(track, { clientX: 580, clientY: 20, button: 0 });
+  fireEvent.pointerUp(track, { clientX: 580, clientY: 20, button: 0 });
+  fireEvent.click(track, { clientX: 580, clientY: 20, button: 0, detail: 1 });
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 1, timestamp: 1767225600000 }));
+  expect(screen.getByTestId('timeline-playhead')).toHaveStyle({ left: '400px' });
+  fireEvent.pointerMove(track, { clientX: 600, clientY: 20 });
+  expect(screen.getByRole('img', { name: 'timeline.snapshotPreview' })).toHaveAttribute('data-preview-id', '42');
+  expect(getTimelineNearest).not.toHaveBeenCalled();
+  expect(fetchImage).not.toHaveBeenCalled();
+});
+
+it('does not open a held preview when the pointer crosses to the left of its capture', async () => {
+  const onSelect = vi.fn();
+  getTimelineIndex.mockResolvedValue([[1, 1767225600000]]);
+  fetchThumbnailBatch.mockResolvedValue({ 1: 'data:image/jpeg;base64,first' });
+  getTimelineNearest.mockResolvedValue(null);
   render(<Timeline onSelectEvent={onSelect} />);
   await advance();
   await act(async () => reads[0].resolve(record('sampled event')));
   const track = screen.getByTestId('timeline-track');
-  fireEvent.pointerMove(track, { clientX: 402, clientY: 20 });
-  expect(screen.getByRole('img', { name: 'timeline.snapshotPreview' })).toHaveAttribute('src', 'data:image/jpeg;base64,thumbnail');
-  fireEvent.pointerDown(track, { clientX: 402, clientY: 20, button: 0 });
-  fireEvent.pointerUp(track, { clientX: 402, clientY: 20, button: 0 });
-  fireEvent.click(track, { clientX: 402, clientY: 20, button: 0 });
-  expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: 42, timestamp: 1767225602000 }));
-  expect(getTimelineNearest).not.toHaveBeenCalled();
-  expect(fetchImage).not.toHaveBeenCalled();
-  expect(screen.getByTestId('timeline-playhead')).toHaveStyle({ left: '402px' });
+  fireEvent.pointerMove(track, { clientX: 401, clientY: 20 });
+  fireEvent.pointerMove(track, { clientX: 399, clientY: 20 });
+  expect(screen.getByRole('img', { name: 'timeline.snapshotPreview' })).toHaveAttribute('data-preview-id', '1');
+  fireEvent.pointerDown(track, { clientX: 399, clientY: 20, button: 0 });
+  fireEvent.pointerUp(track, { clientX: 399, clientY: 20, button: 0 });
+  await act(async () => fireEvent.click(track, { clientX: 399, clientY: 20, button: 0, detail: 1 }));
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(null);
 });
 
 it('replaces the previous image element immediately when a sweep chooses another snapshot ID', async () => {

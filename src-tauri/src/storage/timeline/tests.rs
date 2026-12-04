@@ -530,6 +530,7 @@ fn index_includes_exact_outside_neighbours_and_duplicate_timestamp_order() {
             &conn,
             base + offset,
             None,
+            false,
             &|| Ok(()),
             &mut Timings::default(),
         )
@@ -540,6 +541,7 @@ fn index_includes_exact_outside_neighbours_and_duplicate_timestamp_order() {
         &conn,
         base + 105_000.0,
         Some(14_999.0),
+        false,
         &|| Ok(()),
         &mut Timings::default(),
     )
@@ -549,11 +551,28 @@ fn index_includes_exact_outside_neighbours_and_duplicate_timestamp_order() {
         &conn,
         base + 105_000.0,
         Some(15_000.0),
+        false,
         &|| Ok(()),
         &mut Timings::default(),
     )
     .unwrap();
     assert_eq!(nearby[0].id, 21);
+    for (offset, limit, expected) in [
+        (119_999.75, 30_000.0, Some(21)),
+        (119_999.75, 29_999.0, None),
+        (120_000.0, 0.0, Some(5)),
+    ] {
+        let previous = read_nearest_rows(
+            &conn,
+            base + offset,
+            Some(limit),
+            true,
+            &|| Ok(()),
+            &mut Timings::default(),
+        )
+        .unwrap();
+        assert_eq!(previous.first().map(|row| row.id), expected);
+    }
     assert_eq!(
         read_index_rows(&conn, base, base + 1000.0, None, &|| Err(CANCELLED.into())).unwrap_err(),
         CANCELLED

@@ -1,3 +1,5 @@
+import { TIMELINE_DETAIL_MAX_SPAN_MS } from './timeline_viewport';
+
 /** Ordered [ID, Unix milliseconds] pairs for one loaded range. */
 export function createTimelineIndex(entries, start, end, { sampled = false } = {}) {
   if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) throw new Error('Invalid timeline index range');
@@ -27,13 +29,13 @@ export function createTimelineIndex(entries, start, end, { sampled = false } = {
   const at = (i) => ({ id: data[i * 2], timestamp: data[i * 2 + 1] });
   return {
     start, end, sampled, size, byteLength: data.byteLength,
-    nearest(time) {
+    nearest(time, atOrBefore = false) {
       // Undefined means coverage is missing; null means confirmed empty history.
       if (!Number.isFinite(time) || time < start || time > end) return undefined;
       if (!data.length) return null;
       const next = bound(time, true);
-      if (next === 0) return at(0);
-      if (next === size) return at(next - 1);
+      if (next === 0) return atOrBefore ? null : at(0);
+      if (next === size || atOrBefore) return at(next - 1);
       const before = at(next - 1);
       const after = at(next);
       // Match storage: earlier time wins a tie; the before candidate uses the
@@ -82,6 +84,8 @@ export function timelineIndexedPreviewEvents(index, start, end, {
     || start < index.start || end > index.end) return [];
   const center = (start + end) / 2;
   const span = end - start;
+  const atOrBefore = span <= TIMELINE_DETAIL_MAX_SPAN_MS;
+  const selectAt = (time) => index.nearest(time, atOrBefore);
   const selected = new Map();
   const add = (event, priority) => {
     if (event && !selected.has(event.id) && selected.size < limit) selected.set(event.id, { event, priority });
@@ -95,8 +99,8 @@ export function timelineIndexedPreviewEvents(index, start, end, {
   const visible = index.between(start, end, count);
   if (visible) visible.forEach((event) => add(event, 0));
   // Cover boundaries even when the nearest screenshot is outside the viewport.
-  add(index.nearest(start), 0);
-  add(index.nearest(end), 0);
+  add(selectAt(start), 0);
+  add(selectAt(end), 0);
   if (!visible) {
     const steps = Math.max(1, count - 2);
     const times = [];
@@ -104,14 +108,14 @@ export function timelineIndexedPreviewEvents(index, start, end, {
       const pixel = steps >= pixels ? i : Math.round(i * (pixels - 1) / Math.max(1, steps - 1));
       const x = Math.max(0, Math.min(screenWidth, (firstPhysicalPixel + pixel) / ratio - trackLeft));
       const time = center + (x - screenWidth / 2) / (screenWidth / span);
-      add(index.nearest(time), 0);
+      add(selectAt(time), 0);
       times.push(time);
     }
     for (const time of times) {
-      // Arithmetic order can move a floating-point pointer time across an exact
-      // midpoint. Warm both IDs there, while selection still uses one exact ID.
-      add(index.nearest(Math.max(start, time - 1)), 0);
-      add(index.nearest(Math.min(end, time + 1)), 0);
+      // Floating-point rounding can move a pointer across a capture or midpoint.
+      // Warm the candidates on both sides of that boundary.
+      add(selectAt(Math.max(start, time - 1)), 0);
+      add(selectAt(Math.min(end, time + 1)), 0);
     }
   }
   // A quarter-screen margin on each side makes small pans reuse warm entries.
@@ -119,7 +123,7 @@ export function timelineIndexedPreviewEvents(index, start, end, {
   for (let i = 0; i < marginSteps; i += 1) {
     const side = i % 2 ? 1 : -1;
     const offset = span * 0.25 * (Math.floor(i / 2) + 1) / Math.max(1, Math.ceil(marginSteps / 2));
-    add(index.nearest((side < 0 ? start : end) + side * offset), 1);
+    add(selectAt((side < 0 ? start : end) + side * offset), 1);
   }
   const entries = [...selected.values()];
   if (index.sampled) {

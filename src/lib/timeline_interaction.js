@@ -1,7 +1,7 @@
 import { TIMELINE_DETAIL_MAX_SPAN_MS } from './timeline_viewport';
+import { SNAPSHOT_GROUP_GAP_MS } from './timeline_sessions';
 
 const HOVER_PREVIEW_RADIUS_PX = 16;
-const MAX_PREVIEW_DISTANCE_MS = 15_000;
 
 /** Timeline positions and records use milliseconds; storage records use seconds. */
 export function timelineEventFromRecord(record) {
@@ -20,19 +20,18 @@ export function timelineEventFromRecord(record) {
   };
 }
 
-export function timelinePreviewRadiusMs(zoom, viewportWidth = 0) {
-  if (!Number.isFinite(zoom) || zoom <= 0) return 0;
-  const pixelRadius = HOVER_PREVIEW_RADIUS_PX / zoom;
-  return viewportWidth / zoom > TIMELINE_DETAIL_MAX_SPAN_MS
-    ? pixelRadius
-    : Math.min(MAX_PREVIEW_DISTANCE_MS, pixelRadius);
+export function timelinePreviewLookup(zoom, viewportWidth = 0) {
+  const atOrBefore = viewportWidth / zoom <= TIMELINE_DETAIL_MAX_SPAN_MS;
+  const maxDistanceMs = Number.isFinite(zoom) && zoom > 0
+    ? atOrBefore ? SNAPSHOT_GROUP_GAP_MS : HOVER_PREVIEW_RADIUS_PX / zoom
+    : 0;
+  return { atOrBefore, maxDistanceMs };
 }
 
-/** Detail views also bound the elapsed time so brief gaps remain selectable. */
-export function isTimelinePreviewNearby(time, event, zoom, viewportWidth) {
-  return Number.isFinite(time) && Number.isFinite(event?.timestamp)
-    && Number.isFinite(zoom) && zoom > 0
-    && Math.abs(event.timestamp - time) <= timelinePreviewRadiusMs(zoom, viewportWidth);
+/** A detail view carries the latest capture through gaps up to the session grouping limit. */
+export function isTimelinePreviewNearby(time, event, { atOrBefore, maxDistanceMs }) {
+  const elapsed = time - event?.timestamp;
+  return (!atOrBefore || elapsed >= 0) && Math.abs(elapsed) <= maxDistanceMs;
 }
 
 /**

@@ -99,9 +99,10 @@ export default function useTimelinePreviewIndex({ enabled, paused, revision, vie
     return () => clearInterval(timer);
   }, [enabled, ensure]);
 
-  const read = useCallback((time) => {
+  const read = useCallback((time, atOrBefore = !sampled) => {
     const loaded = indexRef.current;
-    return loaded?.sampled === sampled ? loaded.nearest(time) : undefined;
+    if (loaded?.sampled !== sampled || (sampled && atOrBefore)) return undefined;
+    return loaded.nearest(time, atOrBefore);
   }, [sampled]);
   return { index: index?.sampled === sampled ? index : null, usage, read };
 }
