@@ -70,6 +70,7 @@ beforeEach(() => {
   vi.stubGlobal('PointerEvent', class extends MouseEvent {
     constructor(type, options = {}) {
       super(type, options);
+      Object.defineProperty(this, 'clientX', { value: options.clientX ?? 0 });
       this.pointerId = options.pointerId ?? 1;
       this.pointerType = options.pointerType || 'mouse';
     }
@@ -93,6 +94,12 @@ afterEach(() => {
 
 const record = (title) => [{ id: 1, timestamp: 1767225600, process_name: 'app', window_title: title }];
 const advance = () => act(async () => { await vi.advanceTimersByTimeAsync(350); });
+const halfMonthMs = 15 * 86_400_000;
+
+function zoomToHalfMonth(track) {
+  fireEvent.keyDown(window, { key: '3' });
+  fireEvent.wheel(track, { clientX: 400, deltaY: -100 * Math.log(2), ctrlKey: true });
+}
 
 function EditableTimeline({ screenshotId }) {
   const snapshot = useSelectedSnapshot();
@@ -343,6 +350,54 @@ it('sweeps dense overview thumbnails and opens the displayed screenshot in full 
   fireEvent.pointerUp(track, { clientX: x, clientY: 20, button: 0 });
   fireEvent.click(track, { clientX: x, clientY: 20, button: 0 });
   expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id }));
+});
+
+it('opens the displayed overview screenshot when click coordinates are rounded', async () => {
+  const onSelect = vi.fn();
+  const center = Date.now();
+  getTimelineIndex.mockImplementation(async (_start, _end, { sampleBucketMs }) => (
+    sampleBucketMs ? [[1, center - 60_000]] : []
+  ));
+  getTimelineNearest.mockResolvedValue({ id: 42, timestamp: center / 1000 });
+  fetchThumbnailBatch.mockResolvedValue({ 1: 'data:image/jpeg;base64,first' });
+  render(<Timeline onSelectEvent={onSelect} />);
+  const track = screen.getByTestId('timeline-track');
+  zoomToHalfMonth(track);
+  await advance();
+
+  const point = { clientX: 400.75, clientY: 20, button: 0 };
+  fireEvent.pointerMove(track, point);
+  expect(screen.getByRole('img', { name: 'timeline.snapshotPreview' })).toHaveAttribute('data-preview-id', '1');
+  fireEvent.pointerDown(track, point);
+  fireEvent.pointerUp(track, point);
+  await act(async () => fireEvent.click(track, { ...point, clientX: 400, detail: 1 }));
+
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 1 }));
+  expect(getTimelineNearest).not.toHaveBeenCalled();
+});
+
+it('opens the still-displayed overview screenshot while the next thumbnail loads', async () => {
+  const onSelect = vi.fn();
+  const center = Date.now();
+  getTimelineIndex.mockImplementation(async (_start, _end, { sampleBucketMs }) => (
+    sampleBucketMs ? [[1, center], [42, center + 20 * halfMonthMs / 800]] : []
+  ));
+  fetchThumbnailBatch.mockResolvedValue({ 1: 'data:image/jpeg;base64,first' });
+  render(<Timeline onSelectEvent={onSelect} />);
+  const track = screen.getByTestId('timeline-track');
+  zoomToHalfMonth(track);
+  await advance();
+
+  const point = { clientX: 420, clientY: 20, button: 0 };
+  fireEvent.pointerMove(track, { ...point, clientX: 400 });
+  fireEvent.pointerMove(track, point);
+  expect(screen.getByRole('img', { name: 'timeline.snapshotPreview' })).toHaveAttribute('data-preview-id', '1');
+  fireEvent.pointerDown(track, point);
+  fireEvent.pointerUp(track, point);
+  fireEvent.click(track, { ...point, detail: 1 });
+
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 1 }));
+  expect(getTimelineNearest).not.toHaveBeenCalled();
 });
 
 it('defers a source screenshot jump until the home timeline is visible', async () => {

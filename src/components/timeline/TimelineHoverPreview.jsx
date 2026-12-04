@@ -28,6 +28,7 @@ const TimelineHoverPreview = forwardRef(function TimelineHoverPreview({
     show: preview.show,
     hide: preview.hide,
     read: preview.read,
+    readDisplayed: () => enabled && state.visible && state.imageSrc ? state.event : null,
   }));
 
   if (!enabled || (!state.event && !state.visible)) return null;

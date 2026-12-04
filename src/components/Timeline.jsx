@@ -155,6 +155,7 @@ const Timeline = ({
   const [isFollowingNow, setIsFollowingNow] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const gestureRef = useRef(null);
+  const clickPreviewRef = useRef(null);
   const dragMovedRef = useRef(0);
   const densityEpochRef = useRef(0);
   const lastWheelRef = useRef(null);
@@ -356,6 +357,7 @@ const Timeline = ({
       if (pointerId != null && trackRef.current?.hasPointerCapture(pointerId)) trackRef.current.releasePointerCapture(pointerId);
     } catch { /* The browser may already have cancelled capture. */ }
     gestureRef.current = null;
+    clickPreviewRef.current = null;
     lastWheelRef.current = null;
     if (hoverCursorRef.current) hoverCursorRef.current.style.opacity = '0';
     setIsDragging(false);
@@ -760,6 +762,8 @@ const Timeline = ({
 
   useEffect(() => {
     selectionRequests.cancel();
+    if (gestureRef.current) gestureRef.current.preview = null;
+    clickPreviewRef.current = null;
     setSelectedSnapshot(null);
     setEmptyTime(null);
     setSelectionError(false);
@@ -776,13 +780,17 @@ const Timeline = ({
   }, [camera, width]);
 
   const handlePointerDown = useCallback((event) => {
+    clickPreviewRef.current = null;
     if (event.button !== 0 || sqlPaused
       || event.target?.closest?.('[data-timeline-tool]')) return;
     selectionRequests.cancel();
     dragMovedRef.current = 0;
-    gestureRef.current = { id: event.pointerId, startX: event.clientX, startY: event.clientY, lastX: event.clientX, moved: false };
+    const onMarker = event.target?.closest?.('[data-timeline-item="search-marker"]');
+    // Read the rendered image before hiding the card. The next thumbnail may still be loading.
+    const preview = !onMarker && event.pointerType !== 'touch' ? hoverPreviewRef.current?.readDisplayed() : null;
+    gestureRef.current = { id: event.pointerId, startX: event.clientX, startY: event.clientY, lastX: event.clientX, moved: false, preview };
     // Preserve a marker's ordinary click target; capture it once it becomes a drag.
-    if (!event.target?.closest?.('[data-timeline-item="search-marker"]')) {
+    if (!onMarker) {
       try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* No capture in detached test surfaces. */ }
     }
     hideHoverPreview();
@@ -833,6 +841,15 @@ const Timeline = ({
     } catch { /* Capture may already have been released by the browser. */ }
   }, []);
 
+  const handlePointerUp = useCallback((event) => {
+    const gesture = gestureRef.current;
+    if (gesture?.preview && gesture.id === event.pointerId && !gesture.moved) {
+      // Pointer-up preserves fractional coordinates for the track bounds check.
+      clickPreviewRef.current = { snapshot: gesture.preview, clientX: event.clientX, clientY: event.clientY };
+    }
+    endDrag(event);
+  }, [endDrag]);
+
   useEffect(() => {
     const blur = () => { dragMovedRef.current = Infinity; endDrag(); hideHoverPreview(); };
     window.addEventListener('blur', blur);
@@ -865,20 +882,26 @@ const Timeline = ({
   }, [active, compact, handleWheel]);
 
   const handleTimelineClick = useCallback((event) => {
+    const preview = event.detail === 1 ? clickPreviewRef.current : null;
+    clickPreviewRef.current = null;
     if (sqlPaused || event.button !== 0 || event.detail > 1 || dragMovedRef.current > DRAG_SLOP_PX
       || event.target?.closest?.('[data-timeline-tool], [data-timeline-item="search-marker"]')) return;
     const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect || event.clientX < rect.left || event.clientX > rect.right
-      || event.clientY < rect.top || event.clientY > rect.bottom) return;
-    const time = pointerTime(event.clientX);
+    const { clientX, clientY } = preview ?? event;
+    if (!rect || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return;
+    const time = pointerTime(clientX);
     if (time == null) return;
     suspendSearchFit();
     setIsFollowingNow(false);
     setSelectionError(false);
-    const zoom = camera.read().zoom;
-    const resolved = hoverPreviewRef.current?.read(time);
-    if (isTimelinePreviewNearby(time, resolved, zoom, width)) selectSnapshot(resolved, time);
-    else selectionRequests.request({ start: time, end: time, radius: timelinePreviewRadiusMs(zoom, width) });
+    if (preview) {
+      selectSnapshot(preview.snapshot, time);
+    } else {
+      const zoom = camera.read().zoom;
+      const resolved = hoverPreviewRef.current?.read(time);
+      if (isTimelinePreviewNearby(time, resolved, zoom, width)) selectSnapshot(resolved, time);
+      else selectionRequests.request({ start: time, end: time, radius: timelinePreviewRadiusMs(zoom, width) });
+    }
     hideHoverPreview();
   }, [camera, width, pointerTime, hideHoverPreview, selectSnapshot, selectionRequests, sqlPaused, suspendSearchFit]);
 
@@ -970,7 +993,7 @@ const Timeline = ({
         style={{ height: TIMELINE_HEIGHT, touchAction: 'none' }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={endDrag}
+        onPointerUp={handlePointerUp}
         onPointerCancel={(event) => { dragMovedRef.current = Infinity; endDrag(event); hideHoverPreview(); }}
         onLostPointerCapture={endDrag}
         onPointerLeave={hideHoverPreview}
