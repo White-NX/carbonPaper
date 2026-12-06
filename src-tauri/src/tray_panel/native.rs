@@ -415,6 +415,59 @@ impl Context {
         result
     }
 
+    unsafe fn paint_offscreen(&self, hwnd: HWND) -> windows::core::Result<()> {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client)?;
+        let width = (client.right - client.left).max(1);
+        let height = (client.bottom - client.top).max(1);
+        let window_dc = GetDC(hwnd);
+        if window_dc.is_invalid() {
+            return Err(win32_error());
+        }
+        let memory_dc = CreateCompatibleDC(window_dc);
+        if memory_dc.is_invalid() {
+            let error = win32_error();
+            let _ = ReleaseDC(hwnd, window_dc);
+            return Err(error);
+        }
+        let bitmap = CreateCompatibleBitmap(window_dc, width, height);
+        if bitmap.is_invalid() {
+            let error = win32_error();
+            let _ = DeleteDC(memory_dc);
+            let _ = ReleaseDC(hwnd, window_dc);
+            return Err(error);
+        }
+        let _ = ReleaseDC(hwnd, window_dc);
+        let previous = SelectObject(memory_dc, bitmap);
+        if previous.is_invalid() {
+            let error = win32_error();
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(memory_dc);
+            return Err(error);
+        }
+        let result = self.paint(hwnd, memory_dc);
+        let _ = SelectObject(memory_dc, previous);
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(memory_dc);
+        result
+    }
+
+    /// Warms Direct2D/DirectWrite resources before showing. Hidden top-level
+    /// windows have no DWM redirection bitmap, so painting into their window DC
+    /// can fail inside `EndDraw` with `ERROR_INVALID_HANDLE`.
+    unsafe fn prepare_paint(&self, hwnd: HWND) -> windows::core::Result<()> {
+        if IsWindowVisible(hwnd).as_bool() {
+            let dc = GetDC(hwnd);
+            if dc.is_invalid() {
+                return Err(win32_error());
+            }
+            let result = self.paint(hwnd, dc);
+            let _ = ReleaseDC(hwnd, dc);
+            return result;
+        }
+        self.paint_offscreen(hwnd)
+    }
+
     unsafe fn show(&self, hwnd: HWND, anchor: (i32, i32)) -> windows::core::Result<()> {
         let started = Instant::now();
         self.show_started.set(Some(started));
@@ -457,10 +510,7 @@ impl Context {
         if !self.snapshot().authenticating {
             let _ = EnableWindow(hwnd, true);
         }
-        let dc = GetDC(hwnd);
-        let prepared = self.paint(hwnd, dc);
-        ReleaseDC(hwnd, dc);
-        prepared?;
+        self.prepare_paint(hwnd)?;
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
         if !self.snapshot().busy {
@@ -701,6 +751,15 @@ fn handle(value: isize) -> HWND {
     HWND(value as *mut std::ffi::c_void)
 }
 
+fn win32_error() -> windows::core::Error {
+    let error = windows::core::Error::from_win32();
+    if error.code().is_ok() {
+        windows::core::Error::from(E_FAIL)
+    } else {
+        error
+    }
+}
+
 unsafe fn visible_style(hwnd: HWND) -> bool {
     GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0
 }
@@ -864,10 +923,7 @@ pub(super) fn create(
             context.layout(hwnd, scale)?;
             context.synchronize(hwnd);
             // Warm the initial surface and text resources without showing a UI.
-            let dc = GetDC(hwnd);
-            let painted = context.paint(hwnd, dc);
-            ReleaseDC(hwnd, dc);
-            painted?;
+            context.prepare_paint(hwnd)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -1519,6 +1575,46 @@ mod tests {
                 );
                 assert!(context.menu.get().is_none());
             }
+        }
+    }
+
+    #[test]
+    fn hidden_prepare_paint_reuses_renderer_after_previous_surface_is_released() {
+        let model = Arc::new(Mutex::new(PanelModel {
+            ready: true,
+            controls_enabled: true,
+            running: true,
+            status: "running",
+            dark: false,
+            ..Default::default()
+        }));
+        let window =
+            TestWindow(create(model.clone(), Box::new(|_| {}), Box::new(|_| true)).unwrap());
+        // SAFETY: TestWindow keeps the HWND and userdata Context live on this
+        // UI thread while hidden; no window is shown during the check.
+        unsafe {
+            let root = handle(window.0);
+            let context = &*(GetWindowLongPtrW(root, GWLP_USERDATA) as *const Context);
+            assert!(!IsWindowVisible(root).as_bool());
+
+            // Simulate preparing a subsequent show after a theme and DPI change,
+            // reusing the existing D2D DC render target after create()'s offscreen
+            // memory DC has already been destroyed.
+            model.lock().unwrap().dark = true;
+            let scale = 1.5_f32;
+            context.layout(root, scale).unwrap();
+            SetWindowPos(
+                root,
+                HWND_TOPMOST,
+                0,
+                0,
+                (WIDTH * scale).round() as i32,
+                (HEIGHT * scale).round() as i32,
+                SWP_NOACTIVATE,
+            )
+            .unwrap();
+            context.synchronize(root);
+            context.prepare_paint(root).unwrap();
         }
     }
 }
