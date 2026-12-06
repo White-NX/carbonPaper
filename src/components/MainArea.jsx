@@ -133,7 +133,9 @@ export default function MainArea({
   lastError,
   ocrBoxes,
   onAdvancedSelect,
+  onSearchSimilarSnapshot,
   advancedSearchParams,
+  historyRevision,
   onInspectorBoxClick,
   onDeleteRecord,
   onDeleteNearbyRecords,
@@ -333,6 +335,8 @@ export default function MainArea({
   const actionBarProps = {
     onDeleteRecord, onDeleteNearbyRecords, onOpenUrl: handleOpenUrl, onShowMore: handleShowMore,
     onOpenFloatingPreview: openCurrentPreviewInDock, showOcrPanel,
+    onSearchSimilar: onSearchSimilarSnapshot && selectedEvent?.id > 0
+      ? () => onSearchSimilarSnapshot(selectedEvent.id) : undefined,
   };
   const handleSnapshotSaved = useCallback((result, imageSrc) => {
     return onSnapshotSaved?.(result, imageSrc);
@@ -397,6 +401,7 @@ export default function MainArea({
               onOpenUrl={handleOpenUrl}
               onShowMore={handleShowMore}
               onOpenFloatingPreview={openCurrentPreviewInDock}
+              onSearchSimilar={actionBarProps.onSearchSimilar}
               showOcrPanel={showOcrPanel}
             />
           )}
@@ -424,6 +429,7 @@ export default function MainArea({
           <AdvancedSearch
             active={activeTab === 'advanced-search'}
             searchParams={advancedSearchParams}
+            historyRevision={historyRevision}
             onSelectResult={onAdvancedSelect}
             onOpenSnapshotPreview={openSnapshotPreview}
             onTimelineSearchChange={onTimelineSearchChange}

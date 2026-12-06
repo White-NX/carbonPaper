@@ -5,8 +5,6 @@ import { useTranslation } from 'react-i18next';
 /**
  * 检索模式选项卡。
  *
- * 综合搜索同时呈现文字、回顾和画面结果；AI 搜索保持独立的问答界面。
- *
  * @param {object} props
  * @param {'unified' | 'ai'} props.mode 当前模式
  * @param {(mode: 'unified' | 'ai') => void} props.onChange 切换回调

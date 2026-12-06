@@ -115,15 +115,17 @@ static CLIP_TARGET_SIZE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
 /// captures are not prepared at all, and the pipeline behaves exactly as it did
 /// before this path existed.
 fn clip_target_size() -> Option<(u32, u32)> {
-    *CLIP_TARGET_SIZE.get_or_init(|| {
-        let descriptor = crate::semantic_models::descriptor(MlSemanticModel::ChineseClip);
-        let relative = descriptor.preprocessor_file?;
-        let appdata = crate::resource_utils::file_in_local_appdata()?;
-        // The same two roots, in the same order, that model resolution searches.
-        ["models-onnx", "models"].into_iter().find_map(|root| {
-            let bytes = std::fs::read(appdata.join(root).join(relative)).ok()?;
-            crate::clip_preprocess::target_size_from_config(&bytes)
-        })
+    *CLIP_TARGET_SIZE.get_or_init(read_clip_target_size)
+}
+
+pub(crate) fn read_clip_target_size() -> Option<(u32, u32)> {
+    let descriptor = crate::semantic_models::descriptor(MlSemanticModel::ChineseClip);
+    let relative = descriptor.preprocessor_file?;
+    let appdata = crate::resource_utils::file_in_local_appdata()?;
+    // The same two roots, in the same order, that model resolution searches.
+    ["models-onnx", "models"].into_iter().find_map(|root| {
+        let bytes = std::fs::read(appdata.join(root).join(relative)).ok()?;
+        crate::clip_preprocess::target_size_from_config(&bytes)
     })
 }
 

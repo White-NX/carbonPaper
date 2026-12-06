@@ -497,5 +497,6 @@ export function useAdvancedSearchController({
     visualStartTime: computeTimestamp(startDate),
     visualEndTime: computeTimestamp(endDate),
     refreshKey: reloadToken,
+    editRevision,
   };
 }

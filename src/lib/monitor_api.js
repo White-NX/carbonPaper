@@ -376,6 +376,25 @@ export const cancelTimelineImageRequest = (key) => {
     timelineImageQueue.cancelByKey(key);
 };
 
+const invokeClipSearch = async (signal, run) => {
+    throwIfSearchAborted(signal);
+    const requestId = signal ? crypto.randomUUID() : null;
+    const cancel = () => {
+        void invoke('monitor_cancel_search_nl', { requestId }).catch(() => {});
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+        const response = await run(requestId);
+        throwIfSearchAborted(signal);
+        return response;
+    } catch (error) {
+        throwIfSearchAborted(signal);
+        throw error;
+    } finally {
+        signal?.removeEventListener('abort', cancel);
+    }
+};
+
 /**
  * 搜索截图
  * @param {string} query - 搜索查询
@@ -400,13 +419,7 @@ export const searchScreenshots = async (query, mode = 'ocr', options = {}) => {
         // Natural-language image search is served directly by Rust.
         throwIfSearchAborted(options.signal);
         if (mode === 'nl') {
-            const requestId = options.signal ? crypto.randomUUID() : null;
-            const cancel = () => {
-                void invoke('monitor_cancel_search_nl', { requestId }).catch(() => {});
-            };
-            options.signal?.addEventListener('abort', cancel, { once: true });
-            try {
-                throwIfSearchAborted(options.signal);
+            return invokeClipSearch(options.signal, async (requestId) => {
                 const response = await invoke('monitor_search_nl', {
                     query,
                     limit,
@@ -420,17 +433,11 @@ export const searchScreenshots = async (query, mode = 'ocr', options = {}) => {
                     ...(sortOrder !== 'relevance' ? { sortOrder } : {}),
                     ...(requestId ? { requestId } : {}),
                 });
-                throwIfSearchAborted(options.signal);
                 if (response.error) {
                     throw new Error(response.error);
                 }
                 return response.results || [];
-            } catch (error) {
-                throwIfSearchAborted(options.signal);
-                throw error;
-            } finally {
-                options.signal?.removeEventListener('abort', cancel);
-            }
+            });
         }
         
         // OCR/文本搜索使用 Rust 存储层
@@ -447,6 +454,115 @@ export const searchScreenshots = async (query, mode = 'ocr', options = {}) => {
         throwIfSearchAborted(options.signal);
         return results || [];
     });
+};
+
+export const MAX_IMAGE_SEARCH_BYTES = 32 * 1024 * 1024;
+
+const IMAGE_MIME_EXTENSIONS = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/webp': 'webp',
+    'image/bmp': 'bmp',
+};
+
+function detectImageMimeType(bytes) {
+    if (bytes.length >= 8
+        && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+        && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+        return 'image/png';
+    }
+    if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+        return 'image/jpeg';
+    }
+    if (bytes.length >= 12
+        && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+        && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+        return 'image/webp';
+    }
+    if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+        return 'image/bmp';
+    }
+    return null;
+}
+
+function decodeDataImageUrl(rawUrl) {
+    const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i.exec(rawUrl);
+    if (!match) throw new Error('image_query_format');
+    const rawMime = match[1].toLowerCase();
+    const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    if (!IMAGE_MIME_EXTENSIONS[mime]) throw new Error('image_query_format');
+    const cleanBase64 = match[2].replace(/\s+/g, '');
+    if (Math.floor((cleanBase64.length * 3) / 4) > MAX_IMAGE_SEARCH_BYTES + 4) {
+        throw new Error('image_query_size');
+    }
+    let binary;
+    try {
+        binary = atob(cleanBase64);
+    } catch {
+        throw new Error('image_query_invalid');
+    }
+    if (!binary.length || binary.length > MAX_IMAGE_SEARCH_BYTES) {
+        throw new Error(binary.length ? 'image_query_size' : 'image_query_invalid');
+    }
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+    }
+    const detected = detectImageMimeType(bytes);
+    if (!detected) throw new Error('image_query_format');
+    const ext = IMAGE_MIME_EXTENSIONS[detected] || 'png';
+    return new File([bytes], `pasted-image.${ext}`, { type: detected });
+}
+
+function remoteImageFilename(parsedUrl, mime) {
+    const ext = IMAGE_MIME_EXTENSIONS[mime] || 'png';
+    const segment = parsedUrl.pathname.split('/').filter(Boolean).pop() || '';
+    const cleaned = segment.replace(/[^a-z0-9._-]/gi, '');
+    if (cleaned && /\.(png|jpe?g|webp|bmp)$/i.test(cleaned)) return cleaned;
+    return `remote-image.${ext}`;
+}
+
+export const fetchImageFileFromUrl = async (rawUrl, { signal } = {}) => {
+    throwIfSearchAborted(signal);
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) throw new Error('image_query_url_invalid');
+    if (trimmed.toLowerCase().startsWith('data:')) {
+        return decodeDataImageUrl(trimmed);
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new Error('image_query_url_invalid');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('image_query_url_invalid');
+    }
+    const raw = await withAuth(() => invokeClipSearch(signal, (requestId) => invoke('monitor_fetch_image_url', {
+        url: parsed.toString(),
+        ...(requestId ? { requestId } : {}),
+    })));
+    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw || []);
+    if (!bytes.byteLength) throw new Error('image_query_invalid');
+    if (bytes.byteLength > MAX_IMAGE_SEARCH_BYTES) throw new Error('image_query_size');
+    const mime = detectImageMimeType(bytes);
+    if (!mime) throw new Error('image_query_format');
+    return new File([bytes], remoteImageFilename(parsed, mime), { type: mime });
+};
+
+export const searchSimilarScreenshots = async (source, { signal } = {}) => {
+    throwIfSearchAborted(signal);
+    let payload = { screenshotId: source.screenshotId };
+    if (source.kind === 'file') {
+        const { file } = source;
+        if (!file.size || file.size > MAX_IMAGE_SEARCH_BYTES) throw new Error('image_query_size');
+        payload = await file.arrayBuffer();
+    }
+    return withAuth(() => invokeClipSearch(signal, (requestId) => {
+        const options = requestId ? { headers: { 'x-carbonpaper-search-id': requestId } } : undefined;
+        return invoke('monitor_search_similar', payload, options);
+    }));
 };
 
 /**

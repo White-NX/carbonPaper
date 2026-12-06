@@ -361,6 +361,70 @@ pub async fn monitor_search_nl(
     Ok(serde_json::json!({ "status": "success", "results": results, "backend": "rust" }))
 }
 
+/// Retrieve similar screenshots from a live screenshot ID or an in-memory image.
+#[tauri::command]
+pub async fn monitor_search_similar(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    requests: State<'_, crate::clip_query::ClipQueryRequests>,
+    credential_state: State<'_, Arc<crate::credential_manager::CredentialManagerState>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Vec<Value>, String> {
+    use crate::clip_query::{ClipImageSource, ClipQueryRequest, MAX_QUERY_IMAGE_BYTES};
+    use tauri::ipc::InvokeBody;
+
+    crate::commands::check_auth_required(&credential_state)?;
+    crate::commands::check_main_window(&window)?;
+    let source = match request.body() {
+        InvokeBody::Json(args) => ClipImageSource::Screenshot(
+            args.get("screenshotId")
+                .and_then(Value::as_i64)
+                .filter(|id| *id > 0)
+                .ok_or("image_query_source_missing")?,
+        ),
+        InvokeBody::Raw(bytes) if bytes.is_empty() || bytes.len() > MAX_QUERY_IMAGE_BYTES => {
+            return Err("image_query_size".into());
+        }
+        InvokeBody::Raw(bytes) => ClipImageSource::Bytes(bytes),
+    };
+    let ticket = request
+        .headers()
+        .get("x-carbonpaper-search-id")
+        .map(|id| {
+            let id = id.to_str().map_err(|_| "Invalid CLIP request id")?;
+            requests.begin(window.label(), id)
+        })
+        .transpose()?;
+    let mut request = ClipQueryRequest::image(source);
+    if let Some(ticket) = &ticket {
+        request = request.with_cancellation(ticket.cancelled.clone());
+    }
+    let results = crate::clip_query::search(&app, request).await?;
+    crate::commands::check_auth_required(&credential_state)?;
+    Ok(results)
+}
+
+/// Download and validate an external image URL in bounded memory for image search.
+#[tauri::command]
+pub async fn monitor_fetch_image_url(
+    window: tauri::Window,
+    requests: State<'_, crate::clip_query::ClipQueryRequests>,
+    credential_state: State<'_, Arc<crate::credential_manager::CredentialManagerState>>,
+    url: String,
+    request_id: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    crate::commands::check_auth_required(&credential_state)?;
+    crate::commands::check_main_window(&window)?;
+    let ticket = request_id
+        .as_deref()
+        .map(|id| requests.begin(window.label(), id))
+        .transpose()?;
+    let cancelled = ticket.as_ref().map(|ticket| ticket.cancelled.clone());
+    let bytes = crate::clip_query::fetch_image_bytes_from_url(&url, cancelled.as_deref()).await?;
+    crate::commands::check_auth_required(&credential_state)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /// Cancel only a CLIP request owned by the calling window.
 #[tauri::command]
 pub fn monitor_cancel_search_nl(
