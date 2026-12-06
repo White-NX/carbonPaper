@@ -1,0 +1,65 @@
+.image-search-pane {
+  container: image-search / inline-size;
+}
+
+.image-search-frame {
+  position: relative;
+  background: color-mix(in srgb, var(--ide-accent) 6%, var(--ide-bg));
+  border: 1px solid var(--ide-border);
+}
+
+.image-search-frame::before,
+.image-search-frame::after {
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  border-color: color-mix(in srgb, var(--ide-accent) 65%, transparent);
+  border-style: solid;
+  pointer-events: none;
+  content: '';
+}
+
+.image-search-frame::before {
+  top: 5px;
+  left: 5px;
+  border-width: 1px 0 0 1px;
+}
+
+.image-search-frame::after {
+  right: 5px;
+  bottom: 5px;
+  border-width: 0 1px 1px 0;
+}
+
+.image-search-reference {
+  display: grid;
+  grid-template-columns: minmax(4rem, 6.25rem) minmax(0, 1fr);
+  grid-template-areas: 'art label' 'art actions';
+  align-items: center;
+  gap: .4rem .75rem;
+}
+
+.image-search-reference-label { grid-area: label; align-self: end; }
+.image-search-reference-art { grid-area: art; }
+.image-search-reference-actions { grid-area: actions; align-self: start; }
+
+.image-search-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 10rem), 1fr));
+}
+
+.image-search-grid img { object-fit: contain; }
+
+@container image-search (min-width: 28rem) {
+  .image-search-start { grid-template-columns: minmax(0, 11rem) minmax(0, 1fr); }
+}
+
+@container image-search (min-width: 43rem) {
+  .image-search-layout { grid-template-columns: clamp(11rem, 25%, 15rem) minmax(0, 1fr); }
+  .image-search-reference {
+    position: sticky;
+    top: 1.5rem;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'label' 'art' 'actions';
+    gap: .65rem;
+  }
+}

@@ -1986,7 +1986,9 @@
       "ai": "AI",
       "ai_hint": "用一句话提问，由 AI 在记录里查找并回答",
       "unified": "综合搜索",
-      "unified_hint": "从快照文字、回顾和画面中查找记忆"
+      "unified_hint": "从快照文字、回顾和画面中查找记忆",
+      "image": "图搜图",
+      "image_hint": "用参考图查找相似的历史截图"
     },
     "processes": {
       "all": "所有进程",
@@ -2079,6 +2081,26 @@
       "recap": "回顾"
     },
     "viewSource": "查看来源快照",
+    "image": {
+      "addReference": "添加参考图",
+      "paste": "按下快捷键粘贴图片",
+      "choose": "选择图片",
+      "replace": "替换图片",
+      "clear": "清除参考图",
+      "reference": "参考图",
+      "pastedImage": "粘贴的图片",
+      "historyImage": "来自截图历史",
+      "findSimilar": "查找相似截图",
+      "results": "相似截图",
+      "searching": "正在查找相似截图…",
+      "noMatches": "没有找到相似截图。可以换一张参考图试试。",
+      "tooLarge": "图片过大。请缩小图片，或选择小于 32 MB 的文件。",
+      "formats": "请选择 PNG、JPEG、WebP 或 BMP 图片。",
+      "unreadable": "无法读取这张图片。请换一张试试。",
+      "captureMissing": "这张历史截图已无法读取。请换一张参考图。",
+      "indexEmpty": "还没有可供图搜图使用的截图。请在画面索引更新后重试。",
+      "modelMissing": "画面搜索模型尚未就绪。请在设置中检查模型。"
+    },
     "visual": {
       "title": "画面搜索",
       "open": "查看全部画面",

@@ -1,21 +1,20 @@
 import React from 'react';
-import { Search, Bot } from 'lucide-react';
+import { Search, Bot, ScanSearch } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 /**
  * 检索模式选项卡。
  *
- * 综合搜索同时呈现文字、回顾和画面结果；AI 搜索保持独立的问答界面。
- *
  * @param {object} props
- * @param {'unified' | 'ai'} props.mode 当前模式
- * @param {(mode: 'unified' | 'ai') => void} props.onChange 切换回调
+ * @param {'unified' | 'image' | 'ai'} props.mode 当前模式
+ * @param {(mode: 'unified' | 'image' | 'ai') => void} props.onChange 切换回调
  */
 export function SearchModeTabs({ mode, onChange }) {
   const { t } = useTranslation();
 
   const tabs = [
     { value: 'unified', label: t('advancedSearch.modes.unified'), hint: t('advancedSearch.modes.unified_hint'), Icon: Search, disabled: false },
+    { value: 'image', label: t('advancedSearch.modes.image'), hint: t('advancedSearch.modes.image_hint'), Icon: ScanSearch, disabled: false },
     { value: 'ai', label: t('advancedSearch.modes.ai'), hint: t('advancedSearch.modes.ai_hint'), Icon: Bot, disabled: false },
   ];
 

@@ -1,6 +1,6 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 
 vi.mock('react-i18next', () => ({
@@ -30,6 +30,8 @@ vi.mock('./ThumbnailCard', () => ({
 
 vi.mock('../lib/monitor_api', () => ({
   searchScreenshots: vi.fn(async () => []),
+  searchSimilarScreenshots: vi.fn(async () => []),
+  MAX_IMAGE_SEARCH_BYTES: 32 * 1024 * 1024,
   fetchImage: vi.fn(async () => null),
   fetchSearchImage: vi.fn(async () => null),
   fetchThumbnail: vi.fn(async () => null),
@@ -56,6 +58,7 @@ const response = (snapshots, offset = 0) => ({
 });
 import {
   searchScreenshots,
+  searchSimilarScreenshots,
   listProcesses,
   listRecentScreenshots,
   getCategoriesFromDb,
@@ -86,6 +89,7 @@ describe('AdvancedSearch', () => {
 
   beforeEach(() => {
     observerCallback = null;
+    searchSimilarScreenshots.mockReset().mockResolvedValue([]);
     searchSnapshotsAndRecaps.mockReset().mockResolvedValue(response([]));
     getAiSettings.mockReset().mockResolvedValue({ providers: [{ id: 'p', name: 'Local AI' }], default_provider_id: 'p' });
     runAiSearch.mockReset().mockResolvedValue({ answer: 'AI answer', snapshots: [] });
@@ -108,6 +112,60 @@ describe('AdvancedSearch', () => {
       }
       return Promise.resolve(null);
     });
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('opens image search from a history capture and retains its results when returning from preview', async () => {
+    const searchParams = { imageScreenshotId: 42, refreshKey: 1 };
+    const item = { id: 'screenshot-hash', image_path: 'memory://result', similarity: 0.87,
+      metadata: { screenshot_id: 43, window_title: 'Match from history', process_name: 'code.exe' } };
+    searchSimilarScreenshots.mockResolvedValue([item]);
+    const onSelectResult = vi.fn();
+    const { rerender } = render(<AdvancedSearch active searchParams={searchParams} onSelectResult={onSelectResult} />);
+    expect(screen.getByRole('tab', { name: 'advancedSearch.modes.image' })).toHaveAttribute('aria-selected', 'true');
+    expect(searchSimilarScreenshots).toHaveBeenCalledWith({ kind: 'screenshot', screenshotId: 42 }, { signal: expect.any(AbortSignal) });
+    expect(await screen.findByText('Match from history')).toBeVisible();
+    await waitFor(() => expect(fetchThumbnailBatch).toHaveBeenCalledWith([43], { signal: expect.any(AbortSignal) }));
+    fireEvent.click(screen.getByRole('button', { name: '43' }));
+    expect(onSelectResult).toHaveBeenCalledWith(expect.objectContaining({ id: 43, screenshot_id: 43 }));
+    await act(async () => rerender(<AdvancedSearch active={false} searchParams={searchParams} />));
+    await act(async () => rerender(<AdvancedSearch active searchParams={searchParams} />));
+    expect(screen.getByText('Match from history')).toBeVisible();
+    expect(searchSimilarScreenshots).toHaveBeenCalledTimes(1);
+    searchSimilarScreenshots.mockResolvedValue([]);
+    await act(async () => rerender(<AdvancedSearch active searchParams={searchParams} historyRevision={1} />));
+    expect(screen.getByText('advancedSearch.image.noMatches')).toBeVisible();
+    expect(searchSimilarScreenshots).toHaveBeenCalledTimes(2);
+    await act(async () => rerender(<AdvancedSearch active searchParams={searchParams} historyRevision={1} isAuthenticated={false} />));
+    await act(async () => rerender(<AdvancedSearch active searchParams={searchParams} historyRevision={1} isAuthenticated />));
+    expect(screen.queryByText('Match from history')).not.toBeInTheDocument();
+    expect(screen.queryByText('advancedSearch.image.reference')).not.toBeInTheDocument();
+    expect(searchSimilarScreenshots).toHaveBeenCalledTimes(2);
+  });
+
+  it('pastes an image from the search field and discards a late result when the reference is replaced', async () => {
+    const createObjectURL = vi.fn((file) => `blob:${file.name}`);
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL }));
+    const original = new File(['a'], 'first.png', { type: 'image/png' });
+    const replacement = new File(['b'], 'second.png', { type: 'image/png' });
+    let finishOriginal;
+    searchSimilarScreenshots.mockImplementationOnce(() => new Promise((resolve) => { finishOriginal = resolve; }));
+    const { container } = render(<AdvancedSearch active searchParams={{ query: '' }} />);
+    fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { files: [original] } });
+    expect(screen.getByText('first.png')).toBeVisible();
+    const signal = searchSimilarScreenshots.mock.calls[0][1].signal;
+    fireEvent.change(container.querySelector('input[type=file]'), { target: { files: [replacement] } });
+    expect(signal.aborted).toBe(true);
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:first.png');
+    await act(async () => finishOriginal([{ metadata: { screenshot_id: 8, window_title: 'Old match' } }]));
+    expect(searchSimilarScreenshots).toHaveBeenLastCalledWith({ kind: 'file', file: replacement }, { signal: expect.any(AbortSignal) });
+    expect(screen.queryByText('Old match')).not.toBeInTheDocument();
+    expect(screen.getByText('second.png')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'advancedSearch.image.clear' }));
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:second.png');
+    expect(screen.getByRole('button', { name: 'advancedSearch.image.choose' })).toBeVisible();
   });
 
   it('defaults to mixed semantic search when vectors are ready', async () => {

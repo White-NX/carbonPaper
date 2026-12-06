@@ -1,5 +1,5 @@
 import React from 'react';
-import { Search, X, Loader2, RefreshCw } from 'lucide-react';
+import { Search, X, Loader2, RefreshCw, ScanSearch } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SearchModeTabs } from './search/SearchModeTabs';
 import { TimeRangeChip, ProcessChip, CategoryChip, SearchTargetChip, RecapSemanticToggle, SearchSortChip } from './search/SearchFilters';
@@ -18,11 +18,14 @@ import { VisualSearchCard } from './search/VisualSearchCard';
 import { useVisualSearchController } from '../hooks/useVisualSearchController';
 import { AiModeButton } from './search/AiModeButton';
 import { AiSearchLanding } from './search/AiSearchLanding';
+import { ImageSearchPanel } from './search/ImageSearchPanel';
+import { imageFromClipboard } from '../hooks/useImageSearch';
 import { Button } from './ui/Button';
 
 export function AdvancedSearch({
   active,
   searchParams,
+  historyRevision = 0,
   onSelectResult,
   onOpenSnapshotPreview,
   onTimelineSearchChange,
@@ -30,24 +33,35 @@ export function AdvancedSearch({
   isAuthenticated = true,
 }) {
   const { t } = useTranslation();
-  const [aiActive, setAiActive] = React.useState(false);
+  const imageScreenshotId = searchParams?.imageScreenshotId;
+  const route = React.useMemo(() => ({
+    mode: imageScreenshotId ? 'image' : 'unified',
+    imageSource: imageScreenshotId ? { kind: 'screenshot', screenshotId: imageScreenshotId } : null,
+  }), [imageScreenshotId, searchParams?.query, searchParams?.refreshKey]);
+  const [selection, setSelection] = React.useState(() => ({ route, ...route }));
+  const { mode, imageSource } = selection.route === route ? selection : route;
+  const setImageSource = React.useCallback((source) => {
+    setSelection({ route, mode: 'image', imageSource: source });
+  }, [route]);
   const [aiDraft, setAiDraft] = React.useState('');
   const inputRef = React.useRef(null);
   const [landingSnapshot, setLandingSnapshot] = React.useState(null);
   const previousAiMode = React.useRef(false);
-  const aiMode = aiActive && isAuthenticated;
+  const aiMode = mode === 'ai' && isAuthenticated;
+  const imageMode = mode === 'image' && isAuthenticated;
   React.useEffect(() => {
-    setAiActive(false);
+    setSelection((current) => current.route === route ? current : { route, ...route });
     setAiDraft('');
     setLandingSnapshot(null);
-  }, [searchParams?.query, searchParams?.refreshKey]);
+  }, [route]);
   React.useEffect(() => {
     if (!active || !isAuthenticated) {
-      setAiActive(false);
+      setSelection((current) => !isAuthenticated || current.mode === 'ai'
+        ? { route, mode: 'unified', imageSource: null } : current);
       setAiDraft('');
       setLandingSnapshot(null);
     }
-  }, [active, isAuthenticated]);
+  }, [active, isAuthenticated, route]);
   const {
     query,
     setQuery,
@@ -99,8 +113,9 @@ export function AdvancedSearch({
     visualStartTime,
     visualEndTime,
     refreshKey,
+    editRevision,
   } = useAdvancedSearchController({
-    active: active && isAuthenticated && !aiMode,
+    active: active && isAuthenticated && !aiMode && !imageMode,
     searchParams,
     t,
   });
@@ -108,7 +123,7 @@ export function AdvancedSearch({
   const ai = useAiSearch({ active: active && isAuthenticated && aiMode, isAuthenticated });
   const aiConversation = aiMode && ai.status !== 'idle';
   const canAskAi = Boolean(ai.settings && ai.provider);
-  const showVisual = isAuthenticated && Boolean(query.trim()) && searchTarget !== 'recaps' && !isMigrating;
+  const showVisual = isAuthenticated && !imageMode && Boolean(query.trim()) && searchTarget !== 'recaps' && !isMigrating;
   const visual = useVisualSearchController({
     active: active && isAuthenticated && !aiMode && showVisual,
     query, debouncedQuery, processNames: selectedProcesses, categories: selectedCategories,
@@ -160,15 +175,23 @@ export function AdvancedSearch({
     if (visual.phase === 'ready' && hasVisualResults) rememberVisualQuery(debouncedQuery.trim());
   }, [visual.phase, visual.key, hasVisualResults, debouncedQuery, rememberVisualQuery]);
   const handleTabChange = (next) => {
+    if (!active || !isAuthenticated) return;
     if (next === 'ai' && !aiMode) {
       // Hold the outgoing thumbnails while their retrieval controller pauses.
       setLandingSnapshot(isLanding ? { recentQueries, processOptions, landingCaptures, thumbnailCache, rotatingMessage } : null);
       if (!aiDraft.trim()) setAiDraft(query.trim());
     }
     setGallerySearchKey(null);
-    setAiActive(next === 'ai');
+    setSelection({ route, mode: next, imageSource: next === 'image' ? imageSource : null });
   };
-  const tabs = <SearchModeTabs mode={aiMode ? 'ai' : 'unified'} onChange={handleTabChange} />;
+  const tabs = <SearchModeTabs mode={isAuthenticated ? mode : 'unified'} onChange={handleTabChange} />;
+  const handleImagePaste = (event) => {
+    if (!active || !isAuthenticated || aiMode || isMigrating) return;
+    const file = imageFromClipboard(event.clipboardData);
+    if (!file) return;
+    event.preventDefault();
+    setImageSource({ kind: 'file', file });
+  };
   const submitAi = (event) => {
     event.preventDefault();
     if (!active || !isAuthenticated || !canAskAi || ai.status !== 'idle' || !aiDraft.trim()) return;
@@ -201,7 +224,7 @@ export function AdvancedSearch({
 
   React.useEffect(() => {
     const shouldShow = active
-      && isAuthenticated && !aiMode && !visualGallery
+      && isAuthenticated && !aiMode && !imageMode && !visualGallery
       && Boolean(query.trim())
       && !loading
       && !error
@@ -212,7 +235,7 @@ export function AdvancedSearch({
       hoveredIds: hoveredMarkerIds,
       fitKey: `ocr:${resultSetKey}`,
     } : null);
-  }, [active, isAuthenticated, aiMode, visualGallery, query, loading, error, timelineMarkers, hoveredMarkerIds, resultSetKey, onTimelineSearchChange]);
+  }, [active, isAuthenticated, aiMode, imageMode, visualGallery, query, loading, error, timelineMarkers, hoveredMarkerIds, resultSetKey, onTimelineSearchChange]);
 
   React.useEffect(() => () => onTimelineSearchChange?.(null), [onTimelineSearchChange]);
 
@@ -308,6 +331,15 @@ export function AdvancedSearch({
 
   const pageClassName = `flex min-h-0 w-full flex-1 flex-col ${active ? 'opacity-100' : 'pointer-events-none opacity-0'} transition-opacity duration-200`;
 
+  if (imageMode) return (
+    <div className={pageClassName}>
+      <PageHeader flushBottom>{tabs}</PageHeader>
+      <ImageSearchPanel active={active} blocked={isMigrating} source={imageSource} onChangeSource={setImageSource}
+        historyRevision={`${historyRevision}:${editRevision}`}
+        onSelectResult={onSelectResult} onOpenSnapshotPreview={onOpenSnapshotPreview} />
+    </div>
+  );
+
   if (aiConversation) {
     return (
       <div className={pageClassName}>
@@ -339,6 +371,7 @@ export function AdvancedSearch({
       <PageHeader
         as="form"
         onSubmit={aiMode ? submitAi : handleSubmit}
+        onPaste={handleImagePaste}
         bordered={showSearchControls}
         flushBottom={showSearchControls}
         className={showSearchControls ? '' : '!bg-ide-bg pt-8'}
@@ -410,6 +443,10 @@ export function AdvancedSearch({
           />}
           {!showSearchControls && <AiModeButton active={aiMode} disabled={!active || !isAuthenticated}
             onClick={() => handleTabChange(aiMode ? 'unified' : 'ai')} />}
+          {!showSearchControls && !aiMode && <Button size="xs" variant="ghost" icon={ScanSearch}
+            disabled={!active || !isAuthenticated} onClick={() => handleTabChange('image')} className="h-[30px]">
+            {t('advancedSearch.modes.image')}
+          </Button>}
           {(aiMode ? aiDraft : query) && <Button size="xs" variant="ghost" icon={<X className="h-3.5 w-3.5" aria-hidden="true" />}
             onClick={() => aiMode ? setAiDraft('') : setQuery('')} title={t('advancedSearch.processes.clear')}
             aria-label={t('advancedSearch.processes.clear')} className="h-7 w-7 p-0" />}

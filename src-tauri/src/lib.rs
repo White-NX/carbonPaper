@@ -1017,6 +1017,7 @@ pub fn run() {
             monitor::resume_monitor,
             monitor::get_monitor_status,
             monitor::monitor_search_nl,
+            monitor::monitor_search_similar,
             monitor::monitor_cancel_search_nl,
             monitor::monitor_update_filters,
             monitor::monitor_get_filters,

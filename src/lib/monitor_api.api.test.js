@@ -17,6 +17,7 @@ import {
   fetchTimelineImage,
   REQUEST_DEADLINES,
   searchScreenshots,
+  searchSimilarScreenshots,
   listProcesses,
   getScreenshotDetails,
   resumeOfficeDocument,
@@ -56,6 +57,25 @@ describe('monitor_api command wrappers', () => {
     invoke.mockResolvedValueOnce({ results: [] });
     await searchScreenshots('charts', 'nl', { categories: ['development'], includeOcr: false });
     expect(invoke).toHaveBeenCalledWith('monitor_search_nl', expect.objectContaining({ categories: ['development'], includeOcr: false }));
+  });
+
+  it('sends external image bytes as raw IPC and cancels the matching request', async () => {
+    let finish;
+    invoke.mockResolvedValue().mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const controller = new AbortController();
+    const bytes = new Uint8Array([137, 80, 78, 71]).buffer;
+    const file = { size: bytes.byteLength, arrayBuffer: async () => bytes };
+    const result = searchSimilarScreenshots({ kind: 'file', file }, { signal: controller.signal }).catch((error) => error);
+    await Promise.resolve();
+    const [, , options] = invoke.mock.calls[0];
+    expect(invoke).toHaveBeenCalledWith('monitor_search_similar', bytes, {
+      headers: { 'x-carbonpaper-search-id': expect.any(String) },
+    });
+    expectWithAuth(1);
+    controller.abort();
+    expect(invoke).toHaveBeenCalledWith('monitor_cancel_search_nl', { requestId: options.headers['x-carbonpaper-search-id'] });
+    finish([{ id: 1 }]);
+    await expect(result).resolves.toMatchObject({ name: 'AbortError' });
   });
 
   it('keeps an aborted search pending until its invoke finishes and discards the result', async () => {

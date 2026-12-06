@@ -1986,7 +1986,9 @@
       "ai": "AI",
       "ai_hint": "Ask a question and let AI search your history for the answer",
       "unified": "Unified search",
-      "unified_hint": "Find memories in screenshot text, recaps, and visual content"
+      "unified_hint": "Find memories in screenshot text, recaps, and visual content",
+      "image": "Image search",
+      "image_hint": "Find similar screenshots using a reference image"
     },
     "processes": {
       "all": "All Processes",
@@ -2079,6 +2081,26 @@
       "recap": "Recap"
     },
     "viewSource": "Open source snapshot",
+    "image": {
+      "addReference": "Add a reference image",
+      "paste": "Paste an image with",
+      "choose": "Choose an image",
+      "replace": "Replace image",
+      "clear": "Clear reference image",
+      "reference": "Reference image",
+      "pastedImage": "Pasted image",
+      "historyImage": "From screenshot history",
+      "findSimilar": "Find similar screenshots",
+      "results": "Similar screenshots",
+      "searching": "Looking for similar screenshots…",
+      "noMatches": "No similar screenshots found. Try another reference image.",
+      "tooLarge": "This image is too large. Resize it or choose a file under 32 MB.",
+      "formats": "Choose a PNG, JPEG, WebP, or BMP image.",
+      "unreadable": "This image could not be read. Try another image.",
+      "captureMissing": "This screenshot is unavailable. Try another reference image.",
+      "indexEmpty": "No screenshots are ready for image search yet. Try again once the image index has updated.",
+      "modelMissing": "The image search model is unavailable. Check the model setup in Settings."
+    },
     "visual": {
       "title": "Visual search",
       "open": "View all visual results",

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Trash2, ChevronUp, Clock, Maximize2, PencilLine, MousePointer2, Pencil, Eraser,
-  Type, Grid2X2, Undo2, Redo2, ScanText, TextSelect } from 'lucide-react';
+  Type, Grid2X2, Undo2, Redo2, ScanText, ScanSearch, TextSelect } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { getSnapshotSourceOptions } from '../lib/snapshot_sources';
 import SnapshotSourceAction from './SnapshotSourceAction';
@@ -11,7 +11,7 @@ import { EDITOR_TOOL_LABELS } from '../lib/snapshot_editor';
 const TOOLS = [['select', MousePointer2], ['brush', Pencil], ['erase', Eraser], ['text', Type], ['mosaic', Grid2X2]];
 
 export default function PreviewActionBar({ selectedEvent, selectedDetails, onDeleteRecord,
-  onDeleteNearbyRecords, onOpenUrl, onShowMore, onOpenFloatingPreview, showOcrPanel, editor }) {
+  onDeleteNearbyRecords, onOpenUrl, onShowMore, onOpenFloatingPreview, onSearchSimilar, showOcrPanel, editor }) {
   const { t } = useTranslation();
   const [showDeleteMenu, setShowDeleteMenu] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -140,6 +140,8 @@ export default function PreviewActionBar({ selectedEvent, selectedDetails, onDel
           )}
           <Button data-editor-flip icon={Maximize2} variant="ghost" size="xs" className={buttonClass} disabled={busy}
             onClick={() => guarded(onOpenFloatingPreview)} title={t('previewAction.openFloatingPreview')}>{t('previewAction.float')}</Button>
+          {onSearchSimilar && <Button data-editor-flip icon={ScanSearch} variant="ghost" size="xs" className={buttonClass}
+            disabled={busy} onClick={onSearchSimilar}>{t('advancedSearch.image.findSimilar')}</Button>}
           <Button data-editor-flip icon={TextSelect} variant="ghost" size="xs" className={buttonClass} disabled={busy}
             onClick={onShowMore} aria-pressed={showOcrPanel} title={t('previewAction.showOcr')}>{t('snapshotEditor.recognizedText')}</Button>
         </div>

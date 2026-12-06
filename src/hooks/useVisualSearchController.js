@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchThumbnailBatch, searchScreenshots } from '../lib/monitor_api';
 import { createLatestTaskQueue } from '../lib/latest_task_queue';
+import { normalizeVisualSearchResult } from '../lib/visual_search_result';
 import { getClipSearchStatus } from '../lib/semantic_api';
 import { usePolling } from './usePolling';
 
@@ -12,17 +13,6 @@ const emptyState = (key, phase = 'idle') => ({ key, phase, results: EMPTY_RESULT
   thumbnails: EMPTY_THUMBNAILS, offset: 0, summaryCount: VISUAL_SEARCH_SUMMARY_SIZE,
   hasMore: false, loadingMore: false, pageError: false, pageErrorMessage: null,
   elapsedMs: null, errorMessage: null, errorKind: null });
-
-function normalizeResult(item) {
-  const metadata = item.metadata || {};
-  const id = item.screenshot_id ?? metadata.screenshot_id ?? item.id;
-  return { ...item, id, screenshot_id: id,
-    image_path: item.image_path || metadata.image_path || item.path,
-    process_name: item.process_name || metadata.process_name,
-    window_title: item.window_title || metadata.window_title,
-    created_at: item.created_at || metadata.created_at || metadata.timestamp,
-    category: item.category || metadata.category || null };
-}
 
 /** Visual retrieval updates independently from the text and recap channels. */
 export function useVisualSearchController({ active, query, debouncedQuery, processNames,
@@ -54,7 +44,7 @@ export function useVisualSearchController({ active, query, debouncedQuery, proce
       limit, offset: 0, processNames, categories, startTime, endTime, sortOrder, fuzzy: false, includeOcr: false, signal,
     })).then((items) => {
       if (generation.current !== version) return;
-      setState({ ...emptyState(key, 'ready'), results: items.map(normalizeResult),
+      setState({ ...emptyState(key, 'ready'), results: items.map(normalizeVisualSearchResult),
         offset: items.length, hasMore: items.length === limit, elapsedMs: performance.now() - startedAt });
     }).catch((error) => {
       if (generation.current === version && error?.name !== 'AbortError') {
@@ -90,7 +80,7 @@ export function useVisualSearchController({ active, query, debouncedQuery, proce
       if (generation.current !== version) return;
       setState((previous) => {
         const seen = new Set(restart ? [] : previous.results.map((item) => item.screenshot_id));
-        const next = items.map(normalizeResult).filter((item) => {
+        const next = items.map(normalizeVisualSearchResult).filter((item) => {
           if (seen.has(item.screenshot_id)) return false;
           seen.add(item.screenshot_id); return true;
         });

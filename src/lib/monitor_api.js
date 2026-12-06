@@ -376,6 +376,25 @@ export const cancelTimelineImageRequest = (key) => {
     timelineImageQueue.cancelByKey(key);
 };
 
+const invokeClipSearch = async (signal, run) => {
+    throwIfSearchAborted(signal);
+    const requestId = signal ? crypto.randomUUID() : null;
+    const cancel = () => {
+        void invoke('monitor_cancel_search_nl', { requestId }).catch(() => {});
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+        const response = await run(requestId);
+        throwIfSearchAborted(signal);
+        return response;
+    } catch (error) {
+        throwIfSearchAborted(signal);
+        throw error;
+    } finally {
+        signal?.removeEventListener('abort', cancel);
+    }
+};
+
 /**
  * 搜索截图
  * @param {string} query - 搜索查询
@@ -400,13 +419,7 @@ export const searchScreenshots = async (query, mode = 'ocr', options = {}) => {
         // Natural-language image search is served directly by Rust.
         throwIfSearchAborted(options.signal);
         if (mode === 'nl') {
-            const requestId = options.signal ? crypto.randomUUID() : null;
-            const cancel = () => {
-                void invoke('monitor_cancel_search_nl', { requestId }).catch(() => {});
-            };
-            options.signal?.addEventListener('abort', cancel, { once: true });
-            try {
-                throwIfSearchAborted(options.signal);
+            return invokeClipSearch(options.signal, async (requestId) => {
                 const response = await invoke('monitor_search_nl', {
                     query,
                     limit,
@@ -420,17 +433,11 @@ export const searchScreenshots = async (query, mode = 'ocr', options = {}) => {
                     ...(sortOrder !== 'relevance' ? { sortOrder } : {}),
                     ...(requestId ? { requestId } : {}),
                 });
-                throwIfSearchAborted(options.signal);
                 if (response.error) {
                     throw new Error(response.error);
                 }
                 return response.results || [];
-            } catch (error) {
-                throwIfSearchAborted(options.signal);
-                throw error;
-            } finally {
-                options.signal?.removeEventListener('abort', cancel);
-            }
+            });
         }
         
         // OCR/文本搜索使用 Rust 存储层
@@ -447,6 +454,22 @@ export const searchScreenshots = async (query, mode = 'ocr', options = {}) => {
         throwIfSearchAborted(options.signal);
         return results || [];
     });
+};
+
+export const MAX_IMAGE_SEARCH_BYTES = 32 * 1024 * 1024;
+
+export const searchSimilarScreenshots = async (source, { signal } = {}) => {
+    throwIfSearchAborted(signal);
+    let payload = { screenshotId: source.screenshotId };
+    if (source.kind === 'file') {
+        const { file } = source;
+        if (!file.size || file.size > MAX_IMAGE_SEARCH_BYTES) throw new Error('image_query_size');
+        payload = await file.arrayBuffer();
+    }
+    return withAuth(() => invokeClipSearch(signal, (requestId) => {
+        const options = requestId ? { headers: { 'x-carbonpaper-search-id': requestId } } : undefined;
+        return invoke('monitor_search_similar', payload, options);
+    }));
 };
 
 /**
