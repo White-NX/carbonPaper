@@ -20,7 +20,7 @@ mod diagnostics;
 mod image;
 pub(crate) use cancellation::ClipQueryRequests;
 use diagnostics::{observe_query, query_stage, query_stage_async, QueryDiagnostics};
-pub(crate) use image::{ClipImageSource, MAX_QUERY_IMAGE_BYTES};
+pub(crate) use image::{fetch_image_bytes_from_url, ClipImageSource, MAX_QUERY_IMAGE_BYTES};
 
 /// Minimum cosine similarity for a hit, frozen by the M2.1 oracle
 /// (`clip_vector_search.min_similarity`). Cross-modal scores are low in

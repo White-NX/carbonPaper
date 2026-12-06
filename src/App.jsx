@@ -55,9 +55,16 @@ function App() {
       e.preventDefault();
       return false;
     };
+    const preventDropNavigation = (e) => {
+      e.preventDefault();
+    };
     document.addEventListener('contextmenu', handleContextMenu);
+    window.addEventListener('dragover', preventDropNavigation);
+    window.addEventListener('drop', preventDropNavigation);
     return () => {
       document.removeEventListener('contextmenu', handleContextMenu);
+      window.removeEventListener('dragover', preventDropNavigation);
+      window.removeEventListener('drop', preventDropNavigation);
     };
   }, []);
 
