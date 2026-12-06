@@ -174,6 +174,19 @@ fn image_locations_by_ids(
 }
 
 impl StorageState {
+    /// Resolve an image-search source without reading or decrypting it.
+    pub(crate) fn live_screenshot_image_hash(&self, id: i64) -> Result<Option<String>, String> {
+        let guard = self.get_connection_named("live_screenshot_image_hash")?;
+        let conn = guard.as_ref().ok_or("Database not initialized")?;
+        conn.query_row(
+            "SELECT image_hash FROM screenshots WHERE id = ?1 AND is_deleted = 0",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+    }
+
     /// Read an encrypted image file and return Base64-encoded data.
     pub fn read_image(&self, path: &str) -> Result<(String, String), String> {
         self.read_image_with_lookup(ImageLookup::from_path(path))

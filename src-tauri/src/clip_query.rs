@@ -1,6 +1,4 @@
-//! M2.5 step 9 — Rust-owned Chinese-CLIP text-to-image search.
-//!
-//! Provides text encoding and vector similarity queries against the Rust CLIP image index.
+//! Chinese-CLIP text and image queries over the shared screenshot index.
 
 use crate::clip_contract::{
     clip_document_id, clip_memory_uri, CLIP_DIMENSIONS, CLIP_VECTOR_SPACE_REVISION,
@@ -19,13 +17,19 @@ use tauri::{AppHandle, Manager};
 
 mod cancellation;
 mod diagnostics;
+mod image;
 pub(crate) use cancellation::ClipQueryRequests;
 use diagnostics::{observe_query, query_stage, query_stage_async, QueryDiagnostics};
+pub(crate) use image::{fetch_image_bytes_from_url, ClipImageSource, MAX_QUERY_IMAGE_BYTES};
 
 /// Minimum cosine similarity for a hit, frozen by the M2.1 oracle
 /// (`clip_vector_search.min_similarity`). Cross-modal scores are low in
 /// absolute terms; this is the floor below which a match is noise.
 pub const CLIP_MIN_SIMILARITY: f32 = 0.35;
+// Image-to-image scores run higher than cross-modal scores. Apply this floor
+// after ranking so low scores do not force an exact scan of a healthy ANN index.
+const CLIP_IMAGE_MIN_SIMILARITY: f32 = 0.65;
+const CLIP_SIMILAR_RESULTS: u64 = 30;
 
 /// Timeout budget for text encoding, covering model load and worker wait.
 const QUERY_EMBED_TIMEOUT: Duration = Duration::from_secs(15);
@@ -233,10 +237,14 @@ pub enum ClipQueryOutcome {
     Unavailable(String),
 }
 
-/// One `search_nl` request, in the shape the Tauri command and the MCP tool
-/// both already speak.
+#[derive(Clone, Copy)]
+enum ClipQueryInput<'a> {
+    Text(&'a str),
+    Image(ClipImageSource<'a>),
+}
+
 pub struct ClipQueryRequest<'a> {
-    query: &'a str,
+    input: ClipQueryInput<'a>,
     limit: u32,
     offset: u32,
     process_names: &'a [String],
@@ -258,8 +266,38 @@ impl<'a> ClipQueryRequest<'a> {
         start_time: Option<f64>,
         end_time: Option<f64>,
     ) -> Self {
+        Self::for_input(
+            ClipQueryInput::Text(query.trim()),
+            limit,
+            offset,
+            process_names,
+            start_time,
+            end_time,
+        )
+    }
+
+    pub(crate) fn image(source: ClipImageSource<'a>) -> Self {
+        Self::for_input(
+            ClipQueryInput::Image(source),
+            Some(CLIP_SIMILAR_RESULTS),
+            None,
+            &[],
+            None,
+            None,
+        )
+        .with_ocr(false)
+    }
+
+    fn for_input(
+        input: ClipQueryInput<'a>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        process_names: &'a [String],
+        start_time: Option<f64>,
+        end_time: Option<f64>,
+    ) -> Self {
         Self {
-            query,
+            input,
             limit: limit.unwrap_or(20).clamp(1, u64::from(MAX_CLIP_RESULTS)) as u32,
             offset: offset.unwrap_or(0).min(u64::from(MAX_CLIP_OFFSET)) as u32,
             process_names,
@@ -315,13 +353,12 @@ pub async fn search(
     }
 }
 
-/// Offer one natural-language image query to the Rust CLIP index.
+/// Offer one visual query to the Rust CLIP index.
 ///
 /// Anything that stops Rust answering becomes `Unavailable` with a specific
 /// model, migration, or index reason.
 async fn try_rust_clip_query(app: &AppHandle, request: ClipQueryRequest<'_>) -> ClipQueryOutcome {
-    let trimmed = request.query.trim();
-    if trimmed.is_empty() {
+    if matches!(request.input, ClipQueryInput::Text("")) {
         observe_served();
         return ClipQueryOutcome::Served(Vec::new());
     }
@@ -350,8 +387,7 @@ async fn try_rust_clip_query(app: &AppHandle, request: ClipQueryRequest<'_>) -> 
                 return Err("migration_incomplete".into());
             }
 
-            let results =
-                run_rust_clip_query(app, trimmed, &request, diagnostics.clone(), deadline).await?;
+            let results = run_rust_clip_query(app, &request, diagnostics.clone(), deadline).await?;
             if results.is_empty() {
                 // Distinguish a legitimate empty match from an archive with no searchable vectors.
                 let storage = app.state::<Arc<StorageState>>().inner().clone();
@@ -394,7 +430,6 @@ fn unavailable(reason: &str) -> ClipQueryOutcome {
 
 async fn run_rust_clip_query(
     app: &AppHandle,
-    query: &str,
     request: &ClipQueryRequest<'_>,
     diagnostics: Arc<QueryDiagnostics>,
     deadline: Instant,
@@ -411,26 +446,34 @@ async fn run_rust_clip_query(
         crate::clip_ann::ensure_reader_loaded(app);
     }
 
-    let embedding = query_stage_async(&diagnostics, "embedding", async {
-        semantic
-            .embed_text(
-                app.clone(),
-                MlSemanticModel::ChineseClip,
-                vec![query.to_string()],
-                QUERY_EMBED_TIMEOUT,
-                // CPU, matching the image encoder. clip_index.rs records why.
-                false,
-            )
-            .await
-            .map_err(|error| format!("embed_failed: {error}"))
-    })
-    .await?;
-    diagnostics.embedding(embedding.timings);
-    let query_vec = embedding
-        .vectors
-        .into_iter()
-        .next()
-        .ok_or("embed_failed: semantic worker returned no embedding")?;
+    let (query_vec, excluded_hash) = match request.input {
+        ClipQueryInput::Text(query) => {
+            let embedding = query_stage_async(&diagnostics, "embedding", async {
+                semantic
+                    .embed_text(
+                        app.clone(),
+                        MlSemanticModel::ChineseClip,
+                        vec![query.to_string()],
+                        QUERY_EMBED_TIMEOUT,
+                        // CPU, matching the image encoder. clip_index.rs records why.
+                        false,
+                    )
+                    .await
+                    .map_err(|error| format!("embed_failed: {error}"))
+            })
+            .await?;
+            diagnostics.embedding(embedding.timings);
+            let vector = embedding
+                .vectors
+                .into_iter()
+                .next()
+                .ok_or("embed_failed: semantic worker returned no embedding")?;
+            (vector, None)
+        }
+        ClipQueryInput::Image(source) => {
+            image::image_query_vector(app, &storage, &semantic, source, &diagnostics).await?
+        }
+    };
     if query_vec.len() != CLIP_DIMENSIONS {
         return Err(format!(
             "embed_failed: query vector has {} dimensions, expected {CLIP_DIMENSIONS}",
@@ -475,6 +518,7 @@ async fn run_rust_clip_query(
     let end_time = request.end_time;
     let include_ocr = request.include_ocr;
     let sort_order = request.sort_order;
+    let is_image_query = matches!(request.input, ClipQueryInput::Image(_));
 
     // Keep synchronous database/CNG work off the async runtime. Decrypt OCR after pagination.
     diagnostics.begin("queued");
@@ -535,6 +579,7 @@ async fn run_rust_clip_query(
             let mut candidate_filter =
                 ClipCandidateFilter::new(target, &process_names, start_time, end_time, deadline)
                     .with_categories(&categories);
+            candidate_filter.excluded_hash = excluded_hash.as_deref();
             let filter_candidates = |scored| {
                 let filtered = candidate_filter.filter(scored, |hashes| {
                     query_stage(&scan_diagnostics, "candidate_metadata", || {
@@ -587,7 +632,10 @@ async fn run_rust_clip_query(
             (filtered, offset)
         };
         scan_diagnostics.filtered(filtered.len());
-        let page = paginate_clip_hits(filtered, page_offset, limit, sort_order);
+        let mut page = paginate_clip_hits(filtered, page_offset, limit, sort_order);
+        if is_image_query {
+            page.retain(|hit| hit.subject.score >= CLIP_IMAGE_MIN_SIMILARITY);
+        }
         let page = resolve_page_metadata(page, |ids| {
             query_stage(&scan_diagnostics, "metadata", || {
                 scan_storage
@@ -770,6 +818,7 @@ struct ClipCandidateFilter<'a> {
     start_time: Option<f64>,
     end_time: Option<f64>,
     deadline: Instant,
+    excluded_hash: Option<&'a str>,
     summaries: HashMap<String, Option<BackgroundScreenshotSummary>>,
 }
 
@@ -788,6 +837,7 @@ impl<'a> ClipCandidateFilter<'a> {
             start_time,
             end_time,
             deadline,
+            excluded_hash: None,
             summaries: HashMap::new(),
         }
     }
@@ -808,6 +858,7 @@ impl<'a> ClipCandidateFilter<'a> {
         let above_floor: Vec<ScoredSubject> = scored
             .into_iter()
             .filter(|subject| subject.score >= CLIP_MIN_SIMILARITY)
+            .filter(|subject| self.excluded_hash != Some(subject.subject_key.as_str()))
             .collect();
         let mut hits = Vec::new();
         let mut cursor: usize = 0;
@@ -1212,6 +1263,26 @@ mod tests {
             assert_eq!(rows[0]["ocr_text"], format!("ocr-{}", offset + 1));
             assert_eq!(rows[0]["metadata"]["screenshot_id"], (offset + 1) as i64);
         }
+    }
+
+    #[test]
+    fn screenshot_query_excludes_its_image_hash_before_reading_candidate_metadata() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut filter = ClipCandidateFilter::new(2, &[], None, None, deadline);
+        filter.excluded_hash = Some("subject-0");
+        let hits = filter
+            .filter(scored(3), |keys| {
+                assert_eq!(keys, ["subject-1", "subject-2"]);
+                Ok(keys
+                    .iter()
+                    .map(|key| (key.clone(), summary_for_key(key)))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.summary.id).collect::<Vec<_>>(),
+            [2, 3]
+        );
     }
 
     #[test]

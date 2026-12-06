@@ -1,15 +1,15 @@
-import React, { useEffect, useId, useMemo, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Image as ImageIcon, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { VISUAL_SEARCH_PAGE_SIZE, VISUAL_SEARCH_SUMMARY_SIZE } from '../../hooks/useVisualSearchController';
-import { ThumbnailCard } from '../ThumbnailCard';
+import { VisualSearchGrid } from './VisualSearchGrid';
 import { Button, focusStyle } from '../ui/Button';
 import { Banner } from '../ui/Banner';
 
 /** Inline visual results lead into a gallery under the same search. */
 export function VisualSearchCard({ controller, onSelectResult, onOpenFloatingPreview,
   onOpenGallery, onBack, fullPage = false, scrollRef }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const regionId = useId();
   const sentinelRef = useRef(null);
   const { phase, results, summaryResults, summaryExpanded, hasMore, summaryHasMore,
@@ -20,23 +20,6 @@ export function VisualSearchCard({ controller, onSelectResult, onOpenFloatingPre
   const openMore = !fullPage && summaryExpanded && !pagingError;
   const canShowMore = fullPage ? hasMore || pagingError : summaryHasMore || summaryExpanded || pagingError;
   const pageSize = fullPage ? VISUAL_SEARCH_PAGE_SIZE : VISUAL_SEARCH_SUMMARY_SIZE;
-  const dateFormatter = useMemo(() => new Intl.DateTimeFormat(i18n?.language, {
-    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }), [i18n?.language]);
-  const timeFormatter = useMemo(() => new Intl.DateTimeFormat(i18n?.language, {
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }), [i18n?.language]);
-  const resultTime = (item) => {
-    const timestamp = typeof item.created_at === 'number' ? item.created_at * 1000 : Date.parse(item.created_at);
-    const date = new Date(timestamp);
-    if (!Number.isFinite(date.getTime())) return null;
-    const today = new Date();
-    const short = date.toDateString() === today.toDateString() ? timeFormatter.format(date)
-      : date.getFullYear() === today.getFullYear() ? dateFormatter.format(date)
-        : date.toLocaleString(i18n?.language, { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-    return { short, full: date.toLocaleString(i18n?.language), iso: date.toISOString() };
-  };
-
   useEffect(() => {
     if (fullPage && phase === 'ready' && !galleryReady && !loadingMore && !pageError) void loadGalleryPage();
   }, [fullPage, phase, galleryReady, loadingMore, pageError, loadGalleryPage]);
@@ -93,30 +76,8 @@ export function VisualSearchCard({ controller, onSelectResult, onOpenFloatingPre
         ) : visibleResults.length === 0 ? (
           <p className="py-2 text-xs leading-relaxed text-ide-muted">{t('advancedSearch.visual.empty_hint')}</p>
         ) : (
-          <div className={`visual-search-grid ${fullPage ? 'visual-search-gallery-grid' : 'visual-search-summary-grid'} grid gap-x-3 gap-y-4`}>
-            {visibleResults.map((item) => {
-              const time = resultTime(item);
-              const name = item.process_name || t('advancedSearch.unknown');
-              const title = item.window_title || name;
-              const relevance = Number.isFinite(item.similarity)
-                ? t('advancedSearch.visual.relevance', { score: item.similarity.toFixed(2) }) : null;
-              return <div key={item.screenshot_id} className="min-w-0">
-                <ThumbnailCard item={item} sourceType="search" imageKind="original" showFooter={false}
-                  ariaLabel={[title, time?.full, relevance].filter(Boolean).join(' · ')}
-                  onSelect={onSelectResult} onOpenFloatingPreview={onOpenFloatingPreview} />
-                <div className="mt-1.5 flex items-baseline gap-2 text-xs">
-                  <p className="min-w-0 flex-1 truncate text-ide-text" title={title}>{title}</p>
-                  {relevance && <span className="shrink-0 text-[11px] tabular-nums text-ide-accent" title={t('advancedSearch.visual.relevanceHint')}>
-                    {relevance}
-                  </span>}
-                </div>
-                <div className="flex items-baseline justify-between gap-2 pt-1 text-[11px] text-ide-muted">
-                  <span className="min-w-0 truncate" title={name}>{name}</span>
-                  {time && <time dateTime={time.iso} title={time.full} className="shrink-0 tabular-nums">{time.short}</time>}
-                </div>
-              </div>;
-            })}
-          </div>
+          <VisualSearchGrid items={visibleResults} onSelectResult={onSelectResult} onOpenFloatingPreview={onOpenFloatingPreview}
+            className={`visual-search-grid ${fullPage ? 'visual-search-gallery-grid' : 'visual-search-summary-grid'} grid gap-x-3 gap-y-4`} />
         )}
 
         {pagingError && <p role="alert" className="mt-3 break-words text-xs text-ide-error">

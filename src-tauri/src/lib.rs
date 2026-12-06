@@ -726,6 +726,7 @@ pub fn create_main_window(app: &tauri::AppHandle) -> Result<(), Box<dyn std::err
                 .decorations(false)
                 .transparent(true)
                 .visible(false)
+                .disable_drag_drop_handler()
                 .build()?;
 
             // 应用 Acrylic 效果
@@ -1017,6 +1018,8 @@ pub fn run() {
             monitor::resume_monitor,
             monitor::get_monitor_status,
             monitor::monitor_search_nl,
+            monitor::monitor_search_similar,
+            monitor::monitor_fetch_image_url,
             monitor::monitor_cancel_search_nl,
             monitor::monitor_update_filters,
             monitor::monitor_get_filters,

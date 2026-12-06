@@ -12,11 +12,13 @@ vi.mock('./auth_api', () => ({
 import { withAuth } from './auth_api';
 import {
   fetchImage,
+  fetchImageFileFromUrl,
   fetchSearchImage,
   fetchThumbnail,
   fetchTimelineImage,
   REQUEST_DEADLINES,
   searchScreenshots,
+  searchSimilarScreenshots,
   listProcesses,
   getScreenshotDetails,
   resumeOfficeDocument,
@@ -58,6 +60,50 @@ describe('monitor_api command wrappers', () => {
     invoke.mockResolvedValueOnce({ results: [] });
     await searchScreenshots('charts', 'nl', { categories: ['development'], includeOcr: false });
     expect(invoke).toHaveBeenCalledWith('monitor_search_nl', expect.objectContaining({ categories: ['development'], includeOcr: false }));
+  });
+
+  it('sends external image bytes as raw IPC and cancels the matching request', async () => {
+    let finish;
+    invoke.mockResolvedValue().mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const controller = new AbortController();
+    const bytes = new Uint8Array([137, 80, 78, 71]).buffer;
+    const file = { size: bytes.byteLength, arrayBuffer: async () => bytes };
+    const result = searchSimilarScreenshots({ kind: 'file', file }, { signal: controller.signal }).catch((error) => error);
+    await Promise.resolve();
+    const [, , options] = invoke.mock.calls[0];
+    expect(invoke).toHaveBeenCalledWith('monitor_search_similar', bytes, {
+      headers: { 'x-carbonpaper-search-id': expect.any(String) },
+    });
+    expectWithAuth(1);
+    controller.abort();
+    expect(invoke).toHaveBeenCalledWith('monitor_cancel_search_nl', { requestId: options.headers['x-carbonpaper-search-id'] });
+    finish([{ id: 1 }]);
+    await expect(result).resolves.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('fetches external image URLs through the guarded Rust command and cancels cleanly', async () => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0]).buffer;
+    invoke.mockResolvedValueOnce(pngBytes);
+    const file = await fetchImageFileFromUrl('https://example.com/photo.png');
+    expect(invoke).toHaveBeenCalledWith('monitor_fetch_image_url', { url: 'https://example.com/photo.png' });
+    expectWithAuth(1);
+    expect(file).toBeInstanceOf(File);
+    expect(file.type).toBe('image/png');
+    expect(file.name).toBe('photo.png');
+
+    await expect(fetchImageFileFromUrl('ftp://example.com/photo.png')).rejects.toThrow('image_query_url_invalid');
+
+    let finishFetch;
+    invoke.mockResolvedValue().mockImplementationOnce(() => new Promise((resolve) => { finishFetch = resolve; }));
+    const controller = new AbortController();
+    const pending = fetchImageFileFromUrl('https://example.com/slow.png', { signal: controller.signal }).catch((e) => e);
+    await Promise.resolve();
+    const requestId = invoke.mock.calls.at(-1)?.[1]?.requestId;
+    expect(requestId).toEqual(expect.any(String));
+    controller.abort();
+    expect(invoke).toHaveBeenLastCalledWith('monitor_cancel_search_nl', { requestId });
+    finishFetch(pngBytes);
+    await expect(pending).resolves.toMatchObject({ name: 'AbortError' });
   });
 
   it('keeps an aborted search pending until its invoke finishes and discards the result', async () => {

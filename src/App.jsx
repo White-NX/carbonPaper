@@ -55,9 +55,16 @@ function App() {
       e.preventDefault();
       return false;
     };
+    const preventDropNavigation = (e) => {
+      e.preventDefault();
+    };
     document.addEventListener('contextmenu', handleContextMenu);
+    window.addEventListener('dragover', preventDropNavigation);
+    window.addEventListener('drop', preventDropNavigation);
     return () => {
       document.removeEventListener('contextmenu', handleContextMenu);
+      window.removeEventListener('dragover', preventDropNavigation);
+      window.removeEventListener('drop', preventDropNavigation);
     };
   }, []);
 
@@ -227,6 +234,14 @@ function App() {
     setActiveTab('preview');
   }), [navigate, setHighlightedEventId, setSelectedEvent, setTimelineJump]);
 
+  const searchSimilarSnapshot = useCallback((id) => {
+    if (!isAuthenticated || !Number.isSafeInteger(id) || id <= 0) return;
+    navigate(() => {
+      setAdvancedSearchParams({ query: '', imageScreenshotId: id, refreshKey: Date.now() });
+      setActiveTab('advanced-search');
+    });
+  }, [isAuthenticated, navigate]);
+
   const viewUsageSnapshots = useCallback((timestampMs) => navigate(() => {
     if (!Number.isSafeInteger(timestampMs)) return;
     clearSelection();
@@ -369,9 +384,11 @@ function App() {
               lastError={lastError}
               ocrBoxes={ocrBoxes}
               advancedSearchParams={advancedSearchParams}
+              historyRevision={timelineRefreshKey}
               isAuthenticated={isAuthenticated}
               onTimelineSearchChange={setTimelineSearch}
               onAdvancedSelect={selectSearchResult}
+              onSearchSimilarSnapshot={searchSimilarSnapshot}
               onInspectorBoxClick={(box) => handleCopyText(box.label)}
               onDeleteRecord={async (id) => {
                 try {

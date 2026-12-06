@@ -25,7 +25,7 @@ export function ThumbnailCard({
   item,
   onSelect,
   onOpenFloatingPreview,
-  preloadedSrc = null,
+  preloadedSrc,
   footerText = null,
   footerPersistent = false,
   showFooter = true,
@@ -39,7 +39,7 @@ export function ThumbnailCard({
   const [loadingImage, setLoadingImage] = useState(!preloadedSrc);
 
   useEffect(() => {
-    if (imageKind === 'original') return undefined;
+    if (imageKind !== 'thumbnail') return undefined;
     if (preloadedSrc) {
       setImageSrc(preloadedSrc);
       setLoadingImage(false);
@@ -63,6 +63,8 @@ export function ThumbnailCard({
     return () => { active = false; };
   }, [item, preloadedSrc, imageKind]);
 
+  const displaySrc = imageKind === 'preloaded' ? preloadedSrc : imageSrc;
+  const waitingForImage = imageKind === 'preloaded' ? preloadedSrc === undefined : loadingImage;
   const processName = item.process_name || item.metadata?.process_name;
   const similarity = item.similarity;
   const categoryValue = item.category || item.metadata?.category || null;
@@ -115,11 +117,11 @@ export function ThumbnailCard({
       >
         {imageKind === 'original' ? (
           <OriginalSearchImage item={item} />
-        ) : imageSrc ? (
-          <img src={imageSrc} alt="" className="h-full w-full object-cover" loading="lazy" />
-        ) : loadingImage ? (
+        ) : displaySrc ? (
+          <img src={displaySrc} alt="" className="h-full w-full object-cover" loading="lazy" />
+        ) : waitingForImage ? (
           <div className="flex h-full w-full items-center justify-center">
-            <Loader2 className="w-4 h-4 animate-spin text-ide-muted" />
+            <Loader2 className="w-4 h-4 animate-spin text-ide-muted motion-reduce:animate-none" />
           </div>
         ) : (
           <div className="flex h-full w-full items-center justify-center bg-ide-bg text-ide-muted text-xs">
