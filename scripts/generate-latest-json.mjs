@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import path from 'node:path';
 import { existsSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 
 // Usage: node scripts/generate-latest-json.mjs <tag> [body_file]
 // e.g.   node scripts/generate-latest-json.mjs v0.4.5 release_body.txt
@@ -61,7 +61,10 @@ if (notes.includes('[CRITICAL]') || notes.includes('[critical]')) {
   try {
     // Requires GITHUB_TOKEN to be set in the environment
     console.log('Fetching previous releases to determine min_version...');
-    const output = execSync('gh release list --limit 30 --json tagName,body', { encoding: 'utf-8' });
+    const output = execFileSync('gh', [
+      'api', 'repos/{owner}/{repo}/releases?per_page=30',
+      '--jq', '[.[] | select(.draft == false) | {tagName: .tag_name, body}]',
+    ], { encoding: 'utf-8' });
     const releases = JSON.parse(output);
     
     // releases are usually sorted newest first
