@@ -861,6 +861,8 @@ export function AdvancedSearch({
             {aiMode ? <textarea
               ref={inputRef}
               rows={1}
+              readOnly={!canAskAi}
+              disabled={!canAskAi && Boolean(ai.settings || ai.settingsError)}
               aria-label={t('aiSearch.landing.placeholder')}
               placeholder={t('aiSearch.landing.placeholder')}
               value={active ? aiDraft : ''}
@@ -987,6 +989,7 @@ export function AdvancedSearch({
           </div>
           <div className="search-landing-view" aria-hidden={!aiMode} inert={!aiMode ? '' : undefined}>
             <AiSearchLanding loading={aiMode && !ai.settings} needsSetup={aiMode && Boolean(ai.settings) && !ai.provider}
+              settingsError={aiMode && !ai.settings ? ai.settingsError : undefined} onRetry={ai.reloadSettings}
               selectedQuestion={aiDraft} onChooseQuestion={(question) => {
                 setAiDraft(question);
                 inputRef.current?.focus({ preventScroll: true });

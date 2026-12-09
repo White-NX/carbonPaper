@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { withAuth } from '../../../lib/auth_api';
+import { openSettingsWindow } from '../../../lib/settings_api';
 import UnattendedCredentialsCard from './UnattendedCredentialsCard';
 
 vi.mock('react-i18next', async () => {
@@ -19,15 +20,21 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) })
 vi.mock('../../../lib/settings_api', () => ({ openSettingsWindow: vi.fn(async () => {}) }));
 let status;
 let issueError;
+let enableError;
 let clipboard;
 const grant = { id: 'grant-a', label: 'Agent A', created_at_ms: 1000, expires_at_ms: null, last_used_at_ms: null, revoked: false };
 beforeEach(() => {
   status = { enabled: true, available: true, phase: 'ready', preparation: {}, grants: [grant, { ...grant, id: 'grant-b', label: 'Agent B' }] };
   issueError = null;
+  enableError = null;
   clipboard = vi.fn(async () => {});
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
   invoke.mockReset().mockImplementation(async (command, args) => {
     if (command === 'agent_access_get_status') return status;
+    if (command === 'agent_access_set_enabled') {
+      if (enableError) throw enableError;
+      status = { ...status, enabled: args.enabled, phase: args.enabled ? 'ready' : 'disabled', grants: [] };
+    }
     if (command === 'agent_access_issue_credential') {
       if (issueError) throw issueError;
       const next = { ...grant, id: 'new-grant', label: args.label, expires_at_ms: args.expiresAtMs };
@@ -62,7 +69,8 @@ describe('unattended credential management', () => {
     await userEvent.click(screen.getAllByRole('button', { name: '替换' })[0]);
     expect(screen.getByRole('textbox', { name: '智能体名称' })).toHaveValue('Agent A');
     expect(screen.getByText(/原凭据随即失效/)).toBeInTheDocument();
-    await userEvent.selectOptions(screen.getByRole('combobox', { name: '有效期' }), 'never');
+    await userEvent.click(screen.getByRole('combobox', { name: '有效期' }));
+    await userEvent.click(screen.getByRole('option', { name: '永不过期' }));
     await userEvent.click(screen.getByRole('button', { name: '替换并复制凭据' }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('agent_access_issue_credential', { label: 'Agent A', expiresAtMs: null, replaceGrantId: 'grant-a' }));
     await screen.findByText('新凭据已复制，原凭据已撤销。');
@@ -93,10 +101,41 @@ describe('unattended credential management', () => {
   it('keeps creation and replacement unavailable when protected components are unavailable', async () => {
     status = { ...status, phase: 'preparing', available: false };
     render(<UnattendedCredentialsCard />);
-    await screen.findByRole('button', { name: '安全设置' });
+    await userEvent.click(await screen.findByRole('button', { name: '管理所需组件' }));
+    expect(openSettingsWindow).toHaveBeenCalledWith('privacy', 'protected-components');
     await waitFor(() => expect(screen.getAllByRole('button', { name: '替换' })[0]).toBeDisabled());
     expect(screen.queryByRole('textbox', { name: '智能体名称' })).not.toBeInTheDocument();
     expect(invoke.mock.calls.some(([name]) => name === 'agent_access_issue_credential')).toBe(false);
+  });
+
+  it('requires confirmation for enabling and uses the authenticated access command after consent', async () => {
+    status = { ...status, enabled: false, phase: 'disabled', grants: [] };
+    render(<UnattendedCredentialsCard />);
+    const toggle = screen.getByRole('switch', { name: '允许无人值守访问' });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    await userEvent.click(toggle);
+    expect(screen.getByRole('dialog')).toHaveTextContent('需要 Windows 验证');
+    await userEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(toggle).not.toBeChecked();
+    expect(invoke.mock.calls.some(([name]) => name === 'agent_access_set_enabled')).toBe(false);
+    await userEvent.click(toggle);
+    await userEvent.click(screen.getByRole('button', { name: '接受风险并开启' }));
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(invoke).toHaveBeenCalledWith('agent_access_set_enabled', { enabled: true });
+    expect(withAuth).toHaveBeenCalledWith(expect.any(Function), { promptMode: 'action' });
+  });
+
+  it.each(['AUTH_CANCELLED', 'Verification failed: User cancelled authentication'])('keeps access disabled after cancelled verification: %s', async (error) => {
+    status = { ...status, enabled: false, phase: 'disabled', grants: [] };
+    enableError = new Error(error);
+    render(<UnattendedCredentialsCard />);
+    const toggle = screen.getByRole('switch', { name: '允许无人值守访问' });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    await userEvent.click(toggle);
+    await userEvent.click(screen.getByRole('button', { name: '接受风险并开启' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('已取消');
+    expect(toggle).not.toBeChecked();
+    expect(screen.queryByRole('textbox', { name: '智能体名称' })).not.toBeInTheDocument();
   });
 
   it('cancels revocation without changing grants and confirms only the selected credential', async () => {

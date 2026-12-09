@@ -1,8 +1,8 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { RefreshCw } from 'lucide-react';
-import { SettingsErrorBanner, SettingsWarningBanner } from './SettingsPrimitives';
-import IndexHealthCard from './storage/IndexHealthCard';
+import { SettingsButton } from './SettingsControls';
+import { SettingsErrorBanner, SettingsSection, SettingsWarningBanner } from './SettingsPrimitives';
 import ProcessDetailView from './storage/ProcessDetailView';
 import ProcessStorageCard from './storage/ProcessStorageCard';
 import StorageDialogs from './storage/StorageDialogs';
@@ -18,7 +18,6 @@ export default function StorageManagementSection({
   refreshing,
   error,
   onRefresh,
-  maintenance,
   cleanup,
 }) {
   const { t } = useTranslation();
@@ -54,20 +53,13 @@ export default function StorageManagementSection({
     backupMode,
     setBackupMode,
     deleteQueueStatus,
-    indexHealth,
-    indexHealthLoading,
-    indexHealthError,
     groupedMonthItems,
     selectedCountByMonth,
     storageLimitOptions,
     retentionOptions,
     diskInfo,
     currentStoragePath,
-    indexBacklog,
-    indexHealthDeleteQueuePending,
     handleRefresh,
-    loadIndexHealth,
-    formatIndexCount,
     openProcessDetail,
     toggleScreenshotSelection,
     requestSoftDelete,
@@ -86,46 +78,18 @@ export default function StorageManagementSection({
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex items-center justify-between shrink-0">
-        <div className="space-y-1">
-          <h1 className="text-xl font-semibold">{t('settings.tabs.maintenance')}</h1>
-          <p className="text-xs text-ide-muted">{t('settings.storageManagement.description')}</p>
-        </div>
-        <button
-          type="button"
-          onClick={handleRefresh}
-          disabled={refreshing}
-          className="flex items-center gap-2 px-3 py-2 text-xs border border-ide-border rounded-lg bg-ide-panel hover:border-ide-accent hover:text-ide-accent transition-colors disabled:opacity-60"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-          {t('settings.storageManagement.refresh')}
-        </button>
-      </div>
-
       {error && <SettingsErrorBanner>{error}</SettingsErrorBanner>}
 
       {panelView === 'overview' && (
         <>
-          <StorageOverviewCard
-            storageSegments={storageSegments}
-            totalStorage={totalStorage}
-            storage={storage}
-            loading={loading}
-            diskInfo={diskInfo}
-            onExportBackup={() => openBackupDialog('export')}
-            onImportBackup={() => openBackupDialog('import')}
-          />
-
-          <IndexHealthCard
-            indexHealth={indexHealth}
-            indexHealthLoading={indexHealthLoading}
-            indexHealthError={indexHealthError}
-            indexBacklog={indexBacklog}
-            deleteQueuePending={indexHealthDeleteQueuePending}
-            onRefresh={loadIndexHealth}
-            formatIndexCount={formatIndexCount}
-            children={maintenance}
-          />
+          <SettingsSection id="storage-overview" title={t('settings.storageManagement.overview.title')}
+            actions={<SettingsButton icon={RefreshCw} loading={refreshing} onClick={handleRefresh}>
+              {t('settings.storageManagement.refresh')}
+            </SettingsButton>}>
+            <StorageOverviewCard storageSegments={storageSegments} totalStorage={totalStorage}
+              storage={storage} loading={loading} diskInfo={diskInfo}
+              onExportBackup={() => openBackupDialog('export')} onImportBackup={() => openBackupDialog('import')} />
+          </SettingsSection>
 
           <StoragePolicyGrid
             currentStoragePath={currentStoragePath}
@@ -141,6 +105,8 @@ export default function StorageManagementSection({
             onChangeStoragePath={handleChangeStoragePath}
           />
 
+          {cleanup}
+
           <ProcessStorageCard
             deleteQueueStatus={deleteQueueStatus}
             processStats={processStats}
@@ -148,8 +114,6 @@ export default function StorageManagementSection({
             processStatsError={processStatsError}
             onOpenProcessDetail={openProcessDetail}
           />
-
-          {cleanup}
 
           {storageLimit === 'unlimited' && retentionPeriod === 'permanent' && (
             <SettingsWarningBanner title={t('settings.storageManagement.warning.title')}>

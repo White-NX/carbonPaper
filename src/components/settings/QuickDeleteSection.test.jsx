@@ -45,7 +45,8 @@ describe('QuickDeleteSection confirmation', () => {
     const user = userEvent.setup();
     renderSection(onQuickDelete);
 
-    await user.selectOptions(screen.getByRole('combobox'), '5min');
+    await user.click(screen.getByRole('combobox'));
+    await user.click(screen.getByRole('option', { name: 'settings.captureFilters.quickDelete.options.5min' }));
     await user.click(screen.getByRole('button', { name: 'settings.captureFilters.quickDelete.action' }));
     expect(screen.getByRole('dialog')).toBeInTheDocument();
 
@@ -63,7 +64,8 @@ describe('QuickDeleteSection confirmation', () => {
     const user = userEvent.setup();
     renderSection(onQuickDelete);
 
-    await user.selectOptions(screen.getByRole('combobox'), '5min');
+    await user.click(screen.getByRole('combobox'));
+    await user.click(screen.getByRole('option', { name: 'settings.captureFilters.quickDelete.options.5min' }));
     await user.click(screen.getByRole('button', { name: 'settings.captureFilters.quickDelete.action' }));
     await user.click(screen.getByRole('button', { name: 'settings.captureFilters.quickDelete.yes' }));
 

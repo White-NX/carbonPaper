@@ -10,6 +10,9 @@ export const setSecurityPolicy = (policy) => withAuth(() => invoke('security_set
 }), { promptMode: 'action' });
 
 export const getAgentAccessStatus = () => invoke('agent_access_get_status');
+export const setAgentAccessEnabled = (enabled) => withAuth(
+  () => invoke('agent_access_set_enabled', { enabled }), { promptMode: 'action' },
+);
 export const resumeAgentAccess = () => withAuth(() => invoke('agent_access_resume'), { promptMode: 'action' });
 export const issueAgentCredential = ({ label, expiresAtMs = null, replaceGrantId = null }) => withAuth(
   () => invoke('agent_access_issue_credential', { label, expiresAtMs, replaceGrantId }), { promptMode: 'action' },

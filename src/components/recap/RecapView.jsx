@@ -7,7 +7,10 @@ import { cancelRecap, correctRecap, deleteRecap, generateRecap, localDate, recap
 import { ConfirmDialog } from '../ConfirmDialog';
 import { openSettingsWindow } from '../../lib/settings_api';
 import useRecapDay from '../../hooks/useRecapDay';
+import { configuredAiProvider, useAiModelSettings } from '../../hooks/useAiModelSettings';
 import { Button } from '../ui/Button';
+import { Banner } from '../ui/Banner';
+import ModelSetupNotice from '../ui/ModelSetupNotice';
 import { MenuItem, MenuPanel } from '../ui/Menu';
 import { CorrectionDialog, DiagnosticsDialog, RecapError, SourcesDialog } from './RecapDialogs';
 import { SourceThumbnail, useRecapSourceAction } from './RecapSources';
@@ -81,7 +84,7 @@ function Period({ batch, time, onTask, onDetails, onAdjust }) {
   </article>;
 }
 
-function Landing({ enabled, hasClosedPeriod, loading, error, onConfigure, onGenerate, onRetry, running }) {
+function Landing({ enabled, hasClosedPeriod, loading, error, onConfigure, onGenerate, onRetry, running, canGenerate }) {
   const { t } = useTranslation();
   if (loading) return <div aria-label={t('recap.loading')} role="status" className="space-y-10 py-8">
     {[0, 1, 2].map((key) => <div key={key} className="recap-period motion-safe:animate-pulse"><div className="h-3 w-20 rounded bg-ide-active" /><div className="space-y-4"><div className="h-3 w-4/5 rounded bg-ide-active" /><div className="h-3 w-3/5 rounded bg-ide-active" /><div className="h-3 w-2/3 rounded bg-ide-active" /></div></div>)}
@@ -91,8 +94,8 @@ function Landing({ enabled, hasClosedPeriod, loading, error, onConfigure, onGene
     <h2 className="text-xl font-semibold tracking-tight">{t(!enabled ? 'recap.welcome' : 'recap.emptyTitle')}</h2>
     <p className="mt-3 max-w-lg text-sm leading-7 text-ide-muted">{t(!enabled ? 'recap.intro' : hasClosedPeriod ? 'recap.emptyDescription' : 'recap.waitingDescription')}</p>
     <div className="mt-6">
-      {error ? <Button onClick={onRetry}>{t('common.retry')}</Button> : !enabled ? <Button variant="primary" onClick={onConfigure}>{t('recap.configure')}</Button>
-        : hasClosedPeriod && !running && <Button variant="primary" icon={RefreshCw} onClick={onGenerate}>{t('recap.generateFirst')}</Button>}
+      {error ? <Button onClick={onRetry}>{t('common.retry')}</Button> : !enabled ? canGenerate && <Button variant="primary" onClick={onConfigure}>{t('recap.configure')}</Button>
+        : hasClosedPeriod && !running && <Button variant="primary" icon={RefreshCw} disabled={!canGenerate} onClick={onGenerate}>{t('recap.generateFirst')}</Button>}
     </div>
   </div>;
 }
@@ -114,6 +117,10 @@ export default function RecapView({ active, isAuthenticated, onSelectScreenshot,
   const [highlightedActivity, setHighlightedActivity] = useState(null);
   const [navigationUnavailable, setNavigationUnavailable] = useState(false);
   const { day, settings, days, error: loadError, refresh } = useRecapDay(date, active, isAuthenticated, navigation);
+  const models = useAiModelSettings({ active, enabled: isAuthenticated });
+  const configured = Boolean(configuredAiProvider(models.settings, settings?.provider_id));
+  const missingModels = Boolean(models.settings) && !models.settings.providers?.length;
+  const removedModel = Boolean(models.settings && !missingModels && settings?.provider_id && !configured);
   const action = useRecapSourceAction(onSelectScreenshot, onOpenSnapshotPreview);
   const scroll = useRef(null);
   const positions = useRef({});
@@ -129,7 +136,8 @@ export default function RecapView({ active, isAuthenticated, onSelectScreenshot,
   const activities = useMemo(() => (day?.batches || []).flatMap((batch) => batch.activities).filter((activity) => activity.task_id === task).sort((a, b) => a.start_ms - b.start_ms), [day, task]);
   const selected = day?.threads.find((thread) => thread.id === task);
   const loaded = Boolean(day);
-  const hasContent = batches.some((batch) => batch.activities.length || batch.error || batch.summary || batch.summary_error);
+  const hasContent = Boolean(day?.mainlines?.items?.length)
+    || batches.some((batch) => batch.activities.length || batch.error || batch.summary || batch.summary_error);
   const showTabs = Boolean(settings?.enabled || hasContent || days.length);
   const running = operation === 'generate' || liveRunning || Boolean(day?.running);
   const issue = error || loadError || day?.error;
@@ -209,7 +217,9 @@ export default function RecapView({ active, isAuthenticated, onSelectScreenshot,
     catch (cause) { if (token === epoch.current) setError(String(cause)); }
     finally { if (token === epoch.current) setOperation(''); }
   };
-  const generate = (force = false) => run('generate', () => generateRecap(date, force));
+  const generate = (force = false) => {
+    if (configured) return run('generate', () => generateRecap(date, force));
+  };
   const remove = () => {
     if (running || operation) return;
     const token = epoch.current;
@@ -265,9 +275,9 @@ export default function RecapView({ active, isAuthenticated, onSelectScreenshot,
             { label: t('recap.correction.merge'), icon: Merge, onClick: () => editTask('merge'), disabled: !selected || day.threads.length < 2 },
           ]} /> : (settings?.enabled || hasContent || days.includes(date)) && <>
             {running ? <Button onClick={() => cancelRecap().catch((cause) => setError(String(cause)))}>{t('recap.stop')}</Button>
-              : hasContent && settings?.enabled && <Button icon={RefreshCw} disabled={Boolean(operation) || !batches.length} onClick={() => generate()}>{t('recap.generate')}</Button>}
+              : hasContent && settings?.enabled && <Button icon={RefreshCw} disabled={!configured || Boolean(operation) || !batches.length} onClick={() => generate()}>{t('recap.generate')}</Button>}
             <ActionMenu label={t('recap.more')} items={[
-              { label: t('recap.regenerate'), icon: RefreshCw, onClick: () => generate(true), disabled: !settings?.enabled || running || Boolean(operation) || !batches.length },
+              { label: t('recap.regenerate'), icon: RefreshCw, onClick: () => generate(true), disabled: !configured || !settings?.enabled || running || Boolean(operation) || !batches.length },
               { label: t('recap.generationDetails'), icon: FileText, onClick: () => setDiagnostics(true) },
               { label: t('recap.undo'), icon: Undo2, onClick: undo, disabled: !day?.can_undo || Boolean(operation) },
               { label: t('recap.delete'), icon: Trash2, danger: true, onClick: () => setConfirmDelete(true), disabled: running || Boolean(operation) || !day || !(hasContent || days.includes(date)) },
@@ -283,10 +293,19 @@ export default function RecapView({ active, isAuthenticated, onSelectScreenshot,
         </div>
       </div>
     </PageHeader>
-    {issue && <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-ide-border px-6 py-3">{recapBudgetIssue(issue)
+    {!task && tab === 'recap' && !running && <div className="empty:hidden shrink-0 px-6 pt-3">
+      {missingModels && <ModelSetupNotice>{t('recap.settings.modelRequired')}</ModelSetupNotice>}
+      {removedModel && <Banner action={<Button size="xs" onClick={configure}>{t('recap.settings.chooseReplacement')}</Button>}>
+        {t('recap.settings.missingProvider')}
+      </Banner>}
+      {!models.settings && models.settingsError && <Banner tone="error" action={<Button size="xs" onClick={models.reloadSettings}>{t('common.retry')}</Button>}>
+        {t('settings.modelsRequired.readFailed')}
+      </Banner>}
+    </div>}
+    {issue && !(missingModels && String(issue).includes('AI_NO_PROVIDER')) && <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-ide-border px-6 py-3">{recapBudgetIssue(issue)
       ? <RecapBudgetNotice error={issue} target="recap.title" onAdjust={configure} />
       : <><RecapError error={issue} /><Button variant="ghost" onClick={refresh}>{t('common.retry')}</Button></>}</div>}
-    {consentNeeded && <div role="alert" className="flex shrink-0 flex-wrap items-center gap-3 border-b border-ide-border px-6 py-3 text-xs"><p className="flex-1 leading-relaxed">{t('recap.remoteConsent')}</p><Button disabled={Boolean(operation)} onClick={() => run('generate', async () => { await grantAiRemoteConsent(); await generateRecap(date); })}>{t('recap.allowRemote')}</Button></div>}
+    {consentNeeded && configured && <div role="alert" className="flex shrink-0 flex-wrap items-center gap-3 border-b border-ide-border px-6 py-3 text-xs"><p className="flex-1 leading-relaxed">{t('recap.remoteConsent')}</p><Button disabled={Boolean(operation)} onClick={() => run('generate', async () => { await grantAiRemoteConsent(); await generateRecap(date); })}>{t('recap.allowRemote')}</Button></div>}
     {notice && <div role="status" className="flex shrink-0 items-center gap-3 border-b border-ide-border px-6 py-2 text-xs text-ide-muted">{notice}<Button variant="ghost" icon={Undo2} onClick={undo} disabled={!day?.can_undo || Boolean(operation)}>{t('recap.undo')}</Button></div>}
     {navigationUnavailable && <div role="status" className="border-b border-ide-border px-6 py-2 text-xs text-ide-muted">{t('recap.eventUnavailable')}</div>}
     {!task && tab === 'records' && showTabs ? <div id="recap-panel-records" role="tabpanel" aria-labelledby="recap-tab-records" className="min-h-0 flex-1">
@@ -309,8 +328,8 @@ export default function RecapView({ active, isAuthenticated, onSelectScreenshot,
               <button className="recap-focus mt-3 rounded text-xs text-ide-muted hover:text-ide-accent" onClick={() => setSources(activity.sources)}>{t('recap.viewSources', { count: activity.sources.length })}</button>
             </div>}
           </article>)}
-        </div> : !settings?.enabled || !hasContent || !day ? <Landing enabled={settings?.enabled} hasClosedPeriod={batches.length > 0} loading={(!settings || !day) && !loadError}
-          error={loadError} running={running} onConfigure={configure} onGenerate={() => generate()} onRetry={refresh} />
+        </div> : !hasContent || !day ? <Landing enabled={settings?.enabled} hasClosedPeriod={batches.length > 0} loading={(!settings || !day) && !loadError}
+          error={loadError} running={running} canGenerate={configured} onConfigure={configure} onGenerate={() => generate()} onRetry={refresh} />
           : <>
             <RecapMainlines key={date} mainlines={day.mainlines} error={day.mainlines_error} pending={day.mainlines_pending} threads={day.threads} batches={batches} time={time} onTask={enterTask} onSources={setSources} onDetails={() => setDiagnostics(true)} onAdjust={configure} returnEntry={focusTask.current?.entry} />
             <h2 className="mb-6 text-sm font-semibold">{t('recap.periodRecaps')}</h2>

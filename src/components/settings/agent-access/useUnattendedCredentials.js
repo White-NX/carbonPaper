@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { getAgentAccessStatus, issueAgentCredential, resumeAgentAccess, revokeAgentCredential } from '../../../lib/agent_access_api';
+import { getAgentAccessStatus, issueAgentCredential, resumeAgentAccess, revokeAgentCredential, setAgentAccessEnabled } from '../../../lib/agent_access_api';
 import { useTauriEventListener } from '../../../hooks/useTauriEventListener';
 import { usePolling } from '../../../hooks/usePolling';
 import { useSettingsActive, useSettingsActivity } from '../SettingsActivityContext';
@@ -21,6 +21,7 @@ export function useUnattendedCredentials() {
   const [expiry, setExpiry] = useState('30d');
   const [replacement, setReplacement] = useState(null);
   const [revocation, setRevocation] = useState(null);
+  const [pendingEnabled, setPendingEnabled] = useState(null);
   const mounted = useRef(true);
   const read = useRef(null);
   const sequence = useRef(0);
@@ -113,9 +114,18 @@ export function useUnattendedCredentials() {
     if (succeeded && replacement?.id === grant.id) cancelReplacement();
     if (mounted.current) setRevocation(null);
   };
+  const confirmEnabled = async () => {
+    if (pendingEnabled === null || operation.current) return;
+    const applied = await run(() => setAgentAccessEnabled(pendingEnabled),
+      pendingEnabled ? 'settings.security.access.enabledNotice' : 'settings.security.access.disabledNotice');
+    if (applied && !pendingEnabled) { setLabel(''); setReplacement(null); }
+    if (mounted.current) setPendingEnabled(null);
+  };
   return { status, loading, busy, error: actionError || loadError, notice, label, setLabel, expiry, setExpiry,
     replacement, replace, cancelReplacement, revocation, requestRevoke: setRevocation,
     cancelRevoke: () => { if (!operation.current) setRevocation(null); }, revoke, issue, refresh,
-    openSecurity: () => openSettingsWindow('privacy', 'security').catch((cause) => setActionError(securityErrorMessage(cause, t))),
+    pendingEnabled, requestEnabled: setPendingEnabled, confirmEnabled,
+    cancelEnabled: () => { if (!operation.current) setPendingEnabled(null); },
+    openComponents: () => openSettingsWindow('privacy', 'protected-components').catch((cause) => setActionError(securityErrorMessage(cause, t))),
     resume: () => run(resumeAgentAccess, 'settings.security.access.resumed') };
 }

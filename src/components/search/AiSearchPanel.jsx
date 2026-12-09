@@ -1,11 +1,12 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, ArrowDown, ArrowUp, BookOpen, Bot, Clock, ChevronDown, Loader2, Plus, Search, Settings, Square, X } from 'lucide-react';
+import { AlertCircle, ArrowDown, ArrowUp, BookOpen, Bot, Clock, ChevronDown, Loader2, Plus, Search, Square, X } from 'lucide-react';
 import { Button } from '../ui/Button';
+import { Banner } from '../ui/Banner';
 import { HitThumbnail } from './SearchResultRow';
 import { aiErrorDetail, aiErrorKey } from '../../lib/ai_api';
 import { citedIds, parseAnswer } from '../../lib/ai_answer';
-import { openSettingsWindow } from '../../lib/settings_api';
+import ModelSetupNotice from '../ui/ModelSetupNotice';
 import { useFollowOutput } from '../../hooks/useFollowOutput';
 import { AiSearchLanding } from './AiSearchLanding';
 
@@ -359,6 +360,7 @@ export function AiSearchPanel({ controller: c, tabs, onSelectResult, header: Hea
       <textarea
         ref={inputRef}
         rows={1}
+        disabled={!c.provider}
         aria-label={t(hasConversation ? 'aiSearch.followUp' : 'aiSearch.landing.placeholder')}
         placeholder={t(hasConversation ? 'aiSearch.followUp' : 'aiSearch.landing.placeholder')}
         value={input}
@@ -386,23 +388,14 @@ export function AiSearchPanel({ controller: c, tabs, onSelectResult, header: Hea
       return <div className="w-full self-start">
         <div className="mx-auto w-full max-w-[668px] px-6 pt-8">{composer}</div>
         <AiSearchLanding loading={!c.settings} needsSetup={noProvider} selectedQuestion={input}
+          settingsError={!c.settings ? c.settingsError : undefined} onRetry={c.reloadSettings}
           onChooseQuestion={(question) => { setInput(question); inputRef.current?.focus({ preventScroll: true }); }} />
       </div>;
     }
-    if (!c.settings) {
+    if (!c.settings && !hasConversation) {
       return <div className="flex justify-center py-16 text-ide-muted"><Loader2 className="h-4 w-4 animate-spin" /></div>;
     }
-    if (noProvider) {
-      return (
-        <div className="mx-auto flex max-w-md flex-col items-center gap-3 py-16 text-center">
-          <Bot className="h-8 w-8 text-ide-muted" />
-          <p className="text-sm font-medium">{t('aiSearch.setup.title')}</p>
-          <p className="text-xs leading-relaxed text-ide-muted">{t('aiSearch.setup.description')}</p>
-          <Button icon={Settings} onClick={() => openSettingsWindow('ai', 'ai-providers')}>{t('aiSearch.setup.button')}</Button>
-        </div>
-      );
-    }
-    if (c.status === 'consent') {
+    if (c.status === 'consent' && c.provider) {
       return (
         <div className="mx-auto mt-10 max-w-lg space-y-3 rounded-xl border border-ide-border bg-ide-panel p-5">
           <p className="text-sm font-medium">{t('aiSearch.consent.title', { name: c.provider.name })}</p>
@@ -416,6 +409,10 @@ export function AiSearchPanel({ controller: c, tabs, onSelectResult, header: Hea
     }
     return (
       <div className="ai-search-conversation mx-auto space-y-8 px-6 py-5">
+        {noProvider && <ModelSetupNotice title={t('aiSearch.setup.title')}>{t('aiSearch.setup.description')}</ModelSetupNotice>}
+        {!c.settings && c.settingsError && <Banner tone="error" action={<Button size="xs" onClick={c.reloadSettings}>{t('common.retry')}</Button>}>
+          {t('settings.modelsRequired.readFailed')}
+        </Banner>}
         {(c.turns || []).map((turn, index) => <SearchTurn key={index} c={turn} t={t} onSelectResult={onSelectResult} previous={c.turns.slice(0, index)} onBrowse={pause} />)}
         <SearchTurn key={(c.turns || []).length} c={c} t={t} onSelectResult={onSelectResult} previous={c.turns || []} onBrowse={pause} />
       </div>

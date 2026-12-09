@@ -238,15 +238,39 @@ const invokeTimelineRead = async (command, params, signal) => {
     });
 };
 
-export const getTimeline = async (startTime, endTime, maxRecords = null, { signal, includeDetails } = {}) => {
+export const getTimeline = async (startTime, endTime, maxRecords = null, { signal, includeDetails, sampleBucketMs } = {}) => {
     const params = { startTime, endTime };
     if (maxRecords !== null) params.maxRecords = maxRecords;
     if (includeDetails !== undefined) params.includeDetails = includeDetails;
+    if (sampleBucketMs !== undefined) params.sampleBucketMs = sampleBucketMs;
     return invokeTimelineRead('storage_get_timeline', params, signal);
 };
 
 export const getTimelineDetails = async (ids, { signal } = {}) => {
     return invokeTimelineRead('storage_get_timeline_details', { ids }, signal);
+};
+
+/** [ID, Unix milliseconds] pairs, including the range neighbours. */
+export const getTimelineIndex = async (startTimeMs, endTimeMs, { signal, sampleBucketMs } = {}) => {
+    const params = { startTimeMs, endTimeMs };
+    if (sampleBucketMs !== undefined) params.sampleBucketMs = sampleBucketMs;
+    return invokeTimelineRead('storage_get_timeline_index', params, signal);
+};
+
+/** Usage coverage and active intervals, with a shared process dictionary. */
+export const getTimelineUsage = async (startTimeMs, endTimeMs, { signal } = {}) => {
+    return invokeTimelineRead('storage_get_timeline_usage', {
+        startTimeMs: Math.floor(startTimeMs), endTimeMs: Math.ceil(endTimeMs),
+    }, signal);
+};
+
+/** Resolve against the full history, including screenshots omitted by sampling. */
+export const getTimelineNearest = async (timeMs, { signal, maxDistanceMs, atOrBefore } = {}) => {
+    const params = { timeMs };
+    if (maxDistanceMs !== undefined) params.maxDistanceMs = maxDistanceMs;
+    if (atOrBefore) params.atOrBefore = true;
+    const records = await invokeTimelineRead('storage_get_timeline_nearest', params, signal);
+    return records?.[0] || null;
 };
 
 /**
@@ -355,11 +379,13 @@ export const fetchThumbnail = async (id, path = null) => {
  * @param {number[]} ids - 截图 ID 列表
  * @returns {Promise<Object>} { [id]: dataUrl }
  */
-export const fetchThumbnailBatch = async (ids, { signal } = {}) => {
+export const fetchThumbnailBatch = async (ids, { signal, cachedOnly } = {}) => {
     return withAuth(async () => {
         const aborted = () => new DOMException('Thumbnail request cancelled', 'AbortError');
         if (signal?.aborted) throw aborted();
-        const response = await invoke('storage_batch_get_thumbnails', { ids });
+        const params = { ids };
+        if (cachedOnly !== undefined) params.cachedOnly = cachedOnly;
+        const response = await invoke('storage_batch_get_thumbnails', params);
         if (signal?.aborted) throw aborted();
         if (!response?.results) return {};
         const mapped = {};

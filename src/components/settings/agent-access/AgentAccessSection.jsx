@@ -2,9 +2,12 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAiEmbeddingController } from '../useAiEmbeddingController';
 import AgentAccessDialogs from './AgentAccessDialogs';
-import AgentAccessHeader from './AgentAccessHeader';
+import { SettingsDivider, SettingsGroup, SettingsSection, SettingsStatus } from '../SettingsPrimitives';
 import McpServiceCard from './McpServiceCard';
 import UnattendedCredentialsCard from './UnattendedCredentialsCard';
+import ContentFilterSection from './ContentFilterSection';
+import FilterModeSection from './FilterModeSection';
+import PiiDetectionSection from './PiiDetectionSection';
 
 export default function AgentAccessSection() {
   const { t } = useTranslation();
@@ -14,7 +17,6 @@ export default function AgentAccessSection() {
     running,
     mode,
     loading,
-    actionLoading,
     restoreLoading,
     error,
     showPrivacyDialog,
@@ -64,24 +66,14 @@ export default function AgentAccessSection() {
     statusMessage,
   } = useAiEmbeddingController({ t });
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-12">
-        <div className="w-5 h-5 border-2 border-ide-accent border-t-transparent rounded-full animate-spin" />
-      </div>
-    );
-  }
-
   return (
-    <div className="space-y-3">
-      <AgentAccessHeader />
-
-      <McpServiceCard
+    <div className="space-y-6">
+      <SettingsSection id="agent-access" title={t('settings.ai_embedding.connectionSection')}>
+        {loading ? <SettingsStatus>{t('settings.features.loading')}</SettingsStatus> : <McpServiceCard
         enabled={enabled}
         port={port}
         running={running}
         mode={mode}
-        actionLoading={actionLoading}
         restoreLoading={restoreLoading}
         error={error}
         tokenCopied={tokenCopied}
@@ -92,37 +84,33 @@ export default function AgentAccessSection() {
         smokeTestLoading={smokeTestLoading}
         smokeTestReport={smokeTestReport}
         mcpOperationLoading={mcpOperationLoading}
-        filterEnabled={filterEnabled}
-        filterCategories={filterCategories}
-        filterMode={filterMode}
-        showAdvanced={showAdvanced}
-        piiEnabled={piiEnabled}
-        piiEntities={piiEntities}
-        piiMaskLongNumbers={piiMaskLongNumbers}
-        showPiiAdvanced={showPiiAdvanced}
-        filterLevel={filterLevel}
         shouldShowStartButton={shouldShowStartButton}
         statusBadge={statusBadge}
         statusMessage={statusMessage}
         onStartService={startMcpService}
         onToggle={handleToggle}
         onRequestResetToken={requestResetToken}
-        onLevelChange={handleLevelChange}
-        onCategoryToggle={handleCategoryToggle}
-        onFilterModeChange={handleFilterModeChange}
-        onToggleAdvanced={() => setShowAdvanced(!showAdvanced)}
-        onPiiToggle={handlePiiToggle}
-        onPiiEntityToggle={handlePiiEntityToggle}
-        onPiiMaskLongNumbersToggle={handlePiiMaskLongNumbersToggle}
-        onTogglePiiAdvanced={() => setShowPiiAdvanced(!showPiiAdvanced)}
         onCopyCurrentToken={handleCopyCurrentToken}
         onAgentVariantChange={handleAgentVariantChange}
         onCopyAgentSetupPrompt={handleCopyAgentSetupPrompt}
         onCopyAgentDiagnostics={handleCopyAgentDiagnostics}
         onRunSmokeTest={handleRunMcpSmokeTest}
-      />
+        />}
+      </SettingsSection>
 
       <UnattendedCredentialsCard />
+
+      {enabled && <SettingsSection id="content-filter" title={t('settings.ai_embedding.content_filter.title')}>
+        <SettingsGroup>
+          <ContentFilterSection filterLevel={filterLevel} filterEnabled={filterEnabled} filterCategories={filterCategories}
+            showAdvanced={showAdvanced} onOpenChange={setShowAdvanced} onLevelChange={handleLevelChange} onCategoryToggle={handleCategoryToggle} />
+          {(filterEnabled || piiEnabled) && <><SettingsDivider /><FilterModeSection filterMode={filterMode} onFilterModeChange={handleFilterModeChange} /></>}
+          <SettingsDivider />
+          <PiiDetectionSection piiEnabled={piiEnabled} piiEntities={piiEntities} piiMaskLongNumbers={piiMaskLongNumbers}
+            showPiiAdvanced={showPiiAdvanced} onOpenChange={setShowPiiAdvanced}
+            onPiiToggle={handlePiiToggle} onPiiEntityToggle={handlePiiEntityToggle} onPiiMaskLongNumbersToggle={handlePiiMaskLongNumbersToggle} />
+        </SettingsGroup>
+      </SettingsSection>}
 
       <AgentAccessDialogs
         showPrivacyDialog={showPrivacyDialog}

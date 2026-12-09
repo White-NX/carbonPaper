@@ -10,7 +10,7 @@ import { useIndexTaskController } from './hooks/useIndexTaskController';
 import { usePolling } from '../../hooks/usePolling';
 import { getThumbnailWarmupStatus, warmupThumbnails, cancelThumbnailWarmup } from '../../lib/monitor_api';
 
-export function useAdvancedSectionController({ monitorStatus, t, active = true, diagnosticsActive = active, maintenanceActive = active }) {
+export function useAdvancedSectionController({ monitorStatus, t, active = true, diagnosticsActive = active, maintenanceActive = active, schedulerActive = active, indexesActive = active }) {
   const preferences = useAdvancedPreferences({ monitorStatus, t, active, devicesActive: diagnosticsActive });
   const [vacuumRunning, setVacuumRunning] = useState(false);
   const [vacuumMessage, setVacuumMessage] = useState('');
@@ -20,7 +20,7 @@ export function useAdvancedSectionController({ monitorStatus, t, active = true, 
   const [rustOcrModelDownloading, setRustOcrModelDownloading] = useState(false);
   const [semanticStatus, setSemanticStatus] = useState(null);
   const [semanticStatusLoading, setSemanticStatusLoading] = useState(false);
-  const { progress: backgroundIndex, refresh: refreshIndexProgress } = useBackgroundIndexProgress(active);
+  const { progress: backgroundIndex, refresh: refreshIndexProgress } = useBackgroundIndexProgress(indexesActive);
   const semanticIndex = useIndexTaskController('semantic', backgroundIndex.semantic, refreshIndexProgress, t);
   const clipIndex = useIndexTaskController('clip', backgroundIndex.clip, refreshIndexProgress, t);
   const [clipAnnRetrying, setClipAnnRetrying] = useState(false);
@@ -93,7 +93,7 @@ export function useAdvancedSectionController({ monitorStatus, t, active = true, 
   };
 
   useEffect(() => {
-    if (!active) return undefined;
+    if (!schedulerActive) return undefined;
     let cancelled = false;
     let timer = null;
     const poll = async () => {
@@ -105,7 +105,7 @@ export function useAdvancedSectionController({ monitorStatus, t, active = true, 
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [active]);
+  }, [schedulerActive]);
 
   const handleBackgroundProcessingChange = async (enabled) => {
     setBackgroundProcessingSaving(true);
@@ -124,8 +124,8 @@ export function useAdvancedSectionController({ monitorStatus, t, active = true, 
   };
 
   useEffect(() => {
-    if (active) refreshVacuumRunningStatus();
-  }, [active]);
+    if (maintenanceActive) refreshVacuumRunningStatus();
+  }, [maintenanceActive]);
 
   const refreshMlOcrStatus = () => {
     if (mlOcrStatusRequestRef.current) return mlOcrStatusRequestRef.current;
@@ -185,8 +185,8 @@ export function useAdvancedSectionController({ monitorStatus, t, active = true, 
   };
 
   useEffect(() => {
-    if (active) readSemanticStatus();
-  }, [active]);
+    if (indexesActive) readSemanticStatus();
+  }, [indexesActive]);
 
   const handleRetryClipAnn = async () => {
     setClipAnnRetrying(true);
@@ -220,8 +220,8 @@ export function useAdvancedSectionController({ monitorStatus, t, active = true, 
   };
 
   useEffect(() => {
-    if (active) refreshClipBackfill();
-  }, [active]);
+    if (maintenanceActive) refreshClipBackfill();
+  }, [maintenanceActive]);
 
   useEffect(() => {
     if (!diagnosticsActive) return undefined;

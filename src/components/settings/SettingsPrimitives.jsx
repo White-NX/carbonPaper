@@ -1,7 +1,8 @@
 import React, { useId } from 'react';
-import { AlertTriangle, ChevronDown } from 'lucide-react';
-import { SettingsControlLabelContext } from './SettingsControls';
+import { ArrowRight, ChevronDown } from 'lucide-react';
+import { SettingsControlDescriptionContext, SettingsControlLabelContext } from './SettingsControls';
 import { cn } from '../../lib/utils';
+import { Banner } from '../ui/Banner';
 
 const cx = cn;
 
@@ -11,7 +12,7 @@ export function SettingsCard({
   padding = 'p-5',
 }) {
   return (
-    <div className={cx('bg-ide-panel border border-ide-border rounded-2xl', padding, className)}>
+    <div className={cx('bg-ide-panel border border-ide-border rounded-xl', padding, className)}>
       {children}
     </div>
   );
@@ -19,34 +20,26 @@ export function SettingsCard({
 
 export function SettingsErrorBanner({ children, className = '' }) {
   return (
-    <div role="alert" className={cx('shrink-0 px-4 py-2 rounded-lg border border-red-500/30 text-xs text-ide-error bg-red-500/10', className)}>
+    <Banner tone="error" className={cx('shrink-0', className)}>
       {children}
-    </div>
+    </Banner>
   );
 }
 
 export function SettingsWarningBanner({ title, children, className = '' }) {
   return (
-    <div className={cx('flex items-start gap-3 px-4 py-3 rounded-lg border border-ide-warning-border bg-ide-warning-bg', className)}>
-      <AlertTriangle className="w-4 h-4 text-ide-warning mt-0.5 shrink-0" />
-      <div className="text-xs text-yellow-600 dark:text-yellow-500">
-        {title && <p className="font-medium mb-1">{title}</p>}
-        {children}
-      </div>
-    </div>
+    <Banner tone="warning" title={title} className={className}>{children}</Banner>
   );
 }
 
-export function SettingsSection({ title, description, icon: Icon, children, id, actions }) {
+export function SettingsSection({ title, description, children, id, actions }) {
   const titleId = useId();
   return (
-    <section id={id} aria-labelledby={titleId} className="settings-section space-y-3 scroll-mt-6">
-      <div className="flex items-start justify-between gap-3 px-1">
+    <section id={id} aria-labelledby={titleId} className="settings-section space-y-2 scroll-mt-6">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-px">
         <div className="min-w-0 flex-1">
-          <h2 id={titleId} className="flex items-center gap-2 text-sm font-semibold text-ide-accent">
-            {Icon && <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />}{title}
-          </h2>
-          {description && <p className="mt-1 text-xs leading-relaxed text-ide-muted">{description}</p>}
+          <h2 id={titleId} tabIndex={-1} className="text-base font-semibold text-ide-text">{title}</h2>
+          {description && <p className="mt-1 text-[13px] leading-relaxed text-ide-muted">{description}</p>}
         </div>
         {actions && <div className="shrink-0">{actions}</div>}
       </div>
@@ -56,23 +49,33 @@ export function SettingsSection({ title, description, icon: Icon, children, id, 
 }
 
 export function SettingsGroup({ children, className = '', padding = 'p-4', ...props }) {
-  return <div className={cx('rounded-xl border border-ide-border bg-ide-bg text-sm text-ide-text', padding, className)} {...props}>{children}</div>;
+  return <div className={cx('rounded-xl border border-ide-border bg-ide-panel text-sm text-ide-text', padding, className)} {...props}>{children}</div>;
 }
 
-export function SettingsRow({ label, description, control, children, className = '' }) {
+export function SettingsRow({ label, description, related, control, children, className = '' }) {
   const labelId = useId();
+  const descriptionId = description ? labelId + '-description' : undefined;
   return (
-    <div className={cx('settings-row space-y-3', className)}>
+    <div className={cx('settings-row space-y-2.5', className)}>
       <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
         <div className="min-w-0 flex-1 basis-48">
           <div id={labelId} className="font-medium text-ide-text">{label}</div>
-          {description && <p className="mt-1 text-xs leading-relaxed text-ide-muted">{description}</p>}
+          {description && <p id={descriptionId} className="mt-1 text-[13px] leading-relaxed text-ide-muted">{description}</p>}
+          {related && <div className="mt-0.5">{related}</div>}
         </div>
-        {control && <SettingsControlLabelContext.Provider value={labelId}><div className="max-w-full shrink-0">{control}</div></SettingsControlLabelContext.Provider>}
+        {control && <SettingsControlLabelContext.Provider value={labelId}>
+          <SettingsControlDescriptionContext.Provider value={descriptionId}><div className="max-w-full shrink-0">{control}</div></SettingsControlDescriptionContext.Provider>
+        </SettingsControlLabelContext.Provider>}
       </div>
       <SettingsControlLabelContext.Provider value={labelId}>{children}</SettingsControlLabelContext.Provider>
     </div>
   );
+}
+
+export function SettingsLink({ children, onClick }) {
+  return <button type="button" onClick={onClick} className="inline-flex min-h-7 items-center gap-1.5 rounded text-left text-[13px] font-medium text-ide-accent underline-offset-4 hover:underline">
+    {children}<ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+  </button>;
 }
 
 export function SettingsDivider() {

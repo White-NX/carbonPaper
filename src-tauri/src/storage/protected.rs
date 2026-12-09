@@ -766,7 +766,7 @@ impl ProtectedStorage {
             .insert(token.clone(), encrypted);
         Ok(token)
     }
-    fn process_name(&self, token: &str) -> Result<String, String> {
+    pub(super) fn process_name(&self, token: &str) -> Result<String, String> {
         #[cfg(test)]
         if self
             .allow_plaintext

@@ -2,7 +2,7 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { RefreshCw } from 'lucide-react';
 import { SettingsButton, SettingsSwitch } from '../SettingsControls';
-import { SettingsDisclosure, SettingsDivider, SettingsGroup, SettingsRow, SettingsSection, SettingsStatus, SettingsWarningBanner } from '../SettingsPrimitives';
+import { SettingsDisclosure, SettingsDivider, SettingsGroup, SettingsRow, SettingsStatus, SettingsWarningBanner } from '../SettingsPrimitives';
 import { formatEstimate } from '../../ClipBackfillDialog';
 
 export function DiagnosticValues({ rows }) {
@@ -18,16 +18,14 @@ export function BackgroundSchedulerCard({ enabled, saving, status, onChange, onR
   const known = ['running', 'waiting_for_idle', 'waiting_for_unlock', 'waiting_for_verification', 'retry_wait', 'failed', 'disabled', 'preparing'];
   const label = t(`settings.advanced.background_processing.states.${(known.includes(mapped) ? mapped : 'waiting_for_idle')}`);
   return (
-    <SettingsSection id="background-access" title={t('settings.advanced.background_processing.title')}>
-      <SettingsGroup>
+    <SettingsGroup>
         <SettingsRow label={t('settings.advanced.background_processing.label')} description={t('settings.advanced.background_processing.description')}
           control={<SettingsSwitch checked={enabled} disabled={saving || !status} onChange={onChange} />} />
         {enabled && <><SettingsDivider /><div className="flex items-center justify-between gap-3">
           <SettingsStatus>{status ? label : t('settings.feedback.loading')}</SettingsStatus>
           <SettingsButton variant="ghost" icon={RefreshCw} onClick={onRefresh} aria-label={t('settings.advanced.background_processing.refresh')} />
         </div></>}
-      </SettingsGroup>
-    </SettingsSection>
+    </SettingsGroup>
   );
 }
 

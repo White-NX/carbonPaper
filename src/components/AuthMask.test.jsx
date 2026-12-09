@@ -36,4 +36,25 @@ describe('lock screen authentication', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('authMask.errors.not_available');
     expect(onSuccess).not.toHaveBeenCalled();
   });
+
+  it('switches the floating island into a busy loading state while waiting and restores focus after cancellation', async () => {
+    const user = userEvent.setup();
+    let rejectAuth;
+    requestAuth.mockImplementationOnce(() => new Promise((_, reject) => { rejectAuth = reject; }));
+    render(<Lock onSuccess={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: 'authMask.unlock_button' }));
+
+    const loadingButton = screen.getByRole('button', { name: 'authMask.authenticating' });
+    expect(loadingButton).toBeDisabled();
+    expect(loadingButton).toHaveAttribute('aria-busy', 'true');
+    expect(loadingButton).toHaveAttribute('data-authenticating', 'true');
+
+    rejectAuth(new Error('AUTH_CANCELLED'));
+
+    const retryButton = await screen.findByRole('button', { name: 'authMask.unlock_button' });
+    expect(retryButton).not.toBeDisabled();
+    expect(retryButton).toHaveAttribute('data-authenticating', 'false');
+    expect(retryButton).toHaveFocus();
+  });
 });

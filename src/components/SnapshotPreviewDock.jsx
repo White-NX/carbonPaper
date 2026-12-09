@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  ChevronDown, Clock, Copy, ExternalLink, GripVertical, Hash, Image as ImageIcon, Info, Loader2,
+  Check, ChevronDown, Clock, Copy, ExternalLink, GripVertical, Hash, Image as ImageIcon, Info, Loader2,
   Maximize2, Minimize2, Monitor, Tag, X,
 } from 'lucide-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -10,6 +10,7 @@ import { InspectorImage } from './InspectorImage';
 import { CategoryBadge } from './ThumbnailCard';
 import OfficeDocumentEntry from './OfficeDocumentEntry';
 import SnapshotSourceAction from './SnapshotSourceAction';
+import { useCopiedKey } from '../hooks/useCopiedKey';
 import { extractUrlsFromOcr } from '../lib/ocr_url_detector';
 import { parseCreatedAt } from '../lib/search_grouping';
 import { fetchImage, getScreenshotDetails } from '../lib/monitor_api';
@@ -500,6 +501,8 @@ export default function SnapshotPreviewDock({
     }
   }, []);
 
+  const { copiedKey: copiedUrl, copy: copyLinkUrl } = useCopiedKey(resolvedActiveKey);
+
   const handleOpenUrl = useCallback((url) => {
     if (!url) return;
     openUrl(url).catch((err) => console.error('Failed to open URL:', err));
@@ -773,18 +776,37 @@ export default function SnapshotPreviewDock({
                 <div className="text-[10px] font-semibold uppercase text-ide-muted">
                   {t('snapshotPreview.links')}
                 </div>
-                {urls.map((url) => (
-                  <button
-                    key={url}
-                    type="button"
-                    onClick={() => handleOpenUrl(url)}
-                    className="flex w-full items-center gap-2 rounded border border-ide-border bg-ide-bg px-2 py-1.5 text-left text-xs text-ide-text transition-colors hover:bg-ide-hover"
-                    title={url}
-                  >
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-ide-accent" />
-                    <span className="truncate">{url}</span>
-                  </button>
-                ))}
+                {urls.map((url) => {
+                  const isCopied = copiedUrl === url;
+                  const copyLabel = isCopied ? t('snapshotPreview.copied') : t('snapshotPreview.copyLink');
+                  return (
+                    <div
+                      key={url}
+                      className="flex items-stretch overflow-hidden rounded border border-ide-border bg-ide-bg"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleOpenUrl(url)}
+                        className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-xs text-ide-text transition-colors hover:bg-ide-hover focus-visible:bg-ide-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ide-accent/60"
+                        title={url}
+                      >
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0 text-ide-accent" aria-hidden="true" />
+                        <span className="truncate">{url}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copyLinkUrl(url, url)}
+                        className={`flex shrink-0 items-center justify-center border-l border-ide-border px-2 transition-colors hover:bg-ide-hover focus-visible:bg-ide-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ide-accent/60 ${
+                          isCopied ? 'text-ide-success' : 'text-ide-muted hover:text-ide-text'
+                        }`}
+                        title={copyLabel}
+                        aria-label={copyLabel}
+                      >
+                        {isCopied ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
 

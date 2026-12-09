@@ -4,6 +4,7 @@ import {
   saveAiProvider, setDefaultAiProvider, testAiImageInput, testAiProvider, DEFAULT_AI_CONTEXT_TOKENS,
 } from '../../../lib/ai_api';
 import { PROVIDER_PRESETS, defaultContextTokens, findProviderPreset } from '../../../lib/ai_provider_catalog';
+import { notifySettingsChanged } from '../../../lib/settings_api';
 
 const emptyDraft = () => ({ id: null, presetId: '', customModel: false, name: '', kind: 'openai_compatible',
   baseUrl: '', model: '', apiKey: '', hasApiKey: false, keyTouched: false, contextTokens: DEFAULT_AI_CONTEXT_TOKENS,
@@ -143,6 +144,7 @@ export function useAiProviders({ t }) {
   const save = () => run('save', async () => {
     const next = await saveAiProvider(toInput(draftRef.current));
     setSettings(next); replaceDraft(null); setMessage({ tone: 'success', text: t('settings.ai.saved') });
+    await notifySettingsChanged(['models']);
   });
   const test = () => run('test', async () => {
     const result = await testAiProvider(toInput(draftRef.current));
@@ -174,8 +176,12 @@ export function useAiProviders({ t }) {
   const remove = (id) => run('delete:' + id, async () => {
     setSettings(await deleteAiProvider(id));
     if (draftRef.current?.id === id) replaceDraft(null);
+    await notifySettingsChanged(['models']);
   });
-  const makeDefault = (id) => run('default:' + id, async () => { setSettings(await setDefaultAiProvider(id)); });
+  const makeDefault = (id) => run('default:' + id, async () => {
+    setSettings(await setDefaultAiProvider(id));
+    await notifySettingsChanged(['models']);
+  });
 
   return { settings, loadError, draft, busy, message, providers, models, modelList, imageInput, contextTokens,
     imageConsentOpen, setImageConsentOpen, acceptImageConsent, setAllowImages,

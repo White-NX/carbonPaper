@@ -14,6 +14,9 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const YEAR = 365 * DAY;
 
+/** Read foreground activity and an exact viewport index at this scale. */
+export const TIMELINE_DETAIL_MAX_SPAN_MS = 8 * HOUR;
+
 /**
  * Standardized durations that zoom-dependent quantities snap onto.
  *

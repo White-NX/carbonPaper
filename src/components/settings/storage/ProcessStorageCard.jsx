@@ -1,7 +1,7 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, PieChart } from 'lucide-react';
-import { SettingsCard } from '../SettingsPrimitives';
+import { ChevronRight } from 'lucide-react';
+import { SettingsCard, SettingsSection } from '../SettingsPrimitives';
 import ProcessDistributionProgress from './ProcessDistributionProgress';
 import { PROCESS_PALETTE } from './storageConstants';
 
@@ -15,18 +15,8 @@ export default function ProcessStorageCard({
   const { t } = useTranslation();
 
   return (
+    <SettingsSection id="process-storage" title={t('settings.storageManagement.processDetails.title')}>
     <SettingsCard>
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="p-2 rounded-lg bg-ide-bg border border-ide-border">
-            <PieChart className="w-4 h-4" />
-          </div>
-          <div>
-            <h3 className="font-semibold">{t('settings.storageManagement.processDetails.title')}</h3>
-            <p className="text-xs text-ide-muted">{t('settings.storageManagement.processDetails.description')}</p>
-          </div>
-        </div>
-      </div>
 
       {deleteQueueStatus.running && (
         <div className="mt-4 text-xs text-ide-muted">
@@ -41,7 +31,7 @@ export default function ProcessStorageCard({
         <div className="mt-4 text-xs text-red-400">{processStatsError}</div>
       )}
 
-      <div className="mt-4 border border-ide-border rounded-xl p-4 bg-ide-bg/50">
+      <div className="rounded-lg bg-ide-bg p-3">
         <ProcessDistributionProgress stats={processStats} loading={processStatsLoading} />
       </div>
 
@@ -83,5 +73,6 @@ export default function ProcessStorageCard({
         )}
       </div>
     </SettingsCard>
+    </SettingsSection>
   );
 }

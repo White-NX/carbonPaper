@@ -1,14 +1,18 @@
 import React, { createContext, useContext, useRef } from 'react';
 import { focusStyle } from '../ui/Button';
+import SearchableSelect from '../ui/SearchableSelect';
+import { useSettingsActive } from './SettingsActivityContext';
 
 export const SettingsControlLabelContext = createContext(undefined);
+export const SettingsControlDescriptionContext = createContext(undefined);
 const cx = (...classes) => classes.filter(Boolean).join(' ');
 
 export function SettingsSwitch({ checked, onChange, disabled = false, title, className = '', ...props }) {
   const labelId = useContext(SettingsControlLabelContext);
+  const descriptionId = useContext(SettingsControlDescriptionContext);
   return (
     <button type="button" role="switch" aria-checked={Boolean(checked)} aria-labelledby={labelId}
-      aria-label={!labelId ? title : undefined} title={title} disabled={disabled}
+      aria-label={!labelId ? title : undefined} aria-describedby={descriptionId} title={title} disabled={disabled}
       onClick={() => onChange?.(!checked)} {...props}
       className={cx('relative h-5 w-10 shrink-0 rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50',
         checked ? 'bg-ide-accent' : 'bg-ide-border', focusStyle, className)}>
@@ -21,17 +25,11 @@ export { Button as SettingsButton } from '../ui/Button';
 
 export function SettingsSelect({ value, onChange, options, label, className = '', disabled, ...props }) {
   const labelId = useContext(SettingsControlLabelContext);
-  return (
-    <select value={String(value ?? '')} disabled={disabled} aria-labelledby={labelId}
-      aria-label={labelId ? undefined : label} {...props}
-      onChange={(event) => {
-        const option = options.find((item) => String(item.value) === event.target.value);
-        if (option) onChange?.(option.value);
-      }}
-      className={cx('min-h-9 max-w-full rounded-lg border border-ide-border bg-ide-panel px-3 py-1.5 text-sm text-ide-text disabled:cursor-not-allowed disabled:opacity-50', focusStyle, className)}>
-      {options.map((option) => <option key={String(option.value)} value={String(option.value)} disabled={option.disabled}>{option.label}</option>)}
-    </select>
-  );
+  const descriptionId = useContext(SettingsControlDescriptionContext);
+  const active = useSettingsActive();
+  return <SearchableSelect value={value} onChange={onChange} options={options} searchable={false}
+    label={label} labelledBy={label ? undefined : labelId} describedBy={descriptionId}
+    disabled={disabled || !active} className={className} {...props} />;
 }
 
 export function SettingsSegmentedControl({ value, options, onChange, columns, density = 'compact', disabled = false, className = '', label }) {
