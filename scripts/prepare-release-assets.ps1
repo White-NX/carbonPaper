@@ -11,6 +11,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
 if ([string]::IsNullOrWhiteSpace($RootDir)) {
     $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 } else {
@@ -112,7 +114,7 @@ function Ensure-Aria2 {
         Invoke-Download -Url $Asset.Url -OutFile $zipPath
         Assert-Sha256 -Path $zipPath -Expected $Asset.ZipSha256 -Label "$($Asset.Name) archive"
 
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
         $aria2c = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "aria2c.exe" -File |
             Select-Object -First 1
         if ($null -eq $aria2c) {
@@ -321,7 +323,7 @@ function Ensure-SemanticRuntimePackage {
         $extract = Join-Path $tmp "extract"
         Invoke-Download -Url ([string]$Package.url) -OutFile $archive
         Assert-Sha256 -Path $archive -Expected ([string]$Package.archive_sha256) -Label "$($Package.name) archive"
-        Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $extract)
         foreach ($file in $Package.files) {
             $relative = ([string]$file.source).Replace('/', '\')
             $source = Join-Path $extract $relative
