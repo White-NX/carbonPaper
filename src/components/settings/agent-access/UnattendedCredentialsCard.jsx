@@ -1,12 +1,12 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { KeyRound, RefreshCw } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { Button } from '../../ui/Button';
 import { Banner } from '../../ui/Banner';
 import { ProgressBlock } from '../../overlay';
 import { ConfirmDialog } from '../../ConfirmDialog';
-import { SettingsRow, SettingsStatus } from '../SettingsPrimitives';
-import { SettingsSelect } from '../SettingsControls';
+import { SettingsGroup, SettingsLink, SettingsRow, SettingsSection, SettingsStatus } from '../SettingsPrimitives';
+import { SettingsSelect, SettingsSwitch } from '../SettingsControls';
 import { useUnattendedCredentials } from './useUnattendedCredentials';
 import { canIssueUnattendedCredential } from './agentAccessConstants';
 
@@ -26,18 +26,15 @@ export function UnattendedCredentialsView({ credentials: c, now = Date.now() }) 
   const percent = progress?.total > 0 ? progress.processed / progress.total * 100 : undefined;
   const expiryOptions = ['1d', '30d', '90d', 'never'].map((value) => ({ value, label: t(`settings.security.credentials.expiryOptions.${value}`) }));
   const date = (value) => value == null ? t('settings.security.credentials.neverUsed') : new Date(value).toLocaleString(i18n.language);
-  return <div className="rounded-xl border border-ide-border bg-ide-bg p-4 text-sm space-y-4">
-    <div className="flex flex-wrap items-start justify-between gap-3">
-      <div className="min-w-0 flex-1">
-        <h3 className="flex items-center gap-2 font-semibold text-ide-text"><KeyRound className="h-4 w-4" aria-hidden="true" />{t('settings.security.credentials.title')}</h3>
-        <p className="mt-1 text-xs leading-relaxed text-ide-muted">{t('settings.security.credentials.description')}</p>
-      </div>
-      <Button variant="ghost" onClick={c.openSecurity}>{t('settings.security.credentials.manageLevel')}</Button>
-    </div>
+  return <SettingsSection id="credentials" title={t('settings.security.credentials.title')}>
+    <SettingsGroup className="space-y-4">
+    <SettingsRow label={t('settings.security.access.allow')} description={t('settings.security.access.description')}
+      control={<SettingsSwitch checked={status?.enabled} onChange={c.requestEnabled}
+        disabled={c.busy || !status || (!status.enabled && !status.available)} />} />
     {c.loading && <ProgressBlock label={t('settings.security.feedback.loading')} showCount={false} />}
     {status && <SettingsStatus tone={status.enabled ? (ready ? 'success' : 'warning') : 'neutral'}>{t(`settings.security.access.phases.${phase}`)}</SettingsStatus>}
-    {status?.enabled && <Banner tone="warning">{t('settings.security.access.active')}</Banner>}
-    {status && !status.available && <Banner tone="info">{t('settings.security.access.requirements')}</Banner>}
+    {status && !status.available && <Banner tone="info" action={<SettingsLink onClick={c.openComponents}>{t('settings.security.access.manageComponents')}</SettingsLink>}>
+      {t('settings.security.access.requiresComponents')}</Banner>}
     {preparing && <ProgressBlock label={t('settings.security.access.preparing')} percent={percent} showCount={false} />}
     {status?.enabled && !ready && !preparing && <Button icon={RefreshCw} loading={c.busy} disabled={!status.available} onClick={c.resume}>{t('settings.security.access.resume')}</Button>}
     {canIssue && <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); c.issue(); }}>
@@ -78,7 +75,13 @@ export function UnattendedCredentialsView({ credentials: c, now = Date.now() }) 
       title={t('settings.security.credentials.revokeTitle')} message={t('settings.security.credentials.revokeMessage', { label: c.revocation?.label })}
       confirmVariant="danger" confirmLabel={t('settings.security.credentials.revoke')} cancelLabel={t('common.cancel')}
       loadingLabel={t('settings.security.feedback.applying')} />
-  </div>;
+    <ConfirmDialog isOpen={c.pendingEnabled != null} loading={c.busy} onConfirm={c.confirmEnabled} onCancel={c.cancelEnabled}
+      title={t(c.pendingEnabled ? 'settings.security.warning.title' : 'settings.security.access.disableTitle')}
+      message={t(c.pendingEnabled ? 'settings.security.access.enableConfirmation' : 'settings.security.access.disableConfirmation')}
+      confirmVariant="danger" confirmLabel={t(c.pendingEnabled ? 'settings.security.warning.confirm' : 'settings.security.access.disableAction')}
+      cancelLabel={t('common.cancel')} loadingLabel={t('settings.security.feedback.applying')} />
+    </SettingsGroup>
+  </SettingsSection>;
 }
 
 export default function UnattendedCredentialsCard() {

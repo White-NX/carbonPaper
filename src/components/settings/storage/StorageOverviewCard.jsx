@@ -1,8 +1,9 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { FileDown, FileUp, HardDrive } from 'lucide-react';
+import { FileDown, FileUp } from 'lucide-react';
 import { formatBytes, formatTimestamp } from '../analysisUtils';
 import { SettingsCard } from '../SettingsPrimitives';
+import { SettingsButton } from '../SettingsControls';
 import StorageRingChart from './StorageRingChart';
 
 export default function StorageOverviewCard({
@@ -18,16 +19,6 @@ export default function StorageOverviewCard({
 
   return (
     <SettingsCard padding="p-6">
-      <div className="flex items-center gap-2 mb-6">
-        <div className="p-2 rounded-lg bg-ide-bg border border-ide-border">
-          <HardDrive className="w-4 h-4" />
-        </div>
-        <div>
-          <h3 className="font-semibold">{t('settings.storageManagement.overview.title')}</h3>
-          <p className="text-[11px] text-ide-muted">{storage?.root_path || t('settings.storageManagement.overview.path', { path: 'LocalAppData/CarbonPaper' })}</p>
-        </div>
-      </div>
-
       <div className="settings-storage-overview flex items-center gap-8">
         <div className="flex-shrink-0">
           <StorageRingChart
@@ -69,23 +60,13 @@ export default function StorageOverviewCard({
             {t('settings.storageManagement.last_updated', { time: storage?.cached_at_ms ? formatTimestamp(storage.cached_at_ms) : '--' })}
           </div>
 
-          <div className="flex gap-2 pt-2">
-            <button
-              type="button"
-              onClick={onExportBackup}
-              className="flex-1 flex items-center justify-center gap-2 px-3 py-2 text-xs border border-ide-border rounded-lg bg-ide-bg hover:border-ide-accent hover:text-ide-accent transition-colors"
-            >
-              <FileDown className="w-3.5 h-3.5" />
+          <div className="flex flex-wrap gap-2 pt-2">
+            <SettingsButton icon={FileDown} onClick={onExportBackup}>
               {t('settings.storageManagement.backup.export')}
-            </button>
-            <button
-              type="button"
-              onClick={onImportBackup}
-              className="flex-1 flex items-center justify-center gap-2 px-3 py-2 text-xs border border-ide-border rounded-lg bg-ide-bg hover:border-ide-accent hover:text-ide-accent transition-colors"
-            >
-              <FileUp className="w-3.5 h-3.5" />
+            </SettingsButton>
+            <SettingsButton icon={FileUp} onClick={onImportBackup}>
               {t('settings.storageManagement.backup.import')}
-            </button>
+            </SettingsButton>
           </div>
         </div>
       </div>

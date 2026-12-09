@@ -48,6 +48,19 @@ describe('OverlayShell', () => {
     rerender(<OverlayShell title="L" layer="gate" />);
     expect(container.firstChild.className).toContain('z-[60]');
   });
+
+  it('supports an unboxed surface variant while keeping layer and Escape blocking', () => {
+    const { container } = render(
+      <OverlayShell variant="surface" layer="gate" ariaLabel="Locked">
+        <button type="button">Unlock</button>
+      </OverlayShell>,
+    );
+    expect(container.firstChild.className).toContain('z-[60]');
+    const dialog = screen.getByRole('dialog', { name: 'Locked' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByRole('dialog', { name: 'Locked' })).toBeInTheDocument();
+  });
 });
 
 describe('ProgressBlock', () => {

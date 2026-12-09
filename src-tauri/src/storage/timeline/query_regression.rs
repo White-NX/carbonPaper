@@ -31,6 +31,30 @@ fn fixture(rows: i64) -> (tempfile::TempDir, StorageState, Connection) {
 }
 
 #[test]
+fn overview_headers_seek_once_per_bucket_and_skip_empty_buckets() {
+    let (_temp, _storage, conn) = fixture(16_000);
+    conn.execute_batch(
+        "UPDATE screenshots SET created_at = datetime(1767225601 + id % 3598, 'unixepoch');
+         UPDATE screenshots SET created_at = '2026-01-01 00:00:00', is_deleted = 1 WHERE id = 1;
+         UPDATE screenshots SET created_at = '2026-01-01 00:00:01' WHERE id = 2;
+         UPDATE screenshots SET created_at = '2026-01-01 02:00:00' WHERE id = 3;
+         UPDATE screenshots SET created_at = '2026-01-01 03:00:00' WHERE id = 4;",
+    )
+    .unwrap();
+    let range = 1767225600000.0..1767236400000.0;
+    let bucket_ms = 3_600_000;
+    let mut timings = Timings::default();
+    assert!(
+        read_overview_headers(&conn, range.clone(), bucket_ms, 2, &|| Ok(()), &mut timings)
+            .is_err()
+    );
+    let rows = read_overview_headers(&conn, range, bucket_ms, 3, &|| Ok(()), &mut timings).unwrap();
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [2, 3]);
+    assert!(rows.iter().all(|row| row.key_enc.is_none()));
+    assert!(timings.sql_vm_steps < 500, "{}", timings.sql_vm_steps);
+}
+
+#[test]
 #[ignore = "offline query-plan comparison; synthetic rows only"]
 fn compare_regressed_query_plan() {
     for count in [1000, 4000] {
@@ -228,6 +252,200 @@ fn detail_id_batches_use_primary_key_seeks_before_and_after_analyze() {
             timings.sql_vm_steps
         );
     }
+}
+
+#[test]
+fn overview_preview_index_seeks_occupied_buckets_and_preserves_range_neighbours() {
+    let (_temp, _storage, conn) = fixture(20_000);
+    conn.execute("UPDATE screenshots SET is_deleted = 1 WHERE id = 20", [])
+        .unwrap();
+    let base = 1767225600000.0;
+    let start = base + 2.0 * 60_000.0;
+    let end = base + 19_985.0 * 60_000.0;
+    let rows = read_index_rows(&conn, start, end, Some(1_200_000), &|| Ok(())).unwrap();
+    let expected: Vec<_> = [1, 2, 21]
+        .into_iter()
+        .chain((40..=19_980).step_by(20))
+        .chain([19_986])
+        .map(|id| TimelineIndexEntry(id, base as i64 + id * 60_000))
+        .collect();
+    assert_eq!(rows, expected);
+    assert!(read_index_rows(&conn, start, end, Some(1000), &|| Ok(())).is_err());
+
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {INDEX_NEXT_SAMPLE_SQL}"))
+        .unwrap()
+        .query_map(params![1767225600, "2026-01-14 12:31:00"], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("; ");
+    assert!(
+        plan.contains("COVERING INDEX idx_screenshots_deleted_created_at"),
+        "{plan}"
+    );
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+}
+
+#[test]
+fn nearest_snapshot_seeks_stay_bounded_and_skip_deleted_rows() {
+    let (_temp, _storage, conn) = fixture(20000);
+    conn.execute("UPDATE screenshots SET is_deleted = 1 WHERE id = 19999", [])
+        .unwrap();
+    for analyzed in [false, true] {
+        if analyzed {
+            conn.execute_batch("ANALYZE").unwrap();
+        }
+        for (seconds, at_or_before, expected) in [
+            (1767225600.0, false, Some(1)),
+            (1767225600.0 + 120.0, false, Some(2)),
+            (1767225600.0 + 150.0, false, Some(2)),
+            (1767225600.0 + 150.001, false, Some(3)),
+            (1767225600.0 + 19999.0 * 60.0, false, Some(19998)),
+            (1767225600.0 + 19999.0 * 60.0 + 0.001, false, Some(20000)),
+            (1767225600.0 + 30000.0 * 60.0, false, Some(20000)),
+            (1767225600.0 - 0.001, true, None),
+            (1767225600.0 + 19999.0 * 60.0 + 0.001, true, Some(19998)),
+        ] {
+            let mut timings = Timings::default();
+            let rows = read_nearest_rows(
+                &conn,
+                seconds * 1000.0,
+                None,
+                at_or_before,
+                &|| Ok(()),
+                &mut timings,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), usize::from(expected.is_some()));
+            assert_eq!(rows.first().map(|row| row.id), expected);
+            assert!(
+                timings.sql_vm_steps < 250,
+                "nearest selection scanned history: {} steps",
+                timings.sql_vm_steps
+            );
+        }
+        for sql in [NEAREST_BEFORE_SQL, NEAREST_AFTER_SQL] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(["2026-01-14 21:19:00"], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("; ");
+            assert!(
+                plan.contains("COVERING INDEX idx_screenshots_deleted_created_at"),
+                "{plan}"
+            );
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+    }
+}
+
+#[test]
+fn nearest_snapshot_handles_empty_history_invalid_times_and_cancellation() {
+    let (_temp, _storage, conn) = fixture(1);
+    conn.execute("DELETE FROM screenshots", []).unwrap();
+    assert!(read_nearest_rows(
+        &conn,
+        1767225600000.0,
+        None,
+        false,
+        &|| Ok(()),
+        &mut Timings::default()
+    )
+    .unwrap()
+    .is_empty());
+    for time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+        assert!(read_nearest_rows(
+            &conn,
+            time,
+            None,
+            false,
+            &|| Ok(()),
+            &mut Timings::default()
+        )
+        .is_err());
+    }
+    let mut timings = Timings::default();
+    let result = read_nearest_rows(
+        &conn,
+        1767225600000.0,
+        None,
+        false,
+        &|| Err(CANCELLED.into()),
+        &mut timings,
+    );
+    assert_eq!(result.err().as_deref(), Some(CANCELLED));
+    assert_eq!(timings.sql_vm_steps, 0);
+}
+
+#[test]
+#[ignore = "synthetic encrypted preview file benchmark; excludes CNG, DB, IPC and browser decode"]
+fn compare_timeline_hover_preview_images() {
+    let (temp, storage, _conn) = fixture(1);
+    let pixels = image::RgbImage::from_fn(1920, 1080, |x, y| {
+        let grain = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) as u8;
+        if x < 480 && y > 80 {
+            image::Rgb([grain, grain.wrapping_add(31), grain.wrapping_add(73)])
+        } else if y % 30 < 2 && x > 540 {
+            image::Rgb([180, 180, 190])
+        } else {
+            let shade = 24 + ((x / 120 + y / 120) % 5) as u8;
+            image::Rgb([shade, shade, shade + 3])
+        }
+    });
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    let png = encoded.into_inner();
+    let key = [0x42; 32];
+    let original = temp.path().join("preview.png.enc");
+    std::fs::write(
+        &original,
+        crate::credential_manager::encrypt_with_master_key(&key, &png).unwrap(),
+    )
+    .unwrap();
+    let thumbnail = StorageState::thumbnail_path_for(&original);
+    let cold_started = Instant::now();
+    let (decoded, _) =
+        crate::storage::image_io::read_encrypted_image_bytes(original.to_str().unwrap(), &key)
+            .unwrap();
+    storage
+        .generate_thumbnail_from_data(&decoded, &original, &key)
+        .unwrap();
+    let cold_thumbnail = cold_started.elapsed();
+    let measure = |path: &std::path::Path| {
+        let mut elapsed = Vec::new();
+        for _ in 0..40 {
+            let started = Instant::now();
+            let (data, _) = crate::storage::image_io::read_encrypted_image_as_base64(
+                path.to_str().unwrap(),
+                &key,
+            )
+            .unwrap();
+            std::hint::black_box(data);
+            elapsed.push(started.elapsed());
+        }
+        elapsed.sort();
+        elapsed[elapsed.len() / 2]
+    };
+    let original_median = measure(&original);
+    let thumbnail_median = measure(&thumbnail);
+    let (jpeg, _) =
+        crate::storage::image_io::read_encrypted_image_bytes(thumbnail.to_str().unwrap(), &key)
+            .unwrap();
+    if let Ok(directory) = std::env::var("CARBONPAPER_HOVER_BENCH_OUTPUT") {
+        let directory = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("benchmark-original.png"), &png).unwrap();
+        std::fs::write(directory.join("benchmark-thumbnail.jpg"), &jpeg).unwrap();
+    }
+    eprintln!("synthetic_preview: pixels=1920x1080 original_bytes={} thumbnail_bytes={} warm_original_median={original_median:?} warm_thumbnail_median={thumbnail_median:?} cold_thumbnail_generation={cold_thumbnail:?} samples=40 excludes=CNG,DB,IPC,browser", png.len(), jpeg.len());
 }
 
 #[test]

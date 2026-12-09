@@ -295,10 +295,10 @@
       "missingProvider": "原模型服务已移除",
       "manageModels": "管理模型服务",
       "title": "每日回顾设置",
-      "description": "整理每个已结束时段的活动，并串联当天相关的任务。",
+      "description": "按时段整理活动，汇总成全天回顾。",
       "enabled": "启用每日回顾",
       "provider": "回顾模型",
-      "defaultProvider": "使用默认 AI 模型",
+      "defaultProvider": "使用默认模型",
       "language": "回顾语言",
       "advanced": "高级设置",
       "request_output_tokens": "单次请求输出上限（含思考，token）",
@@ -325,7 +325,52 @@
       "keySaved": "已保存，留空保持原值",
       "keyPlaceholder": "输入 API key",
       "semanticSearch": "启用回顾语义搜索",
-      "semanticSearchHint": "自动整理本地索引，按含义查找回顾。关闭后仍可按关键词查找。"
+      "semanticSearchHint": "自动整理本地索引，按含义查找回顾。关闭后仍可按关键词查找。",
+      "modelRequired": "添加模型服务后即可启用并生成每日回顾。",
+      "chooseReplacement": "选择其他回顾模型",
+      "generationTiming": "生成时机",
+      "scheduleHelp": "每四小时整理一次已结束的时段。全屏应用运行时暂缓。",
+      "manageBackground": "前往后台处理",
+      "screeningConfig": "筛查设置",
+      "dailyBudget": "每日用量上限",
+      "advancedBudget": "高级预算",
+      "customBudget": "自定义",
+      "choosePreset": "选择预设",
+      "applyPreset": "应用档位",
+      "usageTitle": "今日用量",
+      "usageUnavailable": "暂无法读取今日用量。",
+      "tokens": "token",
+      "capUsage": "{{used}} / {{limit}} token",
+      "usageLabels": {
+        "input": "生成输入",
+        "output": "生成输出",
+        "screening": "筛查输入"
+      },
+      "usageReached": "今日生成已达上限。提高上限后可重新尝试。",
+      "budgetGroups": {
+        "daily": "每天",
+        "batch": "单次整理",
+        "requests": "请求与取证"
+      },
+      "budgetRules": "生成任务共用每日额度，补做历史回顾计入生成当天。单次请求的输出含模型思考，并受模型上下文限制。",
+      "pendingBudgetEdit": "请先保存或取消高级预算修改。",
+      "presetConflict": "该档的每日上限低于当前的单次整理上限。请先调低对应的单次上限。",
+      "presetPreview": "每日输入 {{input}} token，输出 {{output}} token。",
+      "saveBudget": "保存预算",
+      "presets": {
+        "economy": {
+          "name": "节省",
+          "description": "适合记录较少的日子。"
+        },
+        "balanced": {
+          "name": "均衡",
+          "description": "适合多数日常工作。"
+        },
+        "ample": {
+          "name": "宽裕",
+          "description": "给记录较多的日子留出更多额度。"
+        }
+      }
     },
     "errors": {
       "RECAP_INVALID_SUMMARY": "时段概述未能生成，可查看具体经过或重试。",
@@ -367,7 +412,7 @@
       "RECAP_WAITING_FOR_IDLE": "将在阻挡后台任务的全屏应用退出后继续整理。",
       "RECAP_INVALID_CORRECTION": "请选择有效的任务和名称。",
       "RECAP_NOTHING_TO_UNDO": "没有可撤销的纠正。",
-      "AI_NO_PROVIDER": "请先在 AI 设置中配置模型。",
+      "AI_NO_PROVIDER": "请先在「模型服务」中添加模型。",
       "AI_PROVIDER_NOT_FOUND": "所选模型已被移除，请重新选择。",
       "AI_REMOTE_CONSENT_REQUIRED": "需要允许向所选模型服务发送屏幕文字。",
       "AI_BUSY": "已有回顾正在整理。",
@@ -608,10 +653,12 @@
       "ai_embedding": "人工智能嵌入",
       "features": "功能",
       "capture": "记录与采集",
-      "organize": "整理与智能",
-      "privacy": "隐私与访问",
-      "maintenance": "存储与维护",
-      "ai": "AI"
+      "organize": "整理与回顾",
+      "privacy": "隐私与安全",
+      "maintenance": "检索与维护",
+      "ai": "模型服务",
+      "agent": "智能体访问",
+      "storage": "存储与备份"
     },
     "security": {
       "protection": {
@@ -675,7 +722,7 @@
       },
       "access": {
         "title": "无人值守智能体访问",
-        "description": "允许单独授权的智能体独立于应用锁定状态，读取已准备的文本历史。",
+        "description": "持有凭据的智能体可在应用锁定后读取已准备的文字记录。",
         "active": "正处于无人值守模式。CarbonPaper 锁定后，持有凭据的访问者仍可读取已准备的文本历史。这将降低安全性。",
         "requirements": "无人值守访问需要可用的受保护组件。请在隐私设置的“重启后继续后台整理”中安装或修复组件。",
         "preparing": "正在准备文本历史…",
@@ -687,9 +734,17 @@
           "waiting": "文本历史需要在解锁后补全。请先解锁 CarbonPaper，再继续准备。",
           "error": "文本历史准备已中断，请继续准备以重试。",
           "unavailable": "受保护组件暂不可用，请在隐私设置中安装或修复。",
-          "disabled": "无人值守权限未开启，可在隐私设置中调整安全等级。"
+          "disabled": "无人值守访问已关闭。"
         },
-        "manageComponents": "管理所需组件"
+        "manageComponents": "管理所需组件",
+        "allow": "允许无人值守访问",
+        "requiresComponents": "启用无人值守访问需要受保护组件。",
+        "enableConfirmation": "应用锁定后，持有凭据的智能体仍可读取已准备的文字记录。启用需要 Windows 验证。",
+        "disableTitle": "关闭无人值守访问？",
+        "disableConfirmation": "关闭后，现有无人值守凭据将被撤销。",
+        "disableAction": "关闭访问",
+        "enabledNotice": "已开启无人值守访问。",
+        "disabledNotice": "已关闭无人值守访问。"
       },
       "warning": {
         "title": "开启无人值守访问？",
@@ -720,7 +775,7 @@
         "replace": "替换",
         "revoke": "撤销",
         "replaceMessage": "替换“{{label}}”后，新凭据将复制一次，原凭据随即失效。请更新智能体的私密配置。",
-        "delivery": "需要 Windows 身份验证。凭据仅复制一次到 Windows 剪贴板，请粘贴到智能体的本地私密配置；遗失后需重新替换。",
+        "delivery": "需要 Windows 验证。凭据只复制一次。",
         "preparing": "可以先创建或替换凭据并完成智能体配置。文本历史准备完成后，凭据即可使用。",
         "created": "凭据已复制到 Windows 剪贴板，请立即粘贴到智能体的本地私密配置。",
         "replaced": "新凭据已复制，原凭据已撤销。",
@@ -775,7 +830,7 @@
         "selectDevice": "请选择可用的显卡"
       },
       "background_processing": {
-        "title": "后台自动整理",
+        "title": "后台处理",
         "label": "锁定后继续自动整理",
         "description": "成功解锁一次后，应用可在本次运行期间继续整理记录。关闭应用后需要重新解锁。",
         "refresh": "刷新状态",
@@ -1007,10 +1062,10 @@
         "noStats": "暂无进程统计数据",
         "unknownProcess": "未知进程",
         "others": "其他",
-        "itemSummary": "{{count}} 张 · {{percent}}%",
+        "itemSummary": "{{count}} 张，占 {{percent}}%",
         "queueRunning": "后台清理中：OCR {{ocr}} 条，截图 {{screenshots}} 条",
         "back": "返回",
-        "detailSubtitle": "按月缩略图分页",
+        "detailSubtitle": "按月查看快照",
         "deleteProcess": "删除该进程快照",
         "deleteMonth": "删除本月快照",
         "deleteSelected": "删除 {{count}} 个快照",
@@ -1232,39 +1287,39 @@
       },
       "content_filter": {
         "title": "内容过滤",
-        "level_label": "基于关键词的合规化保护",
+        "level_label": "关键词过滤",
         "levels": {
           "standard": {
             "title": "标准保护",
-            "description": "向 AI 工具分享截屏文字前，过滤所选类别中的露骨、敏感表达和个人信息。"
+            "description": "过滤全部关键词类别。"
           },
           "minimal": {
             "title": "最小过滤",
-            "description": "过滤违法交易、暴力威胁等内容，并保留更多普通讨论。"
+            "description": "过滤违法交易与行为，以及暴力、仇恨与伤害。"
           },
           "off": {
             "title": "关闭",
-            "description": "所有截屏内容均可能发送至 AI 提供商。"
+            "description": "关键词过滤已关闭。个人信息检测单独设置。"
           },
           "custom": {
             "title": "自定义",
-            "description": "过滤类别已被手动修改。"
+            "description": "按勾选的类别过滤。"
           }
         },
-        "advanced_toggle": "高级选项",
+        "advanced_toggle": "过滤类别",
         "filter_mode": {
-          "label": "过滤方式",
+          "label": "命中后的处理方式",
           "reject": {
             "title": "拒绝整个快照",
-            "description": "发现敏感内容或个人信息时，不返回这个快照的任何内容。"
+            "description": "命中关键词或个人信息时跳过整个快照。"
           },
           "remove_paragraph": {
             "title": "去除敏感段落",
-            "description": "只移除含有敏感内容或个人信息的文字段落，快照的其余内容照常返回。"
+            "description": "只去除含关键词或个人信息的段落。"
           },
           "mask": {
             "title": "隐去敏感词（不建议）",
-            "description": "在原位置遮挡敏感词和个人信息，周围的文字照常返回。"
+            "description": "遮挡敏感词和个人信息，保留周围文字。"
           }
         },
         "categories": {
@@ -1276,7 +1331,7 @@
         },
         "pii": {
           "title": "个人信息检测",
-          "description": "找出返回给 AI 的内容中的手机号、身份证号、银行卡号、密码等个人信息，并按所选的过滤方式处理。",
+          "description": "按所选方式处理查询结果中的个人信息。",
           "entity_types_label": "检测的信息类型",
           "entity_types": {
             "PHONE_NUMBER": "手机号码",
@@ -1289,10 +1344,11 @@
           },
           "long_numbers": {
             "title": "遮挡较长的数字",
-            "description": "把无法判断类型的 11 位以上长数字替换为标记，例如订单号和快递单号。"
+            "description": "遮挡类型未知、含 11 位及以上的数字。"
           }
         }
-      }
+      },
+      "connectionSection": "连接服务"
     },
     "backup": {
       "error_password_mismatch": "两次输入的密码不一致",
@@ -1437,7 +1493,7 @@
       "privacy": "管理解锁和后台访问。",
       "advanced": "调整处理性能，并按需查看组件与诊断信息。",
       "about": "版本、更新与项目信息。",
-      "ai": "连接大模型服务，并管理外部 AI 助手的访问权限。"
+      "ai": "选择用于 AI 搜索和每日回顾的模型。"
     },
     "feedback": {
       "loading": "正在读取…",
@@ -1461,7 +1517,7 @@
       "unknown": "状态暂不可用"
     },
     "maintenance": {
-      "manageIndexes": "管理检索索引",
+      "manageIndexes": "检索索引",
       "thumbnails": {
         "title": "截图预览",
         "description": "提前准备缩略图，让浏览历史截图更流畅。",
@@ -1470,7 +1526,8 @@
         "stop": "停止",
         "resume": "继续准备",
         "stopped": "已停止准备，可随时继续。"
-      }
+      },
+      "tasks": "维护任务"
     },
     "about": {
       "updates": "应用更新",
@@ -1506,15 +1563,14 @@
       "advanced": "高级设置",
       "providers": {
         "title": "模型服务",
-        "description": "选择服务并填写 API 密钥，即可开始使用。也支持本机运行的 Ollama 和 LM Studio。",
         "add": "添加服务",
-        "empty": "还没有添加模型服务。添加后即可在搜索页使用 AI 搜索。",
+        "empty": "还没有添加模型服务。",
         "default_badge": "默认",
-        "local_badge": "本机",
         "limited": "模型不能主动查找记录，AI 搜索只能根据一次检索的结果回答。",
         "make_default": "设为默认",
         "edit": "编辑",
-        "delete": "删除"
+        "delete": "删除",
+        "configured": "已配置的服务"
       },
       "fields": {
         "preset": "常用服务",
@@ -1557,9 +1613,8 @@
         "search_providers": "搜索服务名称",
         "no_matches": "没有找到匹配项",
         "narrow_search": "输入名称查找更多选项",
-        "common_services": "常用云服务",
-        "local_services": "本机服务",
-        "more_services": "更多云服务",
+        "common_services": "常用服务",
+        "more_services": "更多服务",
         "discover": "刷新服务模型列表",
         "discovered": "已更新这个服务的模型列表。",
         "discovery_failed": "暂时无法获取模型列表，您可以继续选择已有模型或手动填写。",
@@ -1588,6 +1643,18 @@
         "consent_message": "允许 AI 将与问题相关的快照图片发送给 {{name}}，用于识别图表、布局和其他画面细节。设置保存后生效，可随时关闭。",
         "consent_accept": "允许图片访问"
       }
+    },
+    "navigation": {
+      "application": "应用",
+      "connections": "安全与连接",
+      "data": "数据与系统",
+      "pages": "设置页面"
+    },
+    "modelsRequired": {
+      "title": "请先配置模型",
+      "loading": "正在读取模型设置…",
+      "readFailed": "暂时无法读取模型设置。",
+      "openFailed": "无法打开模型设置，请重试。"
     }
   },
   "dateTimePicker": {
@@ -1762,6 +1829,7 @@
     "category": "分类",
     "path": "路径",
     "links": "链接",
+    "copyLink": "复制链接",
     "ocrText": "OCR 文本",
     "copyOcr": "复制 OCR 文本",
     "selectText": "拖动选择截图中的文字",
@@ -1878,7 +1946,9 @@
     },
     "links": {
       "title": "页面上的链接",
-      "currentPage": "当前页面"
+      "currentPage": "当前页面",
+      "copyLink": "复制链接",
+      "copied": "已复制"
     },
     "empty": "从时间线中选择一个事件以查看详情。"
   },
@@ -1944,6 +2014,7 @@
   },
   "authMask": {
     "title": "已锁定",
+    "locked_status": "已锁定",
     "description": "CarbonPaper 会加密保存你的截图和识别出的文字。请通过 Windows Hello 验证身份后继续。",
     "authenticating": "正在验证...",
     "unlock_button": "通过验证解锁",
@@ -2235,6 +2306,9 @@
     "repair": "立即修复模型"
   },
   "timeline": {
+    "snapshotPreview": "快照预览",
+    "previewUnavailable": "暂时无法加载预览",
+    "selectionUnavailable": "暂时无法打开快照，请重试。",
     "month": "1月",
     "week": "1周",
     "today": "当日",
@@ -2266,7 +2340,7 @@
     "placeholder": "输入自然语言描述（越具体越好。如：加利福尼亚山脉研究）",
     "find": "检索候选",
     "intro": "输入描述并标记样本，程序将自动匹配并归档历史与未来的相关快照。",
-    "modelMissing": "智能聚类重排模型尚未就绪，请前往「设置 → 功能管理」下载依赖组件。",
+    "modelMissing": "智能聚类重排模型尚未就绪。请前往「整理与回顾」下载组件。",
     "examplesTitle": "例如：",
     "exampleReceipts": "加利福尼亚山脉研究",
     "exampleTravel": "人工智能的发展史",
@@ -2476,7 +2550,7 @@
     },
     "smartClusterFailed": {
       "title": "智能功能组件下载失败",
-      "message": "{{error}}。你可以在设置的功能管理中重新下载。"
+      "message": "{{error}}。可在设置的「整理与回顾」重新下载。"
     },
     "whatsNew": {
       "title": "新功能",
@@ -2557,8 +2631,8 @@
     },
     "setup": {
       "title": "先连接一个模型服务",
-      "description": "AI 搜索使用你自己的大模型服务。可以是 DeepSeek、通义千问等在线服务，也可以是本机运行的 Ollama。",
-      "button": "前往设置"
+      "description": "添加模型服务后，即可用自然语言查询记录。",
+      "button": "配置模型"
     },
     "consent": {
       "title": "允许把搜索到的内容发送给 {{name}}？",
@@ -2689,6 +2763,6 @@
       "recommendation": "除非确实需要无人值守访问，建议选择“宽松（建议）”。它在验证后保持应用解锁，并保留依赖普通会话的智能体访问。",
       "revoke": "在“智能体访问”中可撤销单个凭据，关闭无人值守会撤销全部凭据。"
     },
-    "credentials": "开启后，可以在“AI → 智能体访问”为每个智能体创建独立凭据。这将授予其无人值守权限。"
+    "credentials": "在设置的“智能体访问”中管理无人值守凭据。"
   }
 }

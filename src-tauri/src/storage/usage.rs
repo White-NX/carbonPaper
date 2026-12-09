@@ -17,6 +17,8 @@ use std::{
 mod calendars;
 pub(crate) mod categories;
 mod legacy;
+mod timeline;
+pub use timeline::TimelineUsage;
 
 pub(super) fn initialize(conn: &Connection) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -385,6 +387,25 @@ fn span(row: &RowSpan, app: Option<Arc<UsageAppIdentity>>) -> UsageSpan {
     }
 }
 
+type UsageAppPayload = (i64, String, Vec<u8>);
+
+fn usage_app_payloads(
+    conn: &Connection,
+    ids: HashSet<i64>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<UsageAppPayload>, String> {
+    let mut stmt = conn
+        .prepare("SELECT token,info_enc FROM usage_apps WHERE id=?1")
+        .map_err(|e| e.to_string())?;
+    ids.into_iter()
+        .map(|id| {
+            check()?;
+            stmt.query_row([id], |r| Ok((id, r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
 impl StorageState {
     fn read_usage_apps(
         &self,
@@ -392,23 +413,20 @@ impl StorageState {
     ) -> Result<HashMap<i64, Arc<UsageAppIdentity>>, String> {
         let ids: HashSet<_> = rows.iter().filter_map(|r| r.app).collect();
         let payloads = self.with_read_connection_named("usage.apps", |conn| {
-            let mut stmt = conn
-                .prepare("SELECT token,info_enc FROM usage_apps WHERE id=?1")
-                .map_err(|e| e.to_string())?;
-            ids.iter()
-                .map(|id| {
-                    let (token, bytes) = stmt
-                        .query_row([id], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                        })
-                        .map_err(|e| e.to_string())?;
-                    Ok((*id, token, bytes))
-                })
-                .collect::<Result<Vec<_>, String>>()
+            usage_app_payloads(conn, ids, &|| Ok(()))
         })?;
+        self.open_usage_apps(payloads, &|| Ok(()))
+    }
+
+    fn open_usage_apps(
+        &self,
+        payloads: Vec<UsageAppPayload>,
+        check: &dyn Fn() -> Result<(), String>,
+    ) -> Result<HashMap<i64, Arc<UsageAppIdentity>>, String> {
         payloads
             .into_iter()
             .map(|(id, token, bytes)| {
+                check()?;
                 let bytes = self
                     .protected
                     .open_usage(&format!("usage_app:{token}"), &bytes)?;

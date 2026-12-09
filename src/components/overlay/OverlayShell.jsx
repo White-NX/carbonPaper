@@ -43,12 +43,15 @@ export function OverlayHeader({ id, icon: Icon, tone = 'accent', title, subtitle
  * rendered inside the main content area. `layer` picks the stacking band from
  * `OVERLAY_LAYERS`. Without `onDismiss` the overlay cannot be closed with
  * Escape; that is how blocking overlays are expressed. `topSlot` renders above
- * the header, for a step indicator.
+ * the header, for a step indicator. Passing `variant="surface"` renders a
+ * full-area unboxed dialog surface while retaining layer, focus-trap, and
+ * background-isolation behavior.
  */
 export function OverlayShell({
   open = true,
   layer = 'prompt',
   size = 'md',
+  variant = 'card',
   onDismiss,
   icon,
   tone = 'accent',
@@ -60,6 +63,7 @@ export function OverlayShell({
   footer,
   footerStart,
   ariaLabel,
+  backdropClassName,
   className,
   bodyClassName,
   children,
@@ -68,8 +72,26 @@ export function OverlayShell({
   const dialogRef = useDialogFocus(open, onDismiss, !onDismiss, { layer });
   if (!open) return null;
 
+  if (variant === 'surface') {
+    return (
+      <div className={cn('overlay-fade-in absolute inset-0 overflow-hidden', OVERLAY_LAYERS[layer], backdropClassName)}>
+        <div
+          ref={dialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={title ? titleId : undefined}
+          aria-label={title ? undefined : ariaLabel}
+          tabIndex={-1}
+          className={cn('relative h-full w-full focus:outline-none', className)}
+        >
+          {children}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className={cn('overlay-fade-in absolute inset-0 flex items-center justify-center bg-ide-bg/80 p-4 text-ide-muted backdrop-blur-sm', OVERLAY_LAYERS[layer])}>
+    <div className={cn('overlay-fade-in absolute inset-0 flex items-center justify-center bg-ide-bg/80 p-4 text-ide-muted backdrop-blur-sm', OVERLAY_LAYERS[layer], backdropClassName)}>
       <div
         ref={dialogRef}
         role="dialog"

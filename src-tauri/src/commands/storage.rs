@@ -282,6 +282,7 @@ mod tests {
 /// Returns timeline records between millisecond timestamps `start_time` and `end_time`.
 ///
 /// Authentication: required. `max_records` caps the result (sampling evenly across range).
+/// `sample_bucket_ms` requests one overview header per aligned millisecond bucket.
 /// Returns lightweight `TimelineRecord` objects. Frontend: `lib/monitor_api.js`.
 #[expect(
     clippy::too_many_arguments,
@@ -297,6 +298,7 @@ pub async fn storage_get_timeline(
     max_records: Option<i64>,
     request_id: Option<String>,
     include_details: Option<bool>,
+    sample_bucket_ms: Option<i64>,
 ) -> Result<Vec<storage::TimelineRecord>, String> {
     check_auth_required(&credential_state)?;
     let request_id = request_id.unwrap_or_else(|| format!("legacy-{}", rand::random::<u64>()));
@@ -319,7 +321,14 @@ pub async fn storage_get_timeline(
 
     let state = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        if include_details.unwrap_or(true) {
+        if let Some(bucket_ms) = sample_bucket_ms {
+            state.get_timeline_overview_headers(
+                start_time..end_time,
+                bucket_ms,
+                max_records.unwrap_or(500),
+                &cancelled,
+            )
+        } else if include_details.unwrap_or(true) {
             state.get_timeline_records(start_ts, end_ts, max_records.unwrap_or(500), &cancelled)
         } else {
             state.get_timeline_headers(start_ts, end_ts, max_records.unwrap_or(500), &cancelled)
@@ -352,6 +361,95 @@ pub async fn storage_get_timeline_details(
     tokio::task::spawn_blocking(move || state.get_timeline_details(&ids, &cancelled))
         .await
         .map_err(|error| format!("Task join error: {error:?}"))?
+}
+
+/// Finds the actual closest live screenshot to an explicit millisecond time.
+/// Authentication and cancellation follow the other timeline reads.
+#[tauri::command]
+pub async fn storage_get_timeline_nearest(
+    window: tauri::Window,
+    credential_state: tauri::State<'_, Arc<CredentialManagerState>>,
+    state: tauri::State<'_, Arc<StorageState>>,
+    time_ms: f64,
+    request_id: String,
+    max_distance_ms: Option<f64>,
+    at_or_before: Option<bool>,
+) -> Result<Vec<storage::TimelineRecord>, String> {
+    check_auth_required(&credential_state)?;
+    if !time_ms.is_finite() || request_id.len() > 128 {
+        return Err("Invalid timeline request".into());
+    }
+    let ticket = TIMELINE_REQUESTS.begin(window.label(), &request_id)?;
+    let cancelled = ticket.cancelled.clone();
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        state.get_timeline_nearest(
+            time_ms,
+            max_distance_ms,
+            at_or_before.unwrap_or(false),
+            &cancelled,
+        )
+    })
+    .await
+    .map_err(|error| format!("Task join error: {error:?}"))?
+}
+
+/// Returns IDs and millisecond timestamps, including range neighbours, without
+/// decrypting screenshot details. An optional overview bucket bounds the read.
+/// Authentication: required.
+#[tauri::command]
+pub async fn storage_get_timeline_index(
+    window: tauri::Window,
+    credential_state: tauri::State<'_, Arc<CredentialManagerState>>,
+    state: tauri::State<'_, Arc<StorageState>>,
+    start_time_ms: f64,
+    end_time_ms: f64,
+    request_id: String,
+    sample_bucket_ms: Option<i64>,
+) -> Result<Vec<storage::TimelineIndexEntry>, String> {
+    check_auth_required(&credential_state)?;
+    if !start_time_ms.is_finite()
+        || !end_time_ms.is_finite()
+        || start_time_ms >= end_time_ms
+        || request_id.len() > 128
+    {
+        return Err("Invalid timeline index request".into());
+    }
+    let ticket = TIMELINE_REQUESTS.begin(window.label(), &request_id)?;
+    let cancelled = ticket.cancelled.clone();
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        state.get_timeline_index(start_time_ms, end_time_ms, sample_bucket_ms, &cancelled)
+    })
+    .await
+    .map_err(|error| format!("Task join error: {error:?}"))?
+}
+
+/// Projects active usage intervals for a bounded timeline viewport.
+/// Authentication and cancellation follow the other timeline reads.
+#[tauri::command]
+pub async fn storage_get_timeline_usage(
+    window: tauri::Window,
+    credential_state: tauri::State<'_, Arc<CredentialManagerState>>,
+    state: tauri::State<'_, Arc<StorageState>>,
+    usage: tauri::State<'_, Arc<crate::usage::UsageRuntime>>,
+    start_time_ms: i64,
+    end_time_ms: i64,
+    request_id: String,
+) -> Result<storage::TimelineUsage, String> {
+    check_auth_required(&credential_state)?;
+    if request_id.len() > 128 {
+        return Err("Invalid timeline request id".into());
+    }
+    let ticket = TIMELINE_REQUESTS.begin(window.label(), &request_id)?;
+    let cancelled = ticket.cancelled.clone();
+    let state = state.inner().clone();
+    let usage = usage.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        state.get_timeline_usage(start_time_ms, end_time_ms, usage.snapshot(), &cancelled)
+    })
+    .await
+    .map_err(|error| format!("Task join error: {error:?}"))?
 }
 
 /// Stops a timeline read for the calling window. Authentication: required.
@@ -537,18 +635,20 @@ pub async fn storage_get_thumbnail(
 /// Loads thumbnails for multiple screenshot `ids` in one IPC call.
 ///
 /// Authentication: required. Returns an object keyed by screenshot ID with per-item
-/// thumbnail results. Frontend: `lib/monitor_api.js`.
+/// thumbnail results. `cached_only` skips generation for speculative prefetches.
+/// Frontend: `lib/monitor_api.js`.
 #[tauri::command]
 pub async fn storage_batch_get_thumbnails(
     credential_state: tauri::State<'_, Arc<CredentialManagerState>>,
     state: tauri::State<'_, Arc<StorageState>>,
     ids: Vec<i64>,
+    cached_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     check_auth_required(&credential_state)?;
 
     let state = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        let results_map = state.batch_read_thumbnails_by_ids(&ids);
+        let results_map = state.batch_read_thumbnails_by_ids(&ids, cached_only.unwrap_or(false));
 
         let mut results = serde_json::Map::new();
         for (id_str, result) in results_map {

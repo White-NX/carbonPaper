@@ -222,16 +222,6 @@ function App() {
     navigator.clipboard.writeText(text);
   };
 
-  const handleGlobalClick = useCallback((event) => {
-    const target = event.target;
-    if (target && target.closest && target.closest('[data-keep-selection]')) {
-      return;
-    }
-    if (highlightedEventId !== null) {
-      setHighlightedEventId(null);
-    }
-  }, [highlightedEventId, setHighlightedEventId]);
-
   const selectSearchResult = useCallback((res) => navigate(() => {
     const event = searchResultToSnapshotEvent(res);
     if (event) {
@@ -272,7 +262,6 @@ function App() {
     <div
       data-tauri-drag-region
       className="h-screen w-screen text-ide-text overflow-hidden font-sans topbar-acrylic flex flex-col"
-      onClickCapture={handleGlobalClick}
     >
       <StartupScreenHandoff ready={overlays.active !== null || (initialization.ready && isAuthenticated)} />
       <TopBar
@@ -368,17 +357,19 @@ function App() {
             <WorkspaceTimelines
               activeTab={activeTab}
               onSelectEvent={(evt) => {
-                if (evt?.id === selectedEvent?.id) return;
+                if (evt?.id === selectedEvent?.id) {
+                  setHighlightedEventId(evt?.id ?? null);
+                  return;
+                }
                 navigate(() => {
                   setSelectedEvent(evt);
                   setHighlightedEventId(evt?.id ?? null);
                 });
               }}
-              onClearHighlight={() => setHighlightedEventId(null)}
               jumpTimestamp={timelineJump}
               highlightedEventId={highlightedEventId}
               refreshKey={timelineRefreshKey}
-              sqlPaused={!windowFocused}
+              sqlPaused={!windowFocused || !isAuthenticated}
               searchState={timelineSearch}
               onSelectSearchResult={selectSearchResult}
             />

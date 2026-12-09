@@ -1,8 +1,8 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Play, Pause, Square as StopSquare, Loader2, RotateCw, Squirrel, Circle } from 'lucide-react';
-import SettingsHelpTooltip from './SettingsHelpTooltip';
+import { Play, Pause, Square as StopSquare, Loader2, RotateCw } from 'lucide-react';
 import { SettingsSwitch } from './SettingsControls';
+import { SettingsGroup, SettingsSection } from './SettingsPrimitives';
 
 export default function MonitorServiceSection({
   monitorStatus,
@@ -21,13 +21,8 @@ export default function MonitorServiceSection({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="space-y-3">
-      <div className="flex items-center gap-1.5 px-1">
-        <Squirrel className="w-4 h-4 text-ide-accent" />
-        <label className="text-sm font-semibold text-ide-accent block">{t('settings.general.monitor.title')}</label>
-        <SettingsHelpTooltip>{t('settings.general.monitor.tooltip')}</SettingsHelpTooltip>
-      </div>
-      <div className="p-4 bg-ide-bg border border-ide-border rounded-xl text-sm text-ide-muted space-y-3">
+    <SettingsSection title={t('settings.general.monitor.title')} description={t('settings.general.monitor.tooltip')}>
+      <SettingsGroup className="space-y-3">
         <div className="flex items-center justify-between gap-4">
           <div>
             <label className="block mb-1 font-semibold text-ide-text">
@@ -46,7 +41,6 @@ export default function MonitorServiceSection({
                 {t(`settings.monitorStates.${monitorStatus}`)}
               </span>
             </label>
-            <p className="text-xs text-ide-muted">{t('settings.general.monitor.description')}</p>
             {powerSavingSuppressed && monitorStatus === 'stopped' && (
               <p className="text-xs text-yellow-500">{t('settings.general.monitor.power_saving_blocked')}</p>
             )}
@@ -143,7 +137,7 @@ export default function MonitorServiceSection({
               {autoLaunchEnabled ? t('settings.general.monitor.autoLaunch.disable') : t('settings.general.monitor.autoLaunch.enable')}
             </button>
           </div>
-      </div>
-    </div>
+      </SettingsGroup>
+    </SettingsSection>
   );
 }

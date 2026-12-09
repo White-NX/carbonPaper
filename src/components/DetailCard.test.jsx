@@ -1,6 +1,8 @@
 import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { computeLinkScores } from '../lib/monitor_api';
 import { getSnapshotRecapContext } from '../lib/recap_api';
 import DetailCard from './DetailCard';
 
@@ -9,6 +11,7 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({
   i18n: { language: 'en' },
 }) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn(async () => {}) }));
 vi.mock('../lib/monitor_api', () => ({ computeLinkScores: vi.fn(async () => []), updateScreenshotCategory: vi.fn() }));
 vi.mock('../lib/recap_api', async (original) => ({ ...await original(), getSnapshotRecapContext: vi.fn() }));
 vi.mock('./OfficeDocumentEntry', () => ({ default: () => null }));
@@ -18,8 +21,13 @@ const item = { date: '2026-01-01', calendar: { time_zone: 'Asia/Tokyo' }, activi
   task_title: 'Review capture settings', text: 'Compared event association choices.', details: [{ text: 'Keep separate activities in one window.', evidence_ids: [1] }], start_ms: start, end_ms: start + 180000 };
 const event = (id) => ({ id, appName: 'Editor', windowTitle: 'Capture settings', timestamp: start + 600000 });
 const advance = (ms = 120) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+let writeText;
 beforeEach(() => {
   vi.useFakeTimers();
+  writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  openUrl.mockReset().mockResolvedValue();
+  computeLinkScores.mockReset().mockResolvedValue([]);
   getSnapshotRecapContext.mockReset().mockResolvedValue({ status: 'ready', items: [item] });
 });
 afterEach(() => vi.useRealTimers());
@@ -99,5 +107,73 @@ describe('snapshot detail recap', () => {
     expect(screen.queryByRole('region', { name: 'sidebar.recap.title' })).not.toBeInTheDocument();
     expect(screen.queryByText('sidebar.recap.unmatched')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'sidebar.recap.openDetails' })).not.toBeInTheDocument();
+  });
+});
+
+describe('snapshot detail links', () => {
+  it('copies the current page and visible links without opening them in the browser', async () => {
+    const pageUrl = 'https://www.bilibili.com/video/BV1test';
+    const visibleUrl = 'https://www.bilibili.com/video/BV2other';
+    computeLinkScores.mockResolvedValue([{ text: 'Related video', url: visibleUrl }]);
+
+    render(
+      <DetailCard
+        selectedEvent={event(1)}
+        selectedDetails={{ record: { id: 1, page_url: pageUrl, visible_links: [{ text: 'Related video', url: visibleUrl }] } }}
+        isAuthenticated
+      />,
+    );
+    await advance();
+
+    const copyButtons = screen.getAllByRole('button', { name: 'sidebar.links.copyLink' });
+    expect(copyButtons).toHaveLength(2);
+
+    await act(async () => {
+      fireEvent.click(copyButtons[0]);
+    });
+    expect(writeText).toHaveBeenCalledWith(pageUrl);
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'sidebar.links.copied' })).toBeInTheDocument();
+
+    await advance(1500);
+    expect(screen.queryByRole('button', { name: 'sidebar.links.copied' })).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole('button', { name: 'sidebar.links.copyLink' })[1]);
+    });
+    expect(writeText).toHaveBeenLastCalledWith(visibleUrl);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: /sidebar\.links\.currentPage/ }));
+    expect(openUrl).toHaveBeenCalledWith(pageUrl);
+  });
+
+  it('clears copied link feedback on snapshot switch and leaves state clean when clipboard fails', async () => {
+    const details = { record: { id: 1, page_url: 'https://example.com/one' } };
+    const { rerender } = render(<DetailCard selectedEvent={event(1)} selectedDetails={details} isAuthenticated />);
+    await advance();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'sidebar.links.copyLink' }));
+    });
+    expect(screen.getByRole('button', { name: 'sidebar.links.copied' })).toBeInTheDocument();
+
+    rerender(
+      <DetailCard
+        selectedEvent={event(2)}
+        selectedDetails={{ record: { id: 2, page_url: 'https://example.com/two' } }}
+        isAuthenticated
+      />,
+    );
+    await advance();
+    expect(screen.queryByRole('button', { name: 'sidebar.links.copied' })).not.toBeInTheDocument();
+
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    writeText.mockRejectedValueOnce(new Error('Clipboard unavailable'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'sidebar.links.copyLink' }));
+    });
+    expect(screen.queryByRole('button', { name: 'sidebar.links.copied' })).not.toBeInTheDocument();
+    consoleError.mockRestore();
   });
 });

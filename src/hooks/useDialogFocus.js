@@ -90,6 +90,9 @@ export function useDialogFocus(isOpen, onClose, disableClose = false, { layer = 
     const handleKey = (event) => {
       if (topDialog() !== entry) return;
       if (event.key === 'Escape') {
+        // A focused child menu consumes Escape before the containing dialog.
+        const popup = event.target.closest?.('[data-dismiss-on-escape]');
+        if (popup && node.contains(popup)) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         if (!current.current.disableClose) current.current.onClose?.();

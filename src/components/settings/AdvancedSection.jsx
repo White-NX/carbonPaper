@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Activity, Cpu, RefreshCw, Wrench } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { SettingsButton, SettingsSelect, SettingsSwitch } from './SettingsControls';
 import { SettingsDisclosure, SettingsDivider, SettingsGroup, SettingsRow, SettingsSection, SettingsStatus } from './SettingsPrimitives';
 import { OcrEngineCard, DiagnosticValues } from './advanced/InferenceCards';
@@ -43,7 +43,7 @@ export default function AdvancedSection({ preferences: p, ocr, indexes, schedule
   if (!p.selectedGpu) gpuOptions.unshift({ value: config.dml_device_id, label: t('settings.advanced.dml.selectDevice'), disabled: true });
   const classification = indexes.status?.classification_backend;
   return <div className="space-y-6">
-    <SettingsSection title={t('settings.advanced.groups.performance')} icon={Cpu}>
+    <SettingsSection title={t('settings.advanced.groups.performance')}>
       <SettingsGroup>
         <SettingsRow label={t('settings.advanced.cpu.label')} description={t('settings.advanced.cpu.description')}
           control={<SettingsSwitch checked={config.cpu_limit_enabled} disabled={p.configSaving} onChange={() => p.handleToggle('cpu_limit_enabled')} />}>
@@ -61,7 +61,7 @@ export default function AdvancedSection({ preferences: p, ocr, indexes, schedule
         <OcrTimeoutRow value={config.ocr_timeout_secs} disabled={p.configSaving} onChange={p.handleOcrTimeoutChange} />
       </SettingsGroup>
     </SettingsSection>
-    <SettingsSection title={t('settings.advanced.groups.components')} icon={Wrench}>
+    <SettingsSection title={t('settings.advanced.groups.components')}>
       <OcrEngineCard status={ocr.status} statusLoading={ocr.statusLoading} modelStatus={ocr.modelStatus}
         modelDownloading={ocr.modelDownloading} onRestart={ocr.restart} onDownloadModel={ocr.downloadModel}
         onRefresh={ocr.refreshModel} error={ocr.error} />
@@ -69,7 +69,7 @@ export default function AdvancedSection({ preferences: p, ocr, indexes, schedule
         <ModelInventoryTable models={inventory.models} modelsLoading={inventory.modelsLoading} onRefresh={inventory.loadModels} onOpenLocation={inventory.handleOpenLocation} formatSize={inventory.formatSize} />
       </SettingsDisclosure>
     </SettingsSection>
-    <SettingsSection title={t('settings.advanced.groups.diagnostics')} icon={Activity}>
+    <SettingsSection title={t('settings.advanced.groups.diagnostics')}>
       <SettingsGroup>
         <SettingsDisclosure title={t('settings.advanced.background_processing.diagnostics')}>
           <DiagnosticValues rows={[

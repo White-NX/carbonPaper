@@ -79,7 +79,7 @@ export function useSelectedSnapshot() {
 
     let cancelled = false;
 
-    const targetId = selectedEvent.id === -1 ? null : selectedEvent.id;
+    const targetId = Number.isSafeInteger(selectedEvent.id) && selectedEvent.id > 0 ? selectedEvent.id : null;
     const targetPath = selectedEvent.path || selectedEvent.image_path;
     const reportError = (err) => {
       if (cancelled) return;
@@ -136,7 +136,7 @@ export function useSelectedSnapshot() {
 
   useEffect(() => {
     if (!selectedEvent) return undefined;
-    const targetId = selectedEvent.id === -1 ? null : selectedEvent.id;
+    const targetId = Number.isSafeInteger(selectedEvent.id) && selectedEvent.id > 0 ? selectedEvent.id : null;
     if (!targetId) return undefined;
     let disposed = false;
     let unlisten;
@@ -222,6 +222,7 @@ export function useSelectedSnapshot() {
     setSelectedEvent(null);
     setSelectedDetails(null);
     setSelectedImageSrc(null);
+    setHighlightedEventId(null);
   }, []);
 
   const bumpTimelineRefresh = useCallback(() => {

@@ -35,6 +35,39 @@ it no longer repeats the grouping for each matching screenshot. Each response
 is capped at 500 records. Timestamp fields retain Unix seconds and RFC 3339 UTC
 semantics.
 
+## Hover preview identity
+
+`storage_get_timeline_index` returns `[id, timestamp_ms]` pairs sorted by time and
+ID, plus the immediate outside neighbours. Detail views read every live
+screenshot in the requested range. Overview views use about one bucket per CSS
+pixel, with up to 2,046 buckets and two neighbours. Covering-index seeks skip the
+remaining captures in occupied buckets and jump over empty ones. Each index read
+uses one transaction with authentication, session and cancellation checks. The
+query reads only IDs and times.
+
+The frontend retains one index with a quarter-screen margin on each side in a
+compact array using 16 bytes per screenshot. In detail views, binary search
+chooses the latest screenshot at or before the pointer time. The fallback reads
+the same candidate with one covering-index seek. Overview prefetch warms spaced
+positions across the viewport before filling in the gaps.
+While it warms, a cached screenshot within four CSS pixels can serve as the
+preview and becomes the selection at that pointer position. The compressed
+thumbnail cache is capped at 2,048 entries and 32 MiB. Foreground originals retain
+the six-entry / 16 MiB cap.
+
+The live camera zoom converts the overview's 16-CSS-pixel hover radius to time.
+Detail views carry a screenshot forward for up to 30 seconds, the same gap used
+to group screenshots. During movement the card can briefly hold its previous
+frame while a thumbnail loads. At rest the card shows the chosen frame or its
+loading state. A wider gap fades out without starting a full-image read.
+
+Originals and uncached labels wait for the 100 ms hover delay and load by the
+selected ID. Detail indexes refresh every five seconds. Overviews near the
+present refresh at most once a minute. The selection stays fixed while the
+pointer remains at that position. Pointer-down hides the card while preserving
+the ID for click selection. Lock, inactive timelines, revision changes and
+unmount clear the index and image caches.
+
 Within one response, repeated references to a page icon reuse its decrypted text.
 A metadata process icon takes precedence and avoids decrypting the page icon.
 This cache ends with the request, rechecks authorization before use, and contains

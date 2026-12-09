@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { cancelAiSearch, getAiSettings, grantAiRemoteConsent, runAiSearch } from '../lib/ai_api';
+import { cancelAiSearch, grantAiRemoteConsent, runAiSearch } from '../lib/ai_api';
+import { configuredAiProvider, useAiModelSettings } from './useAiModelSettings';
 
 let nextRequest = 0;
 
@@ -11,7 +12,7 @@ let nextRequest = 0;
  * screenshot text to it). `steps` lists tool calls in the order they ran.
  */
 export function useAiSearch({ active, isAuthenticated = true }) {
-  const [settings, setSettings] = useState(null);
+  const { settings, settingsError, reloadSettings, setSettings } = useAiModelSettings({ active, enabled: isAuthenticated });
   const [status, setStatus] = useState('idle');
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState('');
@@ -26,23 +27,7 @@ export function useAiSearch({ active, isAuthenticated = true }) {
   const pendingQuestion = useRef('');
   const authenticated = useRef(isAuthenticated);
   authenticated.current = isAuthenticated;
-  const settingsRevision = useRef(0);
-
-  const reloadSettings = useCallback(async () => {
-    if (!authenticated.current) return;
-    const revision = ++settingsRevision.current;
-    try {
-      const next = await getAiSettings();
-      if (authenticated.current && settingsRevision.current === revision) setSettings(next);
-    } catch {
-      if (authenticated.current && settingsRevision.current === revision) setSettings({ providers: [] });
-    }
-  }, []);
-
-  // Settings can change in the settings window, so re-read on every visit.
-  useEffect(() => { if (active && isAuthenticated) reloadSettings(); }, [active, isAuthenticated, reloadSettings]);
-
-  const provider = settings?.providers?.find((p) => p.id === settings.default_provider_id) ?? null;
+  const provider = configuredAiProvider(settings) ?? null;
 
   const handleEvent = useCallback((requestId, event) => {
     if (requestRef.current !== requestId) return;
@@ -77,7 +62,7 @@ export function useAiSearch({ active, isAuthenticated = true }) {
 
   const start = useCallback(async (text) => {
     const trimmed = text.trim();
-    if (!active || !authenticated.current || !trimmed || requestRef.current) return;
+    if (!active || !authenticated.current || !provider?.id || !trimmed || requestRef.current) return;
     const requestId = `ai-${Date.now()}-${++nextRequest}`;
     const startedAt = performance.now();
     requestRef.current = requestId;
@@ -158,7 +143,7 @@ export function useAiSearch({ active, isAuthenticated = true }) {
       return;
     }
     start(pendingQuestion.current);
-  }, [start]);
+  }, [setSettings, start]);
 
   const declineConsent = useCallback(() => setStatus('idle'), []);
 
@@ -167,10 +152,8 @@ export function useAiSearch({ active, isAuthenticated = true }) {
     if (isAuthenticated) return;
     const requestId = requestRef.current;
     requestRef.current = null;
-    settingsRevision.current += 1;
     if (requestId) cancelAiSearch(requestId).catch(() => {});
     clearConversation();
-    setSettings(null);
   }, [isAuthenticated, clearConversation]);
 
   useEffect(() => { if (!active) cancel(); }, [active, cancel]);
@@ -179,12 +162,11 @@ export function useAiSearch({ active, isAuthenticated = true }) {
   useEffect(() => () => {
     const requestId = requestRef.current;
     requestRef.current = null;
-    settingsRevision.current += 1;
     if (requestId) cancelAiSearch(requestId).catch(() => {});
   }, []);
 
   return {
-    settings, provider, status, question, answer, steps, rounds, turns, outcome, error, elapsedMs,
+    settings, settingsError, provider, status, question, answer, steps, rounds, turns, outcome, error, elapsedMs,
     start, reset, cancel, acceptConsent, declineConsent, reloadSettings,
   };
 }

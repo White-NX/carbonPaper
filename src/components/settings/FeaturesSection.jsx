@@ -1,14 +1,14 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Layers } from 'lucide-react';
 import FeatureModeCard from './organize/FeatureModeCard';
 import { FEATURE_MODE_OPTIONS, getFeatureMode } from './organize/featureModes';
-import { SettingsErrorBanner } from './SettingsPrimitives';
+import { SettingsErrorBanner, SettingsSection, SettingsStatus } from './SettingsPrimitives';
 import SmartClusterCard from './organize/SmartClusterCard';
 import BackgroundSchedulingCard from './organize/BackgroundSchedulingCard';
 import { useFeaturesController } from './useFeaturesController';
+import { BackgroundSchedulerCard } from './advanced/InferenceCards';
 
-export default function FeaturesSection() {
+export default function FeaturesSection({ scheduler }) {
   const { t } = useTranslation();
   const {
     config,
@@ -39,23 +39,17 @@ export default function FeaturesSection() {
     getFeatureMode,
   });
 
-  if (loading || !config) {
-    return (
-      <div className="flex items-center justify-center py-12 text-ide-muted text-sm">
-        {t('settings.features.loading')}
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
       {featureError && <SettingsErrorBanner>{featureError}</SettingsErrorBanner>}
-      <section className="space-y-3">
-        <label className="text-sm font-semibold text-ide-accent px-1 flex items-center gap-2">
-          <Layers className="w-4 h-4" />
-          {t('settings.features.management.title')}
-        </label>
-
+      <SettingsSection id="background-access" title={t('settings.advanced.background_processing.title')}>
+        {config && <BackgroundSchedulingCard value={config.background_scheduling_mode || 'auto'} saving={backgroundTimingSaving}
+          error={backgroundTimingError} onChange={handleBackgroundTimingChange} />}
+        <BackgroundSchedulerCard enabled={scheduler.enabled} saving={scheduler.saving}
+          status={scheduler.status} onChange={scheduler.setEnabled} onRefresh={scheduler.refresh} />
+      </SettingsSection>
+      {loading && <SettingsStatus>{t('settings.features.loading')}</SettingsStatus>}
+      {config && <SettingsSection title={t('settings.features.management.title')}>
         <div className="space-y-3">
           <FeatureModeCard
             disabled={featureSaving}
@@ -70,13 +64,6 @@ export default function FeaturesSection() {
             onToggleCustomControls={() => setCustomControlsOpen((open) => !open)}
           />
 
-          <BackgroundSchedulingCard
-            value={config.background_scheduling_mode || 'auto'}
-            saving={backgroundTimingSaving}
-            error={backgroundTimingError}
-            onChange={handleBackgroundTimingChange}
-          />
-
           <SmartClusterCard
             config={config}
             scModelAvailable={scModelAvailable}
@@ -89,7 +76,7 @@ export default function FeaturesSection() {
             onRescanAll={handleRescanAll}
           />
         </div>
-      </section>
+      </SettingsSection>}
     </div>
   );
 }

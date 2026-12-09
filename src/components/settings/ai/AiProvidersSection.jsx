@@ -1,6 +1,6 @@
 import React, { useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Bot, Check, Pencil, Plus, Trash2, PlugZap, RefreshCw } from 'lucide-react';
+import { Check, Pencil, Plus, Trash2, PlugZap, RefreshCw } from 'lucide-react';
 import { SettingsButton, SettingsSelect, SettingsSwitch } from '../SettingsControls';
 import { SettingsErrorBanner, SettingsGroup, SettingsSection, SettingsStatus } from '../SettingsPrimitives';
 import { useAiProviders } from './useAiProviders';
@@ -8,6 +8,7 @@ import { PROVIDER_PRESETS } from '../../../lib/ai_provider_catalog';
 import { MIN_AI_CONTEXT_TOKENS, MAX_AI_CONTEXT_TOKENS } from '../../../lib/ai_api';
 import SearchableSelect from '../../ui/SearchableSelect';
 import ConfirmDialog from '../../ConfirmDialog';
+import { useSettingsActive } from '../SettingsActivityContext';
 
 const inputClass = 'w-full min-w-0 rounded-lg border border-ide-border bg-ide-panel px-3 py-2 text-sm placeholder:text-ide-muted disabled:opacity-50';
 
@@ -91,9 +92,9 @@ function ConnectionFields({ c, t, preset }) {
   );
 }
 
-function ProviderEditor({ c, t }) {
+function ProviderEditor({ c, t, active }) {
   const { draft, busy } = c;
-  const disabled = Boolean(busy);
+  const disabled = !active || Boolean(busy);
   const preset = c.providers.find((item) => item.id === draft.presetId);
   const cloudPreset = Boolean(preset && !preset.local);
   const hasKey = draft.keyTouched ? Boolean(draft.apiKey.trim()) : draft.hasApiKey;
@@ -110,7 +111,7 @@ function ProviderEditor({ c, t }) {
             emptyLabel={t('settings.ai.models.no_matches')} narrowLabel={t('settings.ai.models.narrow_search')}
             options={[
               ...c.providers.map((p) => ({ value: p.id, label: p.name, keywords: (p.aliases || []).join(' '),
-                group: t(p.local ? 'settings.ai.models.local_services' : PROVIDER_PRESETS.some((seed) => seed.id === p.id)
+                group: t(PROVIDER_PRESETS.some((seed) => seed.id === p.id)
                   ? 'settings.ai.models.common_services' : 'settings.ai.models.more_services'),
               })),
               { value: 'custom', label: t('settings.ai.fields.custom_provider') },
@@ -177,16 +178,17 @@ function ProviderEditor({ c, t }) {
 
 export default function AiProvidersSection() {
   const { t } = useTranslation();
+  const active = useSettingsActive();
   const c = useAiProviders({ t });
   const providers = c.settings?.providers ?? [];
 
   return (
-    <SettingsSection id="ai-providers" icon={Bot} title={t('settings.ai.providers.title')} description={t('settings.ai.providers.description')}
+    <SettingsSection id="ai-providers" title={t('settings.ai.providers.configured')}
       actions={<div className="flex flex-wrap gap-2">
         <SettingsButton icon={RefreshCw} loading={c.busy === 'catalog'} disabled={Boolean(c.busy)} onClick={c.refreshCatalog}>{t('settings.ai.models.refresh_catalog')}</SettingsButton>
         {!c.draft && <SettingsButton icon={Plus} onClick={c.startAdd} disabled={!c.settings}>{t('settings.ai.providers.add')}</SettingsButton>}
       </div>}>
-      {c.loadError && <SettingsErrorBanner>{c.loadError}</SettingsErrorBanner>}
+      {c.loadError && <SettingsErrorBanner>{c.loadError} <SettingsButton onClick={c.load}>{t('common.retry')}</SettingsButton></SettingsErrorBanner>}
       {c.settings && providers.length === 0 && !c.draft && (
         <SettingsGroup><p className="text-xs leading-relaxed text-ide-muted">{t('settings.ai.providers.empty')}</p></SettingsGroup>
       )}
@@ -200,9 +202,9 @@ export default function AiProvidersSection() {
                   <div className="flex flex-wrap items-center gap-2 font-medium">
                     <span className="truncate">{provider.name}</span>
                     {isDefault && <span className="rounded bg-ide-accent/15 px-1.5 py-0.5 text-[10px] text-ide-accent">{t('settings.ai.providers.default_badge')}</span>}
-                    {provider.is_local && <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-500">{t('settings.ai.providers.local_badge')}</span>}
                   </div>
-                  <p className="mt-0.5 truncate text-xs text-ide-muted">{provider.model} · {hostOf(provider.base_url)}</p>
+                  <p className="mt-0.5 break-words text-xs text-ide-muted">{provider.model}</p>
+                  <p className="break-all text-xs text-ide-muted">{hostOf(provider.base_url)}</p>
                   {provider.allow_images && <p className="mt-0.5 text-xs text-ide-muted">{t('settings.ai.images.enabled')}</p>}
                   {provider.tool_calling === 'unsupported' && <p className="mt-0.5 text-xs text-ide-warning">{t('settings.ai.providers.limited')}</p>}
                 </div>
@@ -219,7 +221,7 @@ export default function AiProvidersSection() {
           })}
         </SettingsGroup>
       )}
-      {c.draft && <ProviderEditor c={c} t={t} />}
+      {c.draft && <ProviderEditor c={c} t={t} active={active} />}
       {c.message && <SettingsStatus tone={c.message.tone}>{c.message.text}</SettingsStatus>}
     </SettingsSection>
   );

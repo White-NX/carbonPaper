@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { listen } from '@tauri-apps/api/event';
 import * as api from '../../lib/recap_api';
-import { grantAiRemoteConsent } from '../../lib/ai_api';
+import { getAiSettings, grantAiRemoteConsent } from '../../lib/ai_api';
 import { openSettingsWindow } from '../../lib/settings_api';
 import RecapView from './RecapView';
 
@@ -220,11 +220,22 @@ describe('daily recap page', () => {
 
   it('uses the real settings destination for the initial page', async () => {
     settings.enabled = false;
+    day.batches = [];
     render(<RecapView active isAuthenticated />);
     fireEvent.click(await screen.findByRole('button', { name: 'recap.configure' }));
     expect(openSettingsWindow).toHaveBeenCalledWith('organize', 'daily-recap');
     expect(screen.queryByRole('form')).not.toBeInTheDocument();
     expect(screen.queryByText('Inspected the form validation.')).not.toBeInTheDocument();
+  });
+  it('keeps saved recaps readable and offers model setup with generation disabled', async () => {
+    getAiSettings.mockResolvedValueOnce({ providers: [] });
+    render(<RecapView active isAuthenticated />);
+    fireEvent.click(await screen.findByRole('button', { name: 'aiSearch.setup.button' }));
+    expect(openSettingsWindow).toHaveBeenCalledWith('ai', 'ai-providers');
+    expect(await screen.findByText('Inspected the form validation.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'recap.generate' })).toBeDisabled();
+    expect(screen.getByRole('tab', { name: 'recap.records' })).toBeEnabled();
+    expect(api.generateRecap).not.toHaveBeenCalled();
   });
   it('distinguishes waiting for a closed period from a day ready to generate', async () => {
     day.batches = [];

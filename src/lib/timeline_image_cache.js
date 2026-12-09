@@ -14,7 +14,7 @@ export function setTimelineImageCache(key, dataUrl) {
 export function invalidateTimelineImage(screenshotId) {
   timelineImageCache.delete(screenshotId);
   // Fence in-flight batches synchronously before a saved-image refresh renders.
-  for (const listener of invalidationListeners) listener();
+  for (const listener of invalidationListeners) listener(screenshotId);
 }
 
 export function subscribeTimelineImageInvalidation(listener) {

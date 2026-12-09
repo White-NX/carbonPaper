@@ -37,7 +37,7 @@ export function useStorageAnalysisOverview({ isOpen, activeTab, t }) {
 
   usePolling(() => loadAnalysisOverview(false), {
     intervalMs: REFRESH_INTERVAL_MS,
-    enabled: isOpen && activeTab === 'maintenance' && !busy,
+    enabled: isOpen && activeTab === 'storage' && !busy,
   });
 
   return {

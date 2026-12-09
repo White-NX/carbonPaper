@@ -44,29 +44,7 @@ describe('useStorageManagementController', () => {
     getSoftDeleteQueueStatus.mockClear();
   });
 
-  it('loads Rust-owned index health diagnostics', async () => {
-    getIndexHealth.mockResolvedValueOnce({
-      status: 'success',
-      screenshots_count: 12,
-      ocr_rows_count: 34,
-    });
-
-    const { result } = renderHook(() => useStorageManagementController({
-      storage: { root_path: 'C:/CarbonPaper' },
-      onRefresh: vi.fn(),
-      t,
-    }));
-
-    // Wait on the state, not on the call: the call is recorded synchronously
-    // during mount, so waiting on it can return before the response is applied.
-    await waitFor(() => expect(result.current.indexHealth).toMatchObject({
-      screenshots_count: 12,
-      ocr_rows_count: 34,
-    }));
-    expect(getIndexHealth).toHaveBeenCalledWith();
-  });
-
-  it('refreshes index health without monitor-dependent options', async () => {
+  it('refreshes per-process storage without querying index diagnostics', async () => {
     const onRefresh = vi.fn();
     const { result } = renderHook(() => useStorageManagementController({
       storage: { root_path: 'C:/CarbonPaper' },
@@ -74,14 +52,15 @@ describe('useStorageManagementController', () => {
       t,
     }));
 
-    await waitFor(() => expect(getIndexHealth).toHaveBeenCalledWith());
-    getIndexHealth.mockClear();
+    await waitFor(() => expect(getProcessStorageStats).toHaveBeenCalled());
+    getProcessStorageStats.mockClear();
 
     act(() => {
       result.current.handleRefresh();
     });
 
-    await waitFor(() => expect(getIndexHealth).toHaveBeenCalledWith());
+    await waitFor(() => expect(getProcessStorageStats).toHaveBeenCalled());
+    expect(getIndexHealth).not.toHaveBeenCalled();
     expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 

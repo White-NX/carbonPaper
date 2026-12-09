@@ -8,17 +8,24 @@ export function createTimelineBatchQueue(load, {
   retryMs = 5000,
 }) {
   let ids = [];
+  let priority = null;
+  let desired = new Set();
   let active = null;
   let paused = true;
   let generation = 0;
   const completed = new Set();
   const retryAt = new Map();
-  const wanted = (desired = ids) => desired.filter((id) => !completed.has(id) && !isLoaded(id)
-    && (retryAt.get(id) || 0) <= Date.now());
+  const needsLoad = (id) => !completed.has(id) && !isLoaded(id) && (retryAt.get(id) || 0) <= Date.now();
+  const isWanted = (id) => id === priority || desired.has(id);
 
   const run = async () => {
     if (paused || active) return;
-    const batch = wanted().slice(0, batchSize);
+    const limit = typeof batchSize === 'function' ? batchSize() : batchSize;
+    const batch = priority != null && needsLoad(priority) ? [priority] : [];
+    for (let i = 0; i < ids.length && batch.length < limit; i += 1) {
+      const id = ids[i];
+      if (id !== priority && needsLoad(id)) batch.push(id);
+    }
     if (batch.length === 0) return;
     const request = { ids: batch, controller: new AbortController(), generation };
     active = request;
@@ -27,6 +34,7 @@ export function createTimelineBatchQueue(load, {
       if (request.generation === generation && !request.controller.signal.aborted) {
         const accepted = new Set(onResult(result, batch));
         for (const id of batch) {
+          if (!isWanted(id)) continue;
           if (accepted.has(id)) {
             completed.add(id);
             retryAt.delete(id);
@@ -36,7 +44,7 @@ export function createTimelineBatchQueue(load, {
       }
     } catch (error) {
       if (request.generation === generation && !request.controller.signal.aborted) {
-        for (const id of batch) retryAt.set(id, Date.now() + retryMs);
+        for (const id of batch) if (isWanted(id)) retryAt.set(id, Date.now() + retryMs);
         onError?.(error);
       }
     } finally {
@@ -50,11 +58,20 @@ export function createTimelineBatchQueue(load, {
     setIds(nextIds, { paused: nextPaused = paused } = {}) {
       // Apply priority and viewport together before admitting another batch.
       paused = nextPaused;
-      ids = [...new Set(nextIds.filter((id) => Number.isInteger(id) && id > 0))];
-      const desired = new Set(ids);
-      for (const id of completed) if (!desired.has(id)) completed.delete(id);
-      for (const id of retryAt.keys()) if (!desired.has(id)) retryAt.delete(id);
-      if (active && (paused || !active.ids.some((id) => desired.has(id)))) active.controller.abort();
+      desired = new Set(nextIds.filter((id) => Number.isInteger(id) && id > 0));
+      ids = [...desired];
+      for (const id of completed) if (!isWanted(id)) completed.delete(id);
+      for (const id of retryAt.keys()) if (!isWanted(id)) retryAt.delete(id);
+      if (active && (paused || !active.ids.some(isWanted))) active.controller.abort();
+      void run();
+    },
+    setPriority(id) {
+      const previous = priority;
+      priority = id;
+      if (previous != null && !isWanted(previous)) {
+        completed.delete(previous);
+        retryAt.delete(previous);
+      }
       void run();
     },
     setPaused(value) {
@@ -62,12 +79,20 @@ export function createTimelineBatchQueue(load, {
       if (paused) active?.controller.abort();
       else void run();
     },
-    isBusy(nextIds = ids) {
-      return active !== null || wanted(nextIds).length > 0;
+    isBusy(nextIds) {
+      return active !== null || (nextIds ? nextIds.some(needsLoad)
+        : (priority != null && needsLoad(priority)) || ids.some(needsLoad));
+    },
+    invalidate(id) {
+      // A bounded image cache can evict an accepted result. Allow reloading it
+      // without discarding the cooldown for genuinely missing/corrupt images.
+      completed.delete(id);
     },
     reset() {
       generation += 1;
       ids = [];
+      desired.clear();
+      priority = null;
       completed.clear();
       retryAt.clear();
       active?.controller.abort();
