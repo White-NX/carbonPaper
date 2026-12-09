@@ -403,7 +403,7 @@ fn compare_timeline_hover_preview_images() {
         .write_to(&mut encoded, image::ImageFormat::Png)
         .unwrap();
     let png = encoded.into_inner();
-    let key = [0x42; 32];
+    let key = rand::random::<[u8; 32]>();
     let original = temp.path().join("preview.png.enc");
     std::fs::write(
         &original,

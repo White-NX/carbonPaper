@@ -294,7 +294,7 @@ fn cached_only_thumbnail_reads_preserve_encryption_and_skip_missing_or_corrupt_c
     let original = directory.path().join("one.png");
     image::RgbImage::new(16, 9).save(&original).unwrap();
     let thumb_path = StorageState::thumbnail_path_for(&original);
-    let key = [7; 32];
+    let key = rand::random::<[u8; 32]>();
     assert_eq!(
         storage
             .read_thumbnail_with_key(&original, &thumb_path, &key, true)
