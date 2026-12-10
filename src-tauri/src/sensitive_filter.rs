@@ -622,6 +622,18 @@ pub fn filter_url(
     }
 }
 
+/// A visible link is released only after both its label and destination are filtered.
+pub fn filter_visible_link(
+    filter: &SensitiveFilterState,
+    mode: FilterMode,
+    text: &str,
+    url: &str,
+) -> Result<Option<(String, String)>, Rejected> {
+    filter_segment(filter, mode, text, pii::Context::default())?
+        .map(|text| Ok((text, filter_url(filter, mode, url)?)))
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

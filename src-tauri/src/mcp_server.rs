@@ -25,7 +25,9 @@ use crate::credential_manager::CredentialManagerState;
 use crate::mcp_contract;
 use crate::mcp_token;
 use crate::pii;
-use crate::sensitive_filter::{filter_segment_with_findings, FilterMode, SensitiveFilterState};
+use crate::sensitive_filter::{
+    filter_segment_with_findings, filter_visible_link, FilterMode, SensitiveFilterState,
+};
 use crate::storage::smart_cluster::{SmartClusterSummaryRecord, SmartClusterSummaryUpsert};
 use crate::storage::{OcrResult, SearchResult, StorageState};
 use tauri::{Emitter, Manager};
@@ -456,7 +458,7 @@ fn tool_call_response(id: Option<Value>, result: Result<Value, String>) -> JsonR
 // ==================== Privacy filtering ====================
 
 pub(crate) use crate::sensitive_filter::{
-    filter_identity, filter_joined_text, filter_segment, filter_url, Rejected,
+    filter_identity, filter_joined_text, filter_url, Rejected,
 };
 
 fn ocr_layout(blocks: &[OcrResult]) -> Vec<(&str, Option<pii::Bounds>)> {
@@ -1022,6 +1024,24 @@ mod privacy_filter_tests {
     }
 
     #[test]
+    fn visible_links_filter_destinations_even_when_labels_are_clean() {
+        let url = "https://example.com/u?tel=138%201234%205678";
+        for mode in [FilterMode::RemoveParagraph, FilterMode::Mask] {
+            assert_eq!(
+                filter_visible_link(&filter(mode), mode, "Example", url).unwrap(),
+                Some(("Example".into(), CENSORED_LABEL.into()))
+            );
+        }
+        let mode = FilterMode::Reject;
+        assert!(filter_visible_link(&filter(mode), mode, "Example", url).is_err());
+        let clean = "https://example.com/docs";
+        assert_eq!(
+            filter_visible_link(&filter(mode), mode, "Example", clean).unwrap(),
+            Some(("Example".into(), clean.into()))
+        );
+    }
+
+    #[test]
     fn long_numbers_are_masked_in_kept_segments_when_enabled() {
         let filter = filter(FilterMode::RemoveParagraph);
         let order = || vec![block(1, "订单编号：203496817759901245", 10.0, 10.0)];
@@ -1110,16 +1130,13 @@ async fn tool_get_snapshot_details(
             if let Some(url) = r.page_url.take() {
                 r.page_url = Some(filter_url(&filter, mode, &url)?);
             }
-            // Links are filtered by their text; the URL is the target page.
             if let Some(links) = r.visible_links.take() {
                 let mut kept = Vec::with_capacity(links.len());
                 for link in links {
-                    let text = filter_segment(&filter, mode, &link.text, pii::Context::default())?;
-                    if let Some(text) = text {
-                        kept.push(crate::storage::VisibleLink {
-                            text,
-                            url: link.url,
-                        });
+                    if let Some((text, url)) =
+                        filter_visible_link(&filter, mode, &link.text, &link.url)?
+                    {
+                        kept.push(crate::storage::VisibleLink { text, url });
                     }
                 }
                 r.visible_links = (!kept.is_empty()).then_some(kept);
