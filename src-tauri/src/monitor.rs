@@ -70,6 +70,10 @@ impl MonitorState {
         self.lifecycle.load(Ordering::SeqCst) != LIFECYCLE_IDLE
     }
 
+    pub(crate) fn owns_capture_session(&self, session: u64) -> bool {
+        self.lifecycle.load(Ordering::SeqCst) == session
+    }
+
     /// Lightweight usage follows native user intent even when battery/game
     /// policy or unavailable OCR models suppress the screenshot pipeline.
     pub(crate) fn usage_recording_intended(&self) -> bool {
@@ -921,6 +925,7 @@ fn spawn_capture_loop(app: &AppHandle, session: u64, initially_paused: bool) {
     let _monitor_state = app.state::<MonitorState>();
 
     // Reset capture state for new session
+    capture_state.invalidate_exclusion_settings();
     capture_state.stopped.store(false, Ordering::SeqCst);
     capture_state
         .paused
@@ -934,16 +939,6 @@ fn spawn_capture_loop(app: &AppHandle, session: u64, initially_paused: bool) {
     // storage migrations close this gate.
     app.state::<Arc<crate::office_runtime::OfficeRuntimeState>>()
         .resume();
-
-    // Load exclusion settings from disk
-    {
-        let data_dir = storage
-            .data_dir
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        capture_state.load_exclusion_settings(&data_dir);
-    }
 
     // Load advanced config from registry
     {
@@ -996,6 +991,7 @@ fn spawn_capture_loop(app: &AppHandle, session: u64, initially_paused: bool) {
             cs,
             st,
             app_handle.clone(),
+            session,
         ));
         let panicked = futures::FutureExt::catch_unwind(result).await.is_err();
         if panicked {

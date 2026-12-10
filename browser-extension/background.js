@@ -10,7 +10,6 @@ const {
 } = globalThis.CarbonPaperImageTransport;
 
 const NM_HOST_NAME = 'com.carbonpaper.nmh';
-const MAX_RETRY = 30;
 const MAX_FAVICON_BYTES = 256 * 1024;
 const FAVICON_FETCH_TIMEOUT_MS = 5000;
 const MAX_FAVICON_DATA_URL_CHARS = 128 + 4 * Math.ceil(MAX_FAVICON_BYTES / 3);
@@ -30,6 +29,9 @@ let settingsLoaded = false;
 let isConnected = false;
 let reconnectTimer = null;
 let lastCaptureHash = null;
+let captureRevision = 0;
+let pendingCapture = null;
+let sentCapture = null;
 let usageMetadataSupported = false;
 let metadataRevision = 0;
 let metadataTimer = null;
@@ -72,18 +74,6 @@ function ensureNativeConnection(reason = 'unknown') {
   connectNative();
 }
 
-// Detect browser process name (legacy compat shim).
-// The NMH now injects the real browser exe name detected from its own
-// process tree — this UA-sniffed value (which reports every Chromium fork
-// as chrome.exe) is only used as a fallback by older NMH binaries that may
-// survive an app update until the browser restarts.
-function getBrowserName() {
-  const ua = navigator.userAgent;
-  if (ua.includes('Edg/')) return 'msedge.exe';
-  if (ua.includes('Chrome/')) return 'chrome.exe';
-  return 'browser-extension';
-}
-
 // Native Messaging Connection Management
 
 function scheduleReconnect(delayMs = 5000) {
@@ -116,9 +106,24 @@ function connectNative() {
 
     nmPort.onMessage.addListener((message) => {
       if (message.type === 'capture_request') {
-        // Main app is requesting a capture
-        captureCurrentTab();
-      } else if (message.type === 'nmh_ready') {
+        return bindCurrentTab(message.capture_id);
+      }
+      if (message.type === 'capture_bound') {
+        const capture = pendingCapture;
+        if (capture?.id === message.capture_id) {
+          if (message.accepted && !capture.started) {
+            capture.started = true;
+            return captureBoundTab(capture);
+          }
+          if (!message.accepted) pendingCapture = null;
+        }
+        return;
+      }
+      if (message.type === 'capture_saved' && sentCapture?.id === message.capture_id) {
+        if (message.status === 'success') lastCaptureHash = sentCapture.hash;
+        sentCapture = null;
+      }
+      if (message.type === 'nmh_ready') {
         usageMetadataSupported = message.usage_metadata === true;
         if (usageMetadataSupported) {
           reportUsageMetadata();
@@ -162,6 +167,7 @@ function connectNative() {
       clearUsageMetadataTimer();
       isConnected = false;
       nmPort = null;
+      pendingCapture = sentCapture = null;
       const lastError = chrome.runtime.lastError;
       console.warn('[CarbonPaper] NMH disconnected:', lastError?.message || 'unknown');
 
@@ -186,27 +192,57 @@ function connectNative() {
 
 // Screenshot Capture Logic
 
-async function captureCurrentTab(retry = 0) {
-  if (!isEnabled || !isConnected || !nmPort) return;
+async function focusedCaptureTarget() {
+  const window = await chrome.windows.getLastFocused();
+  if (!window?.focused || window.incognito || !Number.isInteger(window.id)) return null;
+  const [tab] = await chrome.tabs.query({ active: true, windowId: window.id });
+  if (!tab?.active || tab.windowId !== window.id || !Number.isInteger(tab.id)
+    || tab.incognito || tab.pendingUrl || tab.status === 'loading' || !tab.url
+    || /^(?:chrome:|chrome-untrusted:|edge:|chrome-extension:|about:)/i.test(tab.url)) {
+    return null;
+  }
+  return {
+    target: { window_id: window.id, tab_id: tab.id, page_url: tab.url, page_title: tab.title || '' },
+    favicon: tab.favIconUrl,
+  };
+}
 
+function captureIsCurrent(capture) {
+  return isEnabled && isConnected && capture.port === nmPort
+    && capture === pendingCapture && capture.revision === captureRevision;
+}
+
+async function captureTargetStillMatches(capture) {
+  if (!captureIsCurrent(capture)) return false;
+  const selected = await focusedCaptureTarget();
+  return captureIsCurrent(capture) && selected
+    && Object.keys(capture.target).every((key) => capture.target[key] === selected.target[key]);
+}
+
+async function bindCurrentTab(id) {
+  if (!isEnabled || !isConnected || !nmPort || typeof id !== 'string') return;
+  const capture = { id, port: nmPort, revision: captureRevision, target: null, started: false };
+  pendingCapture = capture;
   try {
-    // Get the active tab
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !tab.id) return;
-    if (tab.incognito) return;
-
-    // Skip chrome:// and edge:// pages
-    if (tab.url && (tab.url.startsWith('chrome://') || tab.url.startsWith('edge://') ||
-      tab.url.startsWith('chrome-extension://') || tab.url.startsWith('about:'))) {
+    const selected = await focusedCaptureTarget();
+    if (captureIsCurrent(capture) && selected) {
+      capture.target = selected.target;
+      capture.favicon = selected.favicon;
+      capture.port.postMessage({ type: 'bind_capture', capture_id: id, target: capture.target });
       return;
     }
+  } catch (error) {
+    console.warn('[CarbonPaper] Could not bind browser capture:', error.message);
+  }
+  if (pendingCapture === capture) pendingCapture = null;
+}
 
-    // Capture the visible tab
-    const dataUrl = await chrome.tabs.captureVisibleTab(null, {
-      format: 'png'
-    });
-
-    if (!dataUrl) return;
+async function captureBoundTab(capture) {
+  try {
+    if (!await captureTargetStillMatches(capture)) return;
+    const { target } = capture;
+    const dataUrl = await chrome.tabs.captureVisibleTab(target.window_id, { format: 'png' });
+    if (!dataUrl || !await captureTargetStillMatches(capture)) return;
 
     // Extract base64 data (remove data:image/png;base64, prefix). OCR must receive
     // lossless pixels; the desktop app performs its own JPEG encoding for storage.
@@ -219,31 +255,15 @@ async function captureCurrentTab(retry = 0) {
     if (hash === lastCaptureHash) return;
 
     // Get page metadata from content script
-    let pageData = {
-      url: tab.url || '',
-      title: tab.title || '',
-      favicon: tab.favIconUrl || '',
-      visibleLinks: []
-    };
-
+    let pageData;
     try {
-      const response = await chrome.tabs.sendMessage(tab.id, { type: 'getPageData' });
-      if (response) {
-        pageData = response;
-      }
-    } catch (e) {
-      // Content script may not be injected (e.g., on new tab page)
-      // Use tab data as fallback
-      if (retry < MAX_RETRY) {
-        const nextRetry = retry + 1;
-        setTimeout(() => captureCurrentTab(nextRetry), 500);
-        return;
-      }
-    }
+      pageData = await chrome.tabs.sendMessage(target.tab_id, { type: 'getPageData' }, { frameId: 0 });
+    } catch { /* Tab identity is sufficient when a content script is unavailable. */ }
+    if (pageData && pageData.url !== target.page_url) return;
+    if (!captureIsCurrent(capture)) return;
 
     // Convert favicon URL to base64 data URI (same format as local process icons)
-    const faviconUrl = pageData.favicon || tab.favIconUrl;
-    const faviconBase64 = await fetchAsBase64(faviconUrl);
+    const faviconBase64 = await fetchAsBase64(pageData?.favicon || capture.favicon);
 
     const payloadTemplate = (imageData) => ({
       type: 'save_screenshot',
@@ -251,13 +271,11 @@ async function captureCurrentTab(retry = 0) {
       // SHA-256 hex is always 64 ASCII bytes; use a fixed-size placeholder
       // while selecting the image scale so the measured JSON size is exact.
       image_hash: '0'.repeat(64),
-      width: tab.width || 0,
-      height: tab.height || 0,
-      page_url: pageData.url,
-      page_title: pageData.title,
+      capture_id: capture.id,
+      target,
+      document_title: pageData?.title,
       page_icon: faviconBase64,
-      visible_links: pageData.visibleLinks || [],
-      browser_name: getBrowserName()
+      visible_links: pageData?.visibleLinks || [],
     });
 
     const fitted = await fitPngPayload({
@@ -271,26 +289,15 @@ async function captureCurrentTab(retry = 0) {
 
     const imageHash = await computeHash(fitted.base64);
     fitted.payload.image_hash = imageHash;
-    nmPort.postMessage(fitted.payload);
-    // Only suppress duplicates after a message was actually handed to NMH;
-    // transport failures must remain retryable.
-    lastCaptureHash = hash;
-
-  } catch (e) {
-    // captureVisibleTab can fail if window is minimized, etc.
-
-    if (e.message?.includes('user may be dragging a tab') && retry < MAX_RETRY) {
-      // This is a known Chrome bug.
-      // We can retry after a short delay.
-      const nextRetry = retry + 1;
-      console.warn(`[CarbonPaper] Capture failed due to dragging state, retrying (${nextRetry}): `, e.message);
-      setTimeout(() => captureCurrentTab(nextRetry), 500);
-      return;
+    if (!await captureTargetStillMatches(capture)) return;
+    capture.port.postMessage(fitted.payload);
+    sentCapture = { id: capture.id, hash };
+  } catch (error) {
+    if (!error.message?.includes('No active web contents')) {
+      console.warn('[CarbonPaper] Capture failed:', error.message);
     }
-
-    if (!e.message?.includes('No active web contents')) {
-      console.warn('[CarbonPaper] Capture failed:', e.message);
-    }
+  } finally {
+    if (pendingCapture === capture) pendingCapture = null;
   }
 }
 
@@ -384,16 +391,22 @@ chrome.runtime.onInstalled.addListener(() => {
   ensureNativeConnection('runtime.onInstalled');
 });
 
-chrome.tabs.onActivated.addListener(() => {
+chrome.tabs.onActivated.addListener(({ windowId }) => {
+  if (!pendingCapture?.target || pendingCapture.target.window_id === windowId) captureRevision += 1;
   ensureNativeConnection('tabs.onActivated');
   reportUsageMetadata();
 });
 
-chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  const relevant = pendingCapture?.target ? pendingCapture.target.tab_id === tabId : tab.active;
+  if (relevant && (change.url !== undefined || change.title !== undefined || change.status !== undefined)) {
+    captureRevision += 1;
+  }
   if (tab.active && (change.url !== undefined || change.title !== undefined || change.status === 'complete')) reportUsageMetadata();
 });
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
+  captureRevision += 1;
   if (windowId !== chrome.windows.WINDOW_ID_NONE) {
     ensureNativeConnection('windows.onFocusChanged');
   }
@@ -419,6 +432,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         try { nmPort.disconnect(); } catch (e) { /* ignore */ }
         nmPort = null;
         isConnected = false;
+        pendingCapture = sentCapture = null;
       }
     }
 

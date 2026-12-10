@@ -3,17 +3,19 @@
 //! The shared single-instance pipe negotiates an independent single-instance
 //! channel for each OS-verified NMH. Capture/session traffic uses those channels.
 
-use crate::capture::CaptureState;
+use crate::capture::{self, ActiveWindowInfo, CaptureState};
 use crate::nmh_pipe::{self, PeerRole, PeerVerifier, PipeSide};
 use crate::nmh_protocol::{self, IPC_PROTOCOL_VERSION, RESPONSE_ACK};
 use crate::reverse_ipc_protocol::{read_ipc_frame, write_ipc_frame, StorageResponse};
 use crate::storage::{SaveScreenshotRequest, StorageState};
 use crate::windows_platform::{self, ProcessIdentity};
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::Manager;
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::HANDLE;
 
@@ -225,6 +227,7 @@ async fn process_nmh_request(
                 last_seen_ms: now_ms,
                 nmh_peer: peer.clone(),
                 browser_created_at: browser.created_at,
+                pending_capture: None,
             };
             upsert_session(
                 &mut NMH_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()),
@@ -236,7 +239,6 @@ async fn process_nmh_request(
             let cmd_pipe_name = req["cmd_pipe_name"].as_str().unwrap_or("");
             let mut sessions = NMH_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
             remove_peer_sessions(&mut sessions, peer, Some(cmd_pipe_name));
-            use tauri::Manager;
             if let Some(usage) = app_handle.try_state::<Arc<crate::usage::UsageRuntime>>() {
                 usage.clear_browser(peer.pid);
             }
@@ -272,7 +274,6 @@ async fn process_nmh_request(
                 Some(data) if data.is_object() => data,
                 _ => return StorageResponse::error("Missing usage browser metadata"),
             };
-            use tauri::Manager;
             match app_handle
                 .state::<Arc<crate::usage::UsageRuntime>>()
                 .browser_metadata(peer.pid, browser.pid, &session.browser_exe_path, data)
@@ -281,23 +282,68 @@ async fn process_nmh_request(
                 Err(error) => StorageResponse::error(&error),
             }
         }
-        "save_extension_screenshot" => {
-            // Only the OS-verified owner can refresh this session.
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            {
-                let mut sessions = NMH_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-                for session in sessions
-                    .iter_mut()
-                    .filter(|session| session.nmh_peer == *peer)
-                {
-                    session.last_seen_ms = now_ms;
-                }
+        "bind_extension_capture" => {
+            let Some(target) = BrowserCaptureTarget::from_request(req) else {
+                return StorageResponse::error("Invalid browser capture target");
+            };
+            let mut sessions = NMH_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = sessions
+                .iter_mut()
+                .find(|session| session.nmh_peer == *peer)
+            else {
+                return StorageResponse::error("Browser capture requires a registered session");
+            };
+            let Some(pending) = session
+                .pending_capture
+                .as_mut()
+                .filter(|pending| pending.is_request(req) && pending.target.is_none())
+            else {
+                return StorageResponse::error("Browser capture request expired");
+            };
+            if !extension_target_allowed(
+                &app_handle,
+                &capture_state,
+                &storage,
+                pending,
+                &session.browser_exe_name,
+                &target,
+                None,
+            ) {
+                return StorageResponse::error("Browser capture target changed or is excluded");
             }
+            pending.target = Some(target);
+            StorageResponse::success(serde_json::json!({"bound": true}))
+        }
+        "save_extension_screenshot" => {
+            let Some(target) = BrowserCaptureTarget::from_request(req) else {
+                return StorageResponse::error("Invalid browser capture target");
+            };
+            let (pending, browser_name) = {
+                let mut sessions = NMH_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(session) = sessions
+                    .iter_mut()
+                    .find(|session| session.nmh_peer == *peer)
+                else {
+                    return StorageResponse::error("Browser capture requires a registered session");
+                };
+                let Some(pending) = session.take_bound_capture(req, &target) else {
+                    return StorageResponse::error("Browser capture was not bound to this target");
+                };
+                session.last_seen_ms = chrono::Utc::now().timestamp_millis();
+                (pending, session.browser_exe_name.clone())
+            };
+            let document_title = req.get("document_title").and_then(|value| value.as_str());
 
-            // A delayed extension response must not restart capture after a
-            // stop or bypass power/game-mode suppression.
-            if !extension_capture_allowed(&app_handle, &capture_state) {
-                return StorageResponse::error("Capture is paused or stopped");
+            if !extension_target_allowed(
+                &app_handle,
+                &capture_state,
+                &storage,
+                &pending,
+                &browser_name,
+                &target,
+                document_title,
+            ) {
+                return StorageResponse::error("Browser capture target changed or is excluded");
             }
 
             let image_data = match req.get("image_data").and_then(|v| v.as_str()) {
@@ -307,14 +353,6 @@ async fn process_nmh_request(
             if req.get("image_hash").and_then(|v| v.as_str()).is_none() {
                 return StorageResponse::error("Missing image_hash");
             }
-            let page_url = req
-                .get("page_url")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let page_title = req
-                .get("page_title")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
             let page_icon = req
                 .get("page_icon")
                 .and_then(|v| v.as_str())
@@ -322,19 +360,6 @@ async fn process_nmh_request(
             let visible_links: Option<Vec<crate::storage::VisibleLink>> = req
                 .get("visible_links")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
-            let browser_name = req
-                .get("browser_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("browser-extension")
-                .to_string();
-
-            // Check if extension enhancement is enabled for this browser
-            if !is_extension_enhanced_browser(&browser_name) {
-                return StorageResponse::error(
-                    "Extension enhancement not enabled for this browser",
-                );
-            }
-
             let Some(ocr_slot) = capture_state.try_reserve_ocr_slot() else {
                 return StorageResponse::error("OCR is busy (single-flight mode)");
             };
@@ -397,18 +422,26 @@ async fn process_nmh_request(
                 image_hash: image_hash.clone(),
                 width,
                 height,
-                window_title: page_title.clone(),
+                window_title: Some(target.page_title.clone()),
                 process_name: Some(browser_name.clone()),
                 metadata,
                 ocr_results: None,
                 source: Some("extension".to_string()),
-                page_url,
+                page_url: Some(target.page_url.clone()),
                 page_icon,
                 visible_links,
             };
 
-            if !extension_capture_allowed(&app_handle, &capture_state) {
-                return StorageResponse::error("Capture is paused or stopped");
+            if !extension_target_allowed(
+                &app_handle,
+                &capture_state,
+                &storage,
+                &pending,
+                &browser_name,
+                &target,
+                document_title,
+            ) {
+                return StorageResponse::error("Browser capture target changed or is excluded");
             }
             let recap_generation = storage.db_generation();
             match storage.save_screenshot_temp_bytes(&request, &jpeg_bytes) {
@@ -432,7 +465,7 @@ async fn process_nmh_request(
                         // Spawn async OCR task
                         let storage_arc = storage.clone();
                         let app_clone = app_handle.clone();
-                        let window_title = page_title.unwrap_or_default();
+                        let window_title = target.page_title;
                         let timestamp_ms = chrono::Utc::now().timestamp_millis();
 
                         let ocr_guard = ocr_slot.into_task_guard();
@@ -524,13 +557,43 @@ fn decode_extension_png(encoded_image: &[u8]) -> image::ImageResult<image::RgbIm
     Ok(image::DynamicImage::from_decoder(decoder)?.to_rgb8())
 }
 
-fn extension_capture_allowed(app: &tauri::AppHandle, capture: &CaptureState) -> bool {
-    use tauri::Manager;
+fn extension_target_allowed(
+    app: &tauri::AppHandle,
+    capture: &CaptureState,
+    storage: &StorageState,
+    pending: &PendingExtensionCapture,
+    process: &str,
+    target: &BrowserCaptureTarget,
+    document_title: Option<&str>,
+) -> bool {
     let monitor = app.state::<crate::monitor::MonitorState>();
-    capture.accepts_frames(
-        monitor.is_running() && !monitor.stopping.load(std::sync::atomic::Ordering::SeqCst),
-        crate::power::is_saving_power(app),
-    )
+    if pending.requested_at.elapsed() >= EXTENSION_CAPTURE_LIFETIME
+        || pending.database_generation != storage.db_generation()
+        || crate::maintenance::is_active()
+        || !extension_enhancement_enabled()
+        || !capture.accepts_frames(
+            monitor.owns_capture_session(pending.session_id)
+                && !monitor.stopping.load(std::sync::atomic::Ordering::SeqCst),
+            crate::power::is_saving_power(app),
+        )
+    {
+        return false;
+    }
+    let Some(window) =
+        capture::get_active_window_info().filter(|window| pending.matches_window(window))
+    else {
+        return false;
+    };
+    let data_dir = storage
+        .data_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let process = process.to_lowercase();
+    capture.with_capture_filters(&data_dir, |settings| {
+        !capture::usage_window_excluded(&window, settings, &process)
+            && !target.excluded(settings, document_title)
+    }) == Some(true)
 }
 
 fn resize_extension_ocr_image(image: Arc<image::RgbImage>) -> Arc<image::RgbImage> {
@@ -582,6 +645,80 @@ pub struct NmhSession {
     nmh_peer: ProcessIdentity,
     #[serde(skip)]
     browser_created_at: u64,
+    #[serde(skip)]
+    pending_capture: Option<PendingExtensionCapture>,
+}
+
+const EXTENSION_CAPTURE_LIFETIME: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct BrowserCaptureTarget {
+    window_id: u32,
+    tab_id: u32,
+    page_url: String,
+    page_title: String,
+}
+
+impl BrowserCaptureTarget {
+    fn from_request(req: &serde_json::Value) -> Option<Self> {
+        let target: Self = serde_json::from_value(req.get("target")?.clone()).ok()?;
+        (target.window_id > 0
+            && target.tab_id > 0
+            && !target.page_url.is_empty()
+            && target.page_url.len() <= 8192
+            && target.page_title.len() <= 4096)
+            .then_some(target)
+    }
+
+    fn excluded(
+        &self,
+        settings: &capture::ExclusionSettings,
+        document_title: Option<&str>,
+    ) -> bool {
+        [&self.page_title[..], &self.page_url[..]]
+            .into_iter()
+            .chain(document_title)
+            .any(|value| capture::user_excludes_title(settings, value))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingExtensionCapture {
+    id: String,
+    hwnd: isize,
+    pid: u32,
+    title: String,
+    session_id: u64,
+    database_generation: u64,
+    requested_at: Instant,
+    target: Option<BrowserCaptureTarget>,
+}
+
+impl PendingExtensionCapture {
+    fn is_request(&self, req: &serde_json::Value) -> bool {
+        req["capture_id"].as_str() == Some(self.id.as_str())
+            && self.requested_at.elapsed() < EXTENSION_CAPTURE_LIFETIME
+    }
+
+    fn matches_window(&self, window: &ActiveWindowInfo) -> bool {
+        self.hwnd == window.hwnd_raw && self.pid == window.pid && self.title == window.title
+    }
+}
+
+impl NmhSession {
+    fn take_bound_capture(
+        &mut self,
+        req: &serde_json::Value,
+        target: &BrowserCaptureTarget,
+    ) -> Option<PendingExtensionCapture> {
+        if self.pending_capture.as_ref().is_some_and(|pending| {
+            pending.is_request(req) && pending.target.as_ref() == Some(target)
+        }) {
+            self.pending_capture.take()
+        } else {
+            None
+        }
+    }
 }
 
 static NMH_SESSIONS: once_cell::sync::Lazy<std::sync::Mutex<Vec<NmhSession>>> =
@@ -589,9 +726,19 @@ static NMH_SESSIONS: once_cell::sync::Lazy<std::sync::Mutex<Vec<NmhSession>>> =
 
 /// Insert or replace a session, keyed by nmh_pid (an NMH re-registering —
 /// e.g. after an app restart rotated the token — replaces its old entry).
-fn upsert_session(sessions: &mut Vec<NmhSession>, session: NmhSession) {
-    sessions.retain(|s| s.nmh_pid != session.nmh_pid);
-    sessions.push(session);
+fn upsert_session(sessions: &mut Vec<NmhSession>, mut session: NmhSession) {
+    if let Some(previous) = sessions.iter_mut().find(|s| s.nmh_pid == session.nmh_pid) {
+        if previous.nmh_peer == session.nmh_peer
+            && previous.cmd_pipe_name == session.cmd_pipe_name
+            && previous.browser_pid == session.browser_pid
+            && previous.browser_created_at == session.browser_created_at
+        {
+            session.pending_capture = previous.pending_capture.take();
+        }
+        *previous = session;
+    } else {
+        sessions.push(session);
+    }
 }
 
 /// Pick the session serving a foreground window: exact browser-PID match
@@ -692,10 +839,33 @@ pub fn has_nmh_session_for_exe(process_name: &str) -> bool {
 /// browser is suspended with a full Native Messaging pipe) cannot stall the
 /// capture loop. On failure the session is dropped from the table (dead pipe)
 /// so the capture loop falls back to normal screen capture immediately.
-pub async fn request_extension_capture_session(session: &NmhSession) -> Result<(), String> {
+pub async fn request_extension_capture_session(
+    session: &NmhSession,
+    window: &ActiveWindowInfo,
+    session_id: u64,
+    database_generation: u64,
+) -> Result<(), String> {
     const CMD_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     let pipe_name = session.cmd_pipe_name.clone();
+    let capture_id = hex::encode(rand::random::<[u8; 16]>());
+    {
+        let mut sessions = NMH_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let live = sessions
+            .iter_mut()
+            .find(|live| live.nmh_peer == session.nmh_peer && live.cmd_pipe_name == pipe_name)
+            .ok_or("Browser capture session ended")?;
+        live.pending_capture = Some(PendingExtensionCapture {
+            id: capture_id.clone(),
+            hwnd: window.hwnd_raw,
+            pid: window.pid,
+            title: window.title.clone(),
+            session_id,
+            database_generation,
+            requested_at: Instant::now(),
+            target: None,
+        });
+    }
 
     tracing::debug!(
         "request_extension_capture: browser={} pid={} pipe={}",
@@ -718,6 +888,7 @@ pub async fn request_extension_capture_session(session: &NmhSession) -> Result<(
         )?;
         let request = serde_json::json!({
             "command": "request_capture", "ipc_protocol_version": IPC_PROTOCOL_VERSION,
+            "capture_id": capture_id,
         });
         let data = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         write_ipc_frame(&mut pipe, &data).await?;
@@ -839,6 +1010,7 @@ mod tests {
                 image: PathBuf::new(),
             },
             browser_created_at: 1,
+            pending_capture: None,
         }
     }
 
@@ -849,6 +1021,81 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].browser_pid, 200);
         assert_eq!(sessions[0].last_seen_ms, 2000);
+    }
+
+    #[test]
+    fn browser_capture_ticket_requires_the_bound_page_and_is_consumed_once() {
+        let mut session = make_session(100, 1, 1000);
+        let target = BrowserCaptureTarget {
+            window_id: 6,
+            tab_id: 12,
+            page_url: "https://example.com/private".into(),
+            page_title: "Example".into(),
+        };
+        let req = serde_json::json!({"capture_id":"request"});
+        session.pending_capture = Some(PendingExtensionCapture {
+            id: "request".into(),
+            hwnd: 7,
+            pid: 100,
+            title: "Example - Browser".into(),
+            session_id: 2,
+            database_generation: 1,
+            requested_at: Instant::now(),
+            target: None,
+        });
+        assert!(session.take_bound_capture(&req, &target).is_none());
+        session.pending_capture.as_mut().unwrap().target = Some(target.clone());
+        for changed in [
+            BrowserCaptureTarget {
+                tab_id: 13,
+                ..target.clone()
+            },
+            BrowserCaptureTarget {
+                window_id: 7,
+                ..target.clone()
+            },
+            BrowserCaptureTarget {
+                page_url: "https://example.com/other".into(),
+                ..target.clone()
+            },
+        ] {
+            assert!(session.take_bound_capture(&req, &changed).is_none());
+        }
+        assert!(session.take_bound_capture(&req, &target).is_some());
+        assert!(session.take_bound_capture(&req, &target).is_none());
+    }
+
+    #[test]
+    fn browser_capture_applies_the_latest_rules_to_the_actual_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let capture = CaptureState::new();
+        let target = BrowserCaptureTarget {
+            window_id: 1,
+            tab_id: 2,
+            page_url: "https://example.com/private".into(),
+            page_title: "Example".into(),
+        };
+        capture
+            .ensure_exclusion_settings_loaded(directory.path())
+            .unwrap();
+        assert_eq!(
+            capture
+                .with_capture_filters(directory.path(), |settings| target.excluded(settings, None)),
+            Some(false)
+        );
+        capture
+            .update_exclusion_settings(
+                directory.path(),
+                None,
+                Some(vec!["example.com/private".into()]),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            capture
+                .with_capture_filters(directory.path(), |settings| target.excluded(settings, None)),
+            Some(true)
+        );
     }
 
     #[test]
