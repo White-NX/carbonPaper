@@ -108,6 +108,7 @@ pub(super) struct RunContext {
     pub day: String,
     pub revision: i64,
     pub privacy: String,
+    privacy_revision: u64,
     pub cancel: Arc<Cancellation>,
     pub automatic: bool,
     pub protected: Option<Arc<ProtectedRun>>,
@@ -283,6 +284,14 @@ impl RunContext {
     /// because the foreground application changed while it was streaming.
     pub(super) fn check_before_request(&self) -> Result<(), String> {
         self.check()?;
+        if self
+            .app
+            .state::<Arc<SensitiveFilterState>>()
+            .require_dictionaries()?
+            != self.privacy_revision
+        {
+            return Err("RECAP_SOURCE_CHANGED".into());
+        }
         check_background_gate(
             self.automatic,
             &self.app.state::<Arc<crate::idle::IdleState>>(),
@@ -1661,6 +1670,9 @@ async fn generate_inner(
     if !remote_consent && !is_local_url(&provider.base_url) {
         return Err("AI_REMOTE_CONSENT_REQUIRED".into());
     }
+    let privacy_revision = app
+        .state::<Arc<SensitiveFilterState>>()
+        .require_dictionaries()?;
     let privacy = privacy_fingerprint(&app)?;
     let (start, end) = day_bounds(&date)?;
     let (revision, _, _) = storage.recap_day_revision(&date, start, end, &privacy)?;
@@ -1676,6 +1688,7 @@ async fn generate_inner(
         day: date.clone(),
         revision,
         privacy: privacy.as_str().to_owned(),
+        privacy_revision,
         cancel,
         automatic,
         protected,

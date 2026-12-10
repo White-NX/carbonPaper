@@ -42,6 +42,7 @@ export function useAiEmbeddingController({ t }) {
     localStorage.getItem('mcpEnabled') === 'true' ? 'pending_auth' : 'disabled'
   ));
   const [statusError, setStatusError] = useState('');
+  const [privacyFilterAvailable, setPrivacyFilterAvailable] = useState(null);
   const hasCachedState = localStorage.getItem('mcpEnabled') !== null;
   const [loading, setLoading] = useState(!hasCachedState);
   const [actionLoading, setActionLoading] = useState(false);
@@ -124,6 +125,7 @@ export function useAiEmbeddingController({ t }) {
       setRunning(Boolean(status.running && status.port_consistent !== false));
       setServiceState(status.state || (status.enabled ? (status.running ? 'running' : 'pending_auth') : 'disabled'));
       setStatusError(status.error || '');
+      setPrivacyFilterAvailable(status.privacy_filter_available);
       setPrivacyAcknowledged(Boolean(status.privacy_acknowledged));
       if (status.skill) {
         setAgentSkill((current) => ({ ...current, ...status.skill }));
@@ -153,6 +155,10 @@ export function useAiEmbeddingController({ t }) {
   }, [loadStatus, active]);
 
   useTauriEventListener('mcp-status-changed', () => {
+    invalidateSmokeTestReport();
+    loadStatus();
+  }, [invalidateSmokeTestReport, loadStatus], active);
+  useTauriEventListener('mcp-privacy-filter-changed', () => {
     invalidateSmokeTestReport();
     loadStatus();
   }, [invalidateSmokeTestReport, loadStatus], active);
@@ -202,6 +208,22 @@ export function useAiEmbeddingController({ t }) {
       if (ownsOperation) finishMcpOperation(operation);
     }
   }, [beginMcpOperation, finishMcpOperation, invalidateSmokeTestReport, loadStatus, mode]);
+
+  const handleRetryPrivacyDictionaries = async () => {
+    const operation = beginMcpOperation('retry-dictionaries');
+    if (!operation) return;
+    setActionLoading(true);
+    setError('');
+    try {
+      await withAuth(() => invoke('mcp_retry_privacy_dictionaries'), { autoPrompt: true });
+    } catch (e) {
+      if (!String(e).startsWith('PRIVACY_FILTER_UNAVAILABLE')) setError(String(e));
+    } finally {
+      await loadStatus();
+      setActionLoading(false);
+      finishMcpOperation(operation);
+    }
+  };
 
   const handleToggle = async () => {
     if (!enabled) {
@@ -437,6 +459,8 @@ export function useAiEmbeddingController({ t }) {
     actionLoading,
     restoreLoading,
     error,
+    privacyFilterAvailable,
+    handleRetryPrivacyDictionaries,
     showPrivacyDialog,
     setShowPrivacyDialog,
     confirmText,

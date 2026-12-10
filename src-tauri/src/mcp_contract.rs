@@ -483,7 +483,7 @@ pub fn contract_document() -> Value {
         "error_contract": {
             "shape": {"error": {"code": "STABLE_ERROR_CODE", "message": "Description"}},
             "mcp": "Tool failures are tools/call results with isError=true; malformed JSON-RPC requests remain protocol errors.",
-            "codes": ["INVALID_ARGUMENT", "TOOL_NOT_FOUND", "SNAPSHOT_NOT_FOUND", "PRIVACY_REJECTED", "AUTH_REQUIRED", "MAINTENANCE_IN_PROGRESS", "TOOL_FAILED"],
+            "codes": ["INVALID_ARGUMENT", "TOOL_NOT_FOUND", "SNAPSHOT_NOT_FOUND", "PRIVACY_REJECTED", "PRIVACY_FILTER_UNAVAILABLE", "AUTH_REQUIRED", "MAINTENANCE_IN_PROGRESS", "TOOL_FAILED"],
             "domain_errors": "Existing RECAP_* and other domain error codes are preserved."
         },
         "skill": {

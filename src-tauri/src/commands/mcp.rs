@@ -12,7 +12,7 @@ use crate::mcp_token;
 use crate::sensitive_filter::{self, SensitiveFilterState};
 use crate::storage::StorageState;
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 #[cfg(windows)]
 struct GlobalMemGuard {
@@ -356,6 +356,7 @@ pub async fn mcp_get_status(
         "running": running,
         "state": state,
         "error": status_error,
+        "privacy_filter_available": app.state::<Arc<SensitiveFilterState>>().require_dictionaries().is_ok(),
         "privacy_acknowledged": privacy_acknowledged
         ,"server_version": env!("CARGO_PKG_VERSION")
         ,"skill": {
@@ -618,6 +619,7 @@ pub async fn mcp_get_sensitive_filter_config(
 /// Frontend: `components/settings/agent-access/useSensitiveFilterSettings.js`.
 #[tauri::command]
 pub async fn mcp_set_sensitive_filter_config(
+    app: tauri::AppHandle,
     credential_state: tauri::State<'_, Arc<CredentialManagerState>>,
     filter_state: tauri::State<'_, Arc<SensitiveFilterState>>,
     storage_state: tauri::State<'_, Arc<StorageState>>,
@@ -633,7 +635,25 @@ pub async fn mcp_set_sensitive_filter_config(
     policy_as_object_mut(&mut policy)?.insert("sensitive_filter".into(), config_value);
     storage_state.save_policy(&policy)?;
     filter_state.update_config(config);
+    let _ = app.emit("mcp-privacy-filter-changed", ());
     Ok(())
+}
+
+/// Reloads bundled privacy dictionaries after an authenticated retry from settings.
+#[tauri::command]
+pub async fn mcp_retry_privacy_dictionaries(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    credential_state: tauri::State<'_, Arc<CredentialManagerState>>,
+) -> Result<(), String> {
+    super::check_main_window(&window)?;
+    super::check_auth_required(&credential_state)?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        crate::storage_startup::reload_privacy_dictionaries(&app)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    result
 }
 
 fn require_interactive_credentials(

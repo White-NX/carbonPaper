@@ -131,6 +131,7 @@ const COMMAND_TIERS = {
   'commands::mcp::mcp_copy_token_to_clipboard': 'session_required',
   'commands::mcp::mcp_get_sensitive_filter_config': 'session_required',
   'commands::mcp::mcp_set_sensitive_filter_config': 'session_required',
+  'commands::mcp::mcp_retry_privacy_dictionaries': 'session_required',
   'commands::utility::get_advanced_config': 'public',
   'commands::utility::set_advanced_config': 'session_required',
   'monitor::enumerate_gpus': 'public',

@@ -174,6 +174,19 @@ fn run(app: &tauri::AppHandle, state: &StorageStartupState) -> Result<(), String
 
 // All database-dependent startup work is admitted after migration and key
 // publication. This runs once even when a window closes or unlock joins startup.
+pub(crate) fn reload_privacy_dictionaries(app: &tauri::AppHandle) -> Result<(), String> {
+    let filters = app.state::<Arc<crate::sensitive_filter::SensitiveFilterState>>();
+    match app.path().resource_dir() {
+        Ok(directory) => {
+            if let Err(error) = filters.load_dicts(&directory) {
+                tracing::error!("Cannot load privacy dictionaries: {error}");
+            }
+        }
+        Err(error) => tracing::error!("Cannot locate privacy dictionaries: {error}"),
+    }
+    filters.require_dictionaries().map(|_| ())
+}
+
 fn start_storage_services(app: &tauri::AppHandle, storage: &Arc<StorageState>) {
     storage.start_storage_compaction(app.clone());
     crate::ai::recap::start_scheduler(app.clone());
@@ -241,11 +254,6 @@ fn start_storage_services(app: &tauri::AppHandle, storage: &Arc<StorageState>) {
         },
     );
     let filters = app.state::<Arc<crate::sensitive_filter::SensitiveFilterState>>();
-    if let Ok(directory) = app.path().resource_dir() {
-        if let Err(error) = filters.load_dicts(&directory) {
-            tracing::error!("Cannot load privacy dictionaries: {error}");
-        }
-    }
     if let Ok(policy) = storage.load_policy() {
         if let Some(config) = policy.get("sensitive_filter") {
             if let Ok(config) = serde_json::from_value::<
@@ -256,6 +264,7 @@ fn start_storage_services(app: &tauri::AppHandle, storage: &Arc<StorageState>) {
             }
         }
     }
+    let _ = reload_privacy_dictionaries(app);
     app.state::<Arc<crate::background_scheduler::BackgroundSchedulerState>>()
         .start(app.clone());
     if crate::registry_config::get_bool("game_mode_enabled").unwrap_or(false) {

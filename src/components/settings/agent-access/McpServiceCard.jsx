@@ -16,6 +16,8 @@ export default function McpServiceCard({
   mode,
   restoreLoading,
   error,
+  privacyFilterAvailable,
+  onRetryPrivacyDictionaries,
   tokenCopied,
   agentPromptCopied,
   diagnosticsCopied,
@@ -50,6 +52,12 @@ export default function McpServiceCard({
       </SettingsRow>
 
       {error && <Banner tone="error">{error}</Banner>}
+      {privacyFilterAvailable === false && (
+        <Banner tone="error" action={<SettingsButton icon={RefreshCw} disabled={mcpOperationLoading}
+          onClick={onRetryPrivacyDictionaries}>{t('settings.ai_embedding.content_filter.retry')}</SettingsButton>}>
+          {t('settings.ai_embedding.content_filter.unavailable')}
+        </Banner>
+      )}
 
       {enabled && mode === 'interactive' && (
         <>

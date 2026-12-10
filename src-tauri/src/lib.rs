@@ -1143,6 +1143,7 @@ pub fn run() {
             commands::mcp::mcp_copy_token_to_clipboard,
             commands::mcp::mcp_get_sensitive_filter_config,
             commands::mcp::mcp_set_sensitive_filter_config,
+            commands::mcp::mcp_retry_privacy_dictionaries,
             // 高级配置命令
             commands::utility::get_advanced_config,
             settings_window::open_settings_window,

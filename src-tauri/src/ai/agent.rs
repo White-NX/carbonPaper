@@ -22,6 +22,7 @@ use super::provider::{
 };
 use super::tools::{self, SnapshotRef, ToolOutcome, ToolScope};
 use super::vision::{self, ImageBudget};
+use crate::sensitive_filter::SensitiveFilterState;
 use crate::storage::StorageState;
 
 #[derive(Debug, Clone, Copy)]
@@ -224,6 +225,10 @@ pub async fn run(
     sink: &mut (dyn FnMut(AgentEvent) + Send),
     cancel: &Cancellation,
 ) -> Result<AgentOutcome, ProviderError> {
+    let filter = app_handle.state::<Arc<SensitiveFilterState>>();
+    filter
+        .require_dictionaries()
+        .map_err(|_| ProviderError::PrivacyFilterUnavailable)?;
     let client = provider::http_client().map_err(ProviderError::Network)?;
     let mut specs = tools::specs(limits.tool_scope);
     let images_enabled = limits.tool_scope == ToolScope::ReadOnly
@@ -338,6 +343,9 @@ pub async fn run(
             .map(vision::image_reference)
             .collect();
 
+        filter
+            .require_dictionaries()
+            .map_err(|_| ProviderError::PrivacyFilterUnavailable)?;
         let response = complete_step(
             &client,
             provider_config,

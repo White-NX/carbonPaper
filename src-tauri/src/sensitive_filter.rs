@@ -12,7 +12,7 @@ use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 const DICT_KEY_MATERIAL: &[u8] = b"CarbonPaper-SensitiveDict-v1";
 
@@ -32,6 +32,8 @@ const DICT_FILES: &[(&str, &str)] = &[
     ("cat_04", "dict_04.dict.enc"),
     ("cat_05", "dict_05.dict.enc"),
 ];
+
+const DICTIONARIES_UNAVAILABLE: &str = "PRIVACY_FILTER_UNAVAILABLE: Privacy dictionaries could not be loaded. Retry in CarbonPaper's Agent Access settings.";
 
 /// Policy version of [`SensitiveFilterConfig`]. Version 2 replaced Presidio
 /// with [`crate::pii`]. Version 3 uses curated dictionaries and narrower domains.
@@ -199,93 +201,119 @@ impl Findings {
     }
 }
 
-/// Shared state for the sensitive data filter (config, word lists, Aho-Corasick automaton).
+type WordLists = HashMap<String, Vec<String>>;
+
+struct ActiveFilter {
+    config: SensitiveFilterConfig,
+    automaton: Result<Option<AhoCorasick>, ()>,
+    pii: PiiSettings,
+    revision: u64,
+}
+
+/// Publish the configuration, matcher and readiness together. Building the
+/// matcher holds only the update lock, so it does not stall running queries.
 pub struct SensitiveFilterState {
-    config: RwLock<SensitiveFilterConfig>,
-    /// Per-category word lists, populated once via load_dicts()
-    word_lists: Arc<RwLock<HashMap<String, Vec<String>>>>,
-    /// Active composite automaton (rebuilt when categories toggle)
-    active_automaton: RwLock<Option<AhoCorasick>>,
-    /// Derived from the configuration so each check avoids parsing names.
-    pii: RwLock<PiiSettings>,
+    word_lists: Mutex<Arc<WordLists>>,
+    active: RwLock<ActiveFilter>,
 }
 
 impl Default for SensitiveFilterState {
     fn default() -> Self {
-        let config = SensitiveFilterConfig::default();
-        let pii = config.pii_settings();
-        Self {
-            config: RwLock::new(config),
-            word_lists: Arc::default(),
-            active_automaton: RwLock::new(None),
-            pii: RwLock::new(pii),
-        }
+        Self::new(Arc::default(), SensitiveFilterConfig::default())
     }
 }
 
 impl SensitiveFilterState {
+    fn new(word_lists: Arc<WordLists>, config: SensitiveFilterConfig) -> Self {
+        let active = ActiveFilter::new(config, &word_lists, 0);
+        Self {
+            word_lists: Mutex::new(word_lists),
+            active: RwLock::new(active),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_words(words: &[&str]) -> Self {
-        let state = Self::default();
-        {
-            let mut word_lists = state.word_lists.write().unwrap();
-            word_lists.insert(
-                "cat_01".to_string(),
-                words.iter().map(|word| (*word).to_string()).collect(),
-            );
-        }
-        let config = state.get_config();
-        state.rebuild_automaton(&config);
-        state
+        let mut word_lists: WordLists = CATEGORY_IDS
+            .iter()
+            .map(|id| (id.to_string(), Vec::new()))
+            .collect();
+        word_lists.insert(
+            "cat_01".into(),
+            words.iter().map(|word| (*word).to_string()).collect(),
+        );
+        Self::new(Arc::new(word_lists), SensitiveFilterConfig::default())
     }
 
     /// Load the same encrypted dictionaries in the desktop and isolated reader.
     pub fn load_dicts(&self, resource_dir: &std::path::Path) -> Result<(), String> {
         let key: [u8; 32] = Sha256::digest(DICT_KEY_MATERIAL).into();
-        let mut wl = self.word_lists.write().unwrap();
-
+        let mut word_lists = self.word_lists.lock().unwrap();
+        let mut loaded = WordLists::new();
+        let mut errors = Vec::new();
         for &(cat_id, dict_file) in DICT_FILES {
-            let filename = format!("compliance_process/dicts/{}", dict_file);
-
-            let resource_path = resource_dir.join(&filename);
-            let encrypted = std::fs::read(&resource_path)
-                .map_err(|e| format!("Cannot load privacy dictionary: {e}"))?;
-
-            match decrypt_dict(&key, &encrypted) {
+            let resource_path = resource_dir
+                .join("compliance_process/dicts")
+                .join(dict_file);
+            let words = std::fs::read(resource_path)
+                .map_err(|error| error.to_string())
+                .and_then(|encrypted| decrypt_dict(&key, &encrypted))
+                .and_then(|words| {
+                    if words
+                        .iter()
+                        .any(|word| word.chars().nth(MIN_WORD_CHARS - 1).is_some())
+                    {
+                        Ok(words)
+                    } else {
+                        Err("Dictionary contains no usable words".into())
+                    }
+                });
+            match words {
                 Ok(words) => {
                     tracing::info!("Loaded {} words for '{}'", words.len(), cat_id);
-                    wl.insert(cat_id.to_string(), words);
+                    loaded.insert(cat_id.to_string(), words);
                 }
-                Err(e) => {
-                    return Err(format!("Cannot decode privacy dictionary: {e}"));
-                }
+                Err(error) => errors.push(format!("{dict_file}: {error}")),
             }
         }
-        drop(wl);
+        self.publish(self.get_config(), &loaded);
+        *word_lists = Arc::new(loaded);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
 
-        // Build initial composite automaton from config
-        let config = self.config.read().unwrap().clone();
-        self.rebuild_automaton(&config);
+    /// Check before collecting outbound data, and capture the policy revision
+    /// so a request can discard data filtered during a concurrent reload.
+    pub fn require_dictionaries(&self) -> Result<u64, String> {
+        let active = self.active.read().unwrap();
+        if active.automaton.is_err() {
+            return Err(DICTIONARIES_UNAVAILABLE.into());
+        }
+        Ok(active.revision)
+    }
+
+    #[allow(dead_code)] // The isolated reader holds a fixed filter for each revision.
+    pub(crate) fn require_revision(&self, revision: u64) -> Result<(), String> {
+        if self.require_dictionaries()? != revision {
+            return Err("PRIVACY_REJECTED: Privacy settings changed. Retry the request.".into());
+        }
         Ok(())
     }
 
     /// Check if the filter is enabled.
     pub fn is_enabled(&self) -> bool {
-        self.config.read().unwrap().enabled
+        self.active.read().unwrap().config.enabled
     }
 
     /// Check if text contains any flagged words from enabled categories.
     pub fn contains_sensitive(&self, text: &str) -> bool {
-        if !self.is_enabled() {
-            return false;
-        }
-
-        let guard = self.active_automaton.read().unwrap();
-        match &*guard {
-            // ascii_case_insensitive is set on the automaton, no need to lowercase
-            Some(automaton) => automaton.is_match(text),
-            None => false,
-        }
+        // Outbound callers check readiness before scanning. Local scans can
+        // continue when a dictionary is unavailable.
+        let active = self.active.read().unwrap();
+        matches!(&active.automaton, Ok(Some(automaton)) if automaton.is_match(text))
     }
 
     /// Check if a record (window title + OCR texts) is flagged.
@@ -311,14 +339,14 @@ impl SensitiveFilterState {
 
     /// Get the current filter mode.
     pub fn mode(&self) -> FilterMode {
-        FilterMode::parse(&self.config.read().unwrap().mode)
+        FilterMode::parse(&self.active.read().unwrap().config.mode)
     }
 
     /// Checks one text field against the dictionary and the personal
     /// information rules. `context` carries labels from neighbouring OCR
     /// blocks; see [`pii::block_contexts`].
     pub fn inspect(&self, text: &str, context: pii::Context) -> Findings {
-        let settings = *self.pii.read().unwrap();
+        let settings = self.active.read().unwrap().pii;
         Findings {
             sensitive_word: self.contains_sensitive(text),
             pii: pii::detect(text, settings, context),
@@ -326,7 +354,7 @@ impl SensitiveFilterState {
     }
 
     pub(crate) fn filters_bank_cards(&self) -> bool {
-        self.pii.read().unwrap().wants(PiiKind::BankCard)
+        self.active.read().unwrap().pii.wants(PiiKind::BankCard)
     }
 
     /// A block already matched as part of a card number spanning several boxes.
@@ -345,7 +373,7 @@ impl SensitiveFilterState {
         &self,
         blocks: &[(&str, Option<pii::Bounds>)],
     ) -> Vec<Findings> {
-        let settings = *self.pii.read().unwrap();
+        let settings = self.active.read().unwrap().pii;
         let split_cards = settings
             .wants(PiiKind::BankCard)
             .then(|| pii::split_bank_card_blocks(blocks));
@@ -387,14 +415,9 @@ impl SensitiveFilterState {
     /// (one █ per matched character).  Returns the original text if the
     /// filter is disabled or no matches are found.
     pub fn mask_sensitive(&self, text: &str) -> String {
-        if !self.is_enabled() {
+        let active = self.active.read().unwrap();
+        let Ok(Some(automaton)) = &active.automaton else {
             return text.to_string();
-        }
-
-        let guard = self.active_automaton.read().unwrap();
-        let automaton = match &*guard {
-            Some(ac) => ac,
-            None => return text.to_string(),
         };
 
         // ascii_case_insensitive is set on the automaton – match directly on
@@ -427,87 +450,72 @@ impl SensitiveFilterState {
 
     /// Update the configuration and rebuild the composite automaton.
     pub fn update_config(&self, config: SensitiveFilterConfig) {
-        self.rebuild_automaton(&config);
-        *self.pii.write().unwrap() = config.pii_settings();
-        let mut guard = self.config.write().unwrap();
-        *guard = config;
+        let word_lists = self.word_lists.lock().unwrap();
+        if self.active.read().unwrap().config != config {
+            self.publish(config, &word_lists);
+        }
     }
 
     /// Get the current configuration.
     pub fn get_config(&self) -> SensitiveFilterConfig {
-        self.config.read().unwrap().clone()
+        self.active.read().unwrap().config.clone()
     }
 
     /// Give an unattended request its own policy while sharing loaded dictionaries.
     #[allow(dead_code)] // Used by the isolated Reader.
     pub fn with_config(&self, config: SensitiveFilterConfig) -> Self {
-        let pii = config.pii_settings();
-        let state = Self {
-            config: RwLock::new(config),
-            word_lists: self.word_lists.clone(),
-            active_automaton: RwLock::new(None),
-            pii: RwLock::new(pii),
-        };
-        state.rebuild_automaton(&state.config.read().unwrap());
-        state
+        let word_lists = self.word_lists.lock().unwrap().clone();
+        Self::new(word_lists, config)
+    }
+
+    fn publish(&self, config: SensitiveFilterConfig, word_lists: &WordLists) {
+        let revision = self.active.read().unwrap().revision + 1;
+        let active = ActiveFilter::new(config, word_lists, revision);
+        *self.active.write().unwrap() = active;
+    }
+}
+
+impl ActiveFilter {
+    fn new(config: SensitiveFilterConfig, word_lists: &WordLists, revision: u64) -> Self {
+        Self {
+            automaton: Self::build_automaton(&config, word_lists),
+            pii: config.pii_settings(),
+            config,
+            revision,
+        }
     }
 
     /// Rebuild the composite Aho-Corasick automaton from enabled categories.
-    fn rebuild_automaton(&self, config: &SensitiveFilterConfig) {
+    fn build_automaton(
+        config: &SensitiveFilterConfig,
+        word_lists: &WordLists,
+    ) -> Result<Option<AhoCorasick>, ()> {
         if !config.enabled {
-            let mut guard = self.active_automaton.write().unwrap();
-            *guard = None;
-            return;
+            return Ok(None);
         }
 
-        let wl = self.word_lists.read().unwrap();
-        let mut all_words: Vec<String> = Vec::new();
-        let mut skipped: usize = 0;
-        for (cat_id, words) in wl.iter() {
+        let mut all_words = Vec::new();
+        for &cat_id in CATEGORY_IDS {
             if config.categories.get(cat_id).copied().unwrap_or(true) {
-                for w in words {
-                    if w.chars().count() >= MIN_WORD_CHARS {
-                        all_words.push(w.clone());
-                    } else {
-                        skipped += 1;
-                    }
-                }
+                let words = word_lists.get(cat_id).ok_or(())?;
+                all_words.extend(
+                    words
+                        .iter()
+                        .filter(|word| word.chars().nth(MIN_WORD_CHARS - 1).is_some()),
+                );
             }
         }
-        drop(wl);
 
-        if skipped > 0 {
-            tracing::info!(
-                "Skipped {} words shorter than {} chars",
-                skipped,
-                MIN_WORD_CHARS
-            );
-        }
-
-        // Deduplicate
         all_words.sort_unstable();
         all_words.dedup();
-
-        let automaton = if all_words.is_empty() {
-            None
-        } else {
-            match AhoCorasick::builder()
-                .ascii_case_insensitive(true)
-                .build(&all_words)
-            {
-                Ok(ac) => {
-                    tracing::info!("Built automaton with {} patterns", all_words.len());
-                    Some(ac)
-                }
-                Err(e) => {
-                    tracing::error!("Failed to build automaton: {}", e);
-                    None
-                }
-            }
-        };
-
-        let mut guard = self.active_automaton.write().unwrap();
-        *guard = automaton;
+        if all_words.is_empty() {
+            return Ok(None);
+        }
+        AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(all_words)
+            .map(Some)
+            .map_err(|error| tracing::error!("Failed to build privacy matcher: {error}"))
     }
 }
 
@@ -647,22 +655,20 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.dictionary-cleaning.local");
         let key: [u8; 32] = Sha256::digest(DICT_KEY_MATERIAL).into();
         let load = |name: &str| {
-            let state = SensitiveFilterState::default();
-            {
-                let mut lists = state.word_lists.write().unwrap();
-                for (category, file) in DICT_FILES {
-                    let data = std::fs::read(private.join(name).join(file))
-                        .expect("Cannot read local encrypted replay dictionary");
-                    lists.insert(
-                        category.to_string(),
-                        decrypt_dict(&key, &data).expect("Cannot decode local replay dictionary"),
-                    );
-                }
+            let mut lists = WordLists::new();
+            for (category, file) in DICT_FILES {
+                let data = std::fs::read(private.join(name).join(file))
+                    .expect("Cannot read local encrypted replay dictionary");
+                lists.insert(
+                    category.to_string(),
+                    decrypt_dict(&key, &data).expect("Cannot decode local replay dictionary"),
+                );
             }
-            let mut config = state.get_config();
-            config.pii_enabled = false;
-            state.update_config(config);
-            state
+            let config = SensitiveFilterConfig {
+                pii_enabled: false,
+                ..Default::default()
+            };
+            SensitiveFilterState::new(Arc::new(lists), config)
         };
         let old = load("backup");
         let new = load("candidate");
@@ -808,18 +814,51 @@ mod tests {
 
     /// Helper: create a SensitiveFilterState with given words in a single category.
     fn make_state_with_words(words: Vec<&str>) -> SensitiveFilterState {
-        let state = SensitiveFilterState::default();
-        {
-            let mut wl = state.word_lists.write().unwrap();
-            wl.insert(
-                "cat_01".to_string(),
-                words.into_iter().map(|w| w.to_string()).collect(),
+        SensitiveFilterState::with_test_words(&words)
+    }
+
+    #[test]
+    fn missing_enabled_dictionary_pauses_reads_until_reloaded() {
+        let resource = tempfile::tempdir().unwrap();
+        let directory = resource.path().join("compliance_process/dicts");
+        std::fs::create_dir_all(&directory).unwrap();
+        let key: [u8; 32] = Sha256::digest(DICT_KEY_MATERIAL).into();
+        let write_dictionary = |(index, &(_, file)): (usize, &(&str, &str))| {
+            let nonce = [index as u8; 12];
+            let mut bytes = nonce.to_vec();
+            bytes.extend(
+                Aes256Gcm::new_from_slice(&key)
+                    .unwrap()
+                    .encrypt(Nonce::from_slice(&nonce), b"fixture word".as_slice())
+                    .unwrap(),
             );
-        }
-        // Rebuild automaton with default config (all categories enabled)
-        let config = state.get_config();
-        state.rebuild_automaton(&config);
-        state
+            std::fs::write(directory.join(file), bytes).unwrap();
+        };
+        DICT_FILES
+            .iter()
+            .enumerate()
+            .skip(1)
+            .for_each(write_dictionary);
+
+        let state = SensitiveFilterState::default();
+        assert!(state.load_dicts(resource.path()).is_err());
+        assert_eq!(
+            state.require_dictionaries(),
+            Err(DICTIONARIES_UNAVAILABLE.into())
+        );
+
+        let mut config = state.get_config();
+        config.categories.insert("cat_01".into(), false);
+        state.update_config(config.clone());
+        let revision = state.require_dictionaries().unwrap();
+        assert!(state.contains_sensitive("fixture word"));
+
+        write_dictionary((0, &DICT_FILES[0]));
+        state.load_dicts(resource.path()).unwrap();
+        assert!(state.require_revision(revision).is_err());
+        config.categories.insert("cat_01".into(), true);
+        state.update_config(config);
+        assert!(state.require_dictionaries().is_ok());
     }
 
     #[test]

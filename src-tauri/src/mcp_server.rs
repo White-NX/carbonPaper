@@ -406,9 +406,18 @@ pub async fn call_tool(
         return Err(crate::maintenance::MAINTENANCE_IN_PROGRESS.into());
     }
     mcp_contract::validate_arguments(tool_name, &args)?;
+    let filter = app_handle.state::<Arc<SensitiveFilterState>>();
+    let privacy_revision = if mcp_contract::is_write_tool(tool_name) {
+        None
+    } else {
+        Some(filter.require_dictionaries()?)
+    };
     let mut result = dispatch_mcp_tool(app_handle, tool_name, args).await?;
     if let Some(key) = page::list_key(&result) {
         result["returned_count"] = result[key].as_array().unwrap().len().into();
+    }
+    if let Some(revision) = privacy_revision {
+        filter.require_revision(revision)?;
     }
     Ok(result)
 }

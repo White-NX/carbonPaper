@@ -173,6 +173,7 @@ pub enum ProviderError {
     Cancelled,
     ContextLimit,
     ImagesDisabled,
+    PrivacyFilterUnavailable,
     InvalidResponse(String),
 }
 
@@ -189,6 +190,7 @@ impl ProviderError {
             Self::Cancelled => "AI_CANCELLED",
             Self::ContextLimit => "AI_CONTEXT_LIMIT",
             Self::ImagesDisabled => "AI_IMAGES_DISABLED",
+            Self::PrivacyFilterUnavailable => "PRIVACY_FILTER_UNAVAILABLE",
             Self::InvalidResponse(_) => "AI_INVALID_RESPONSE",
         }
     }

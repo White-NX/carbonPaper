@@ -351,6 +351,8 @@ pub async fn execute(
 ) -> ToolOutcome {
     let work = async {
         check_permission(app, provider)?;
+        let filter = app.state::<Arc<SensitiveFilterState>>();
+        let privacy_revision = filter.require_dictionaries()?;
         let binding = cache_binding(app, provider);
         let input: ReadInput = serde_json::from_str(&call.arguments)
             .map_err(|_| "INVALID_ARGUMENT: Invalid screenshot image arguments.".to_string())?;
@@ -364,11 +366,12 @@ pub async fn execute(
         }
         budget.reserve_read()?;
         let storage = app.state::<Arc<StorageState>>().inner().clone();
-        let filter = app.state::<Arc<SensitiveFilterState>>().inner().clone();
-        let prepared = tokio::task::spawn_blocking(move || prepare(&storage, &filter, input, binding))
+        let worker_filter = filter.inner().clone();
+        let prepared = tokio::task::spawn_blocking(move || prepare(&storage, &worker_filter, input, binding))
             .await
             .map_err(|_| "IMAGE_READ_FAILED: Image preparation failed.".to_string())??;
         check_permission(app, provider)?;
+        filter.require_revision(privacy_revision)?;
         if cache_binding(app, provider) != binding {
             return Err("PRIVACY_REJECTED: Settings or the dataset changed while preparing the image. Retry the read.".into());
         }

@@ -46,7 +46,7 @@ export function resolveRecapNavigation(day, navigation) {
 }
 
 export function recapErrorKey(error) {
-  const code = String(error?.message ?? error ?? '').match(/\b(RECAP_[A-Z_]+|AI_[A-Z_]+|AUTH_REQUIRED|MAINTENANCE_IN_PROGRESS)/)?.[1];
+  const code = String(error?.message ?? error ?? '').match(/\b(RECAP_[A-Z_]+|AI_[A-Z_]+|AUTH_REQUIRED|MAINTENANCE_IN_PROGRESS|PRIVACY_FILTER_UNAVAILABLE)/)?.[1];
   return `recap.errors.${code || 'unknown'}`;
 }
 

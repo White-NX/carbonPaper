@@ -379,6 +379,7 @@
       "MAINTENANCE_IN_PROGRESS": "维护完成后可继续整理。",
       "RECAP_DISABLED": "请先启用每日回顾。",
       "RECAP_INVALID_SETTINGS": "请检查模型配置和用量上限。",
+      "PRIVACY_FILTER_UNAVAILABLE": "隐私词典加载失败，请在代理访问设置中重试。",
       "RECAP_INVALID_DATE": "请选择有效日期。",
       "RECAP_BUDGET_EXHAUSTED": "已达到今日或本次用量上限。已有回顾仍可查看。",
       "RECAP_DAILY_INPUT_EXHAUSTED": "今日输入额度不足。可在高级设置中提高每日输入上限，或等待明天，程序将恢复尝试。",
@@ -1286,6 +1287,8 @@
         }
       },
       "content_filter": {
+        "unavailable": "隐私词典加载失败，依赖词典过滤的数据共享已暂停。如果重试仍失败，请重新安装 CarbonPaper。",
+        "retry": "重新加载词典",
         "title": "内容过滤",
         "level_label": "关键词过滤",
         "levels": {
@@ -2587,6 +2590,7 @@
       "AI_INVALID_CONTEXT_BUDGET": "请输入 8,192 至 2,000,000 之间的整数。",
       "AI_CONTEXT_LIMIT": "本次请求超过上下文上限。请缩短问题，或在模型服务设置中调高上限。",
       "AI_IMAGES_DISABLED": "图片访问权限或模型设置已改变，请重新开始搜索。",
+      "PRIVACY_FILTER_UNAVAILABLE": "隐私词典加载失败，请在代理访问设置中重试。",
       "AI_METADATA_CACHE_FAILED": "模型信息已获取，但未能保存。请检查数据目录的访问权限。",
       "AI_PROVIDER_KEY_UNREADABLE": "无法读取已保存的 API 密钥，请重新填写。",
       "AI_NO_PROVIDER": "还没有配置模型服务。",
