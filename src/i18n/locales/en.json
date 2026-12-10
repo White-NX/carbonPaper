@@ -1366,6 +1366,8 @@
       "error_password_or_corrupt": "The password is incorrect or the backup file is damaged.",
       "error_legacy_device": "This older backup requires the original computer's Windows security credentials. Restore it there and export a new backup.",
       "error_unsupported_format": "This backup format is not supported. Try updating CarbonPaper.",
+      "error_insufficient_space": "There is not enough space on the restore drive. Free up space and try again.",
+      "error_metadata_too_large": "Backup metadata exceeds the supported size limit.",
       "error_export_target": "Choose a location outside your current data folder to save the backup.",
       "error_legacy_images": "Some older screenshots have no matching records. Please organize them before creating a backup.",
       "error_incomplete": "Images expected in this backup are missing. Choose another backup to complete the import.",

@@ -1370,6 +1370,20 @@ fn legacy_zip_requires_the_original_key_even_with_the_correct_password() {
     legacy_archive(&source, &archive, root.path());
     let other = storage(&root.path().join("other"));
     let _operation = other.backup.begin();
+    let staging_parent = root.path().join("wrong-password-staging");
+    let error = prepare_import(
+        &archive,
+        &staging_parent,
+        &other.credential_state,
+        &other.database_key().unwrap(),
+        "wrong-password",
+        &other.backup,
+        |_, _, _| {},
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error, "BACKUP_INCORRECT_PASSWORD_OR_CORRUPT");
+    assert!(!staging_parent.exists());
     assert!(prepare_import(
         &archive,
         root.path(),

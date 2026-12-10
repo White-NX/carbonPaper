@@ -340,7 +340,9 @@ fn encrypted_delete_backup_archive_round_trips_through_restore_transaction() {
     let extracted =
         extract_backup_archive(&archive_path, extraction_parent.path(), |_, _, _| {}).unwrap();
     assert!(!extracted.legacy);
-    let metadata: serde_json::Value = serde_json::from_slice(&extracted.metadata).unwrap();
+    let mut archive = open_backup_zip(File::open(&archive_path).unwrap()).unwrap();
+    let keys = read_legacy_backup_keys(&mut archive).unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&keys.metadata).unwrap();
     let extracted_salt = metadata["salt"].as_str().unwrap();
     let extracted_nonce = hex::decode(metadata["nonce"].as_str().unwrap()).unwrap();
     let mut extracted_derived_key = [0u8; 32];
@@ -355,7 +357,7 @@ fn encrypted_delete_backup_archive_round_trips_through_restore_transaction() {
         .unwrap()
         .decrypt(
             Nonce::from_slice(&extracted_nonce),
-            extracted.encrypted_master_key.as_slice(),
+            keys.encrypted_master_key.as_slice(),
         )
         .unwrap();
     assert_eq!(extracted_master_key, master_key);
@@ -465,7 +467,14 @@ fn legacy_zip_242_backup_preserves_non_ascii_payload_paths() {
 
     assert!(extracted.legacy);
     assert_eq!(extracted.manifest.journal_mode, "delete");
-    assert_eq!(extracted.encrypted_master_key, b"encrypted-key");
+    let mut archive = open_backup_zip(File::open(&zip_path).unwrap()).unwrap();
+    assert_eq!(
+        read_legacy_backup_keys(&mut archive)
+            .unwrap()
+            .encrypted_master_key
+            .as_slice(),
+        b"encrypted-key"
+    );
     assert_eq!(
         std::fs::read(extracted.path().join(DATABASE_FILE_NAME)).unwrap(),
         b"legacy-database"
@@ -474,6 +483,41 @@ fn legacy_zip_242_backup_preserves_non_ascii_payload_paths() {
         std::fs::read(extracted.path().join("screenshots/旧截图.enc")).unwrap(),
         b"encrypted-image"
     );
+}
+
+#[test]
+fn extraction_budget_counts_actual_bytes_across_files() {
+    let mut remaining = 6;
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    for output in [&mut first, &mut second] {
+        let mut writer = BackupBudgetWriter {
+            writer: output,
+            remaining: &mut remaining,
+            limit_error: INSUFFICIENT_RESTORE_SPACE,
+        };
+        io::copy(&mut b"abc".as_slice(), &mut writer).unwrap();
+    }
+    assert_eq!(remaining, 0);
+    let mut writer = BackupBudgetWriter {
+        writer: &mut second,
+        remaining: &mut remaining,
+        limit_error: INSUFFICIENT_RESTORE_SPACE,
+    };
+    let error = io::copy(&mut b"d".as_slice(), &mut writer).unwrap_err();
+    assert_eq!(error.to_string(), INSUFFICIENT_RESTORE_SPACE);
+    assert_eq!(first, b"abc");
+    assert_eq!(second, b"abc");
+}
+
+#[test]
+fn archive_metadata_has_its_own_size_limit() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("legacy.zip");
+    write_backup(&path, &[(DATABASE_FILE_NAME, b"legacy")], None);
+    let mut archive = open_backup_zip(File::open(&path).unwrap()).unwrap();
+    let error = read_archive_metadata(&mut archive, BACKUP_METADATA_FILE_NAME, 1).unwrap_err();
+    assert!(error.starts_with(METADATA_TOO_LARGE));
 }
 
 #[test]

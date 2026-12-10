@@ -6,8 +6,8 @@ use super::{
     backup_prefetch::ImagePrefetcher,
     connection,
     database_snapshot::{
-        self, BackupDatabaseFile, BackupManifest, ExtractedBackup, BACKUP_MANIFEST_FILE_NAME,
-        DATABASE_FILE_NAME,
+        self, BackupDatabaseFile, BackupManifest, ExtractedBackup, LegacyBackupKeys,
+        BACKUP_MANIFEST_FILE_NAME, DATABASE_FILE_NAME, INSUFFICIENT_RESTORE_SPACE,
     },
 };
 use crate::credential_manager::{CredentialManagerState, MASTER_KEY_FILE_NAME};
@@ -321,7 +321,7 @@ pub(crate) fn write_portable<F: FnMut(&str, u64, u64)>(
     archive
         .start_file(BACKUP_MANIFEST_FILE_NAME, compressed)
         .map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut archive, &manifest).map_err(|e| e.to_string())?;
+    database_snapshot::write_backup_manifest(&mut archive, &manifest)?;
     tracing::info!(
         phase = "files",
         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -370,14 +370,14 @@ pub(crate) struct PreparedBackup {
 }
 
 fn legacy_master_key(
-    extracted: &ExtractedBackup,
+    keys: &LegacyBackupKeys,
     password: &str,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     if password.is_empty() {
         return Err("BACKUP_PASSWORD_EMPTY".into());
     }
     let metadata: serde_json::Value =
-        serde_json::from_slice(&extracted.metadata).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&keys.metadata).map_err(|e| e.to_string())?;
     let salt = metadata["salt"]
         .as_str()
         .ok_or("Invalid legacy backup salt")?;
@@ -398,7 +398,10 @@ fn legacy_master_key(
     let master = Zeroizing::new(
         Aes256Gcm::new_from_slice(&*key)
             .unwrap()
-            .decrypt(Nonce::from_slice(&nonce), &*extracted.encrypted_master_key)
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                keys.encrypted_master_key.as_slice(),
+            )
             .map_err(|_| "BACKUP_INCORRECT_PASSWORD_OR_CORRUPT")?,
     );
     if master.len() != 32 {
@@ -423,33 +426,44 @@ pub(crate) fn prepare_import<F: FnMut(&str, u64, u64)>(
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let portable = &magic == backup_format::MAGIC;
     progress("verify", 0, 0);
-    let mut extracted = if portable {
+    let (mut extracted, legacy_master) = if portable {
         let reader =
             EncryptedReader::open(file, password, control.flag()).map_err(|e| e.to_string())?;
-        database_snapshot::extract_backup_reader(
-            reader,
+        let archive = database_snapshot::open_backup_zip(reader)?;
+        let extracted = database_snapshot::extract_backup_zip(
+            archive,
             temporary_parent,
             true,
             |done, total, _| progress("files", done as u64, total as u64),
-        )?
+        )?;
+        (extracted, None)
     } else if magic.starts_with(b"PK") {
-        database_snapshot::extract_backup_reader(
-            CancellableFile {
-                file,
-                cancelled: control.flag(),
-            },
+        let mut archive = database_snapshot::open_backup_zip(CancellableFile {
+            file,
+            cancelled: control.flag(),
+        })?;
+        let keys = database_snapshot::read_legacy_backup_keys(&mut archive)?;
+        let master = legacy_master_key(&keys, password)?;
+        control.check()?;
+        let extracted = database_snapshot::extract_backup_zip(
+            archive,
             temporary_parent,
             false,
             |done, total, _| progress("files", done as u64, total as u64),
-        )?
+        )?;
+        (extracted, Some(master))
     } else {
         return Err("BACKUP_UNSUPPORTED_FORMAT".into());
     };
-    let legacy_master = if portable {
-        None
-    } else {
-        Some(legacy_master_key(&extracted, password)?)
-    };
+    // Snapshot validation opens a disposable copy of the extracted database.
+    let validation_bytes = extracted
+        .manifest
+        .database_files
+        .iter()
+        .fold(0u64, |sum, file| sum.saturating_add(file.size));
+    if validation_bytes > database_snapshot::restore_available_bytes(extracted.path())? {
+        return Err(INSUFFICIENT_RESTORE_SPACE.into());
+    }
     let portable_keys = if portable {
         extracted
             .portable_keys

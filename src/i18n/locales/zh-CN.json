@@ -1366,6 +1366,8 @@
       "error_password_or_corrupt": "密码不正确，或备份文件已损坏。",
       "error_legacy_device": "此旧版备份需要原电脑的 Windows 安全凭据。请在原电脑恢复后重新导出备份。",
       "error_unsupported_format": "此备份格式不受支持。请尝试更新 CarbonPaper。",
+      "error_insufficient_space": "恢复目标磁盘空间不足，请释放空间后重试。",
+      "error_metadata_too_large": "备份元数据超出大小限制。",
       "error_export_target": "请选择当前数据文件夹以外的位置保存备份。",
       "error_legacy_images": "发现无法对应记录的旧截图。请先整理旧截图，再创建备份。",
       "error_incomplete": "备份中缺少应有的图片，无法完成导入。请选择其他备份。",
