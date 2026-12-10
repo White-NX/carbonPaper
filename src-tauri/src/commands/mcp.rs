@@ -34,26 +34,65 @@ impl Drop for GlobalMemGuard {
 }
 
 #[cfg(windows)]
+fn set_clipboard_format(format: u32, bytes: &[u8]) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    // SAFETY: the locked HGLOBAL has room for `bytes`. The guard keeps ownership
+    // until SetClipboardData succeeds and transfers the handle to Windows.
+    unsafe {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        let mut memory = GlobalMemGuard {
+            handle,
+            transferred: false,
+        };
+        let locked = GlobalLock(memory.handle);
+        if locked.is_null() {
+            return Err("GlobalLock failed".into());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast::<u8>(), bytes.len());
+        match GlobalUnlock(memory.handle) {
+            Ok(()) => {}
+            // GlobalUnlock returns zero after releasing the final lock.
+            Err(e) if e.code().0 == 0 => {}
+            Err(e) => return Err(format!("GlobalUnlock failed: {e}")),
+        }
+        SetClipboardData(format, HANDLE(memory.handle.0))
+            .map_err(|e| format!("Failed to set clipboard format: {e}"))?;
+        memory.transferred = true;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn copy_mcp_token_to_clipboard(
     window: &tauri::Window,
     token: &str,
 ) -> Result<(), String> {
-    use std::mem::size_of;
-    use std::ptr;
-    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
 
     let mut wide = zeroize::Zeroizing::new(token.encode_utf16().collect::<Vec<u16>>());
     wide.push(0);
-    let byte_len = wide.len() * size_of::<u16>();
-
-    // SAFETY: all UTF-16 and byte buffers remain alive for the duration of the Win32
-    // calls; the allocated HGLOBAL is locked before copying and its ownership is either
-    // retained by `global_mem` or transferred exactly once to the clipboard.
+    // SAFETY: the window supplies a valid HWND. The UTF-16 units remain alive
+    // and initialized while the clipboard helper copies their bytes.
     unsafe {
+        // This registered format excludes the entire item from both Windows
+        // clipboard history and cross-device sync. Set it before the token.
+        let sensitive =
+            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        if sensitive == 0 {
+            return Err(format!(
+                "Failed to register the sensitive clipboard format: {}",
+                windows::core::Error::from_win32()
+            ));
+        }
         let owner_hwnd = window
             .hwnd()
             .map_err(|e| format!("Failed to get window handle: {}", e))?;
@@ -62,29 +101,12 @@ pub(crate) fn copy_mcp_token_to_clipboard(
         let clipboard_open = ClipboardGuard;
 
         EmptyClipboard().map_err(|e| format!("Failed to empty clipboard: {:?}", e))?;
-        let handle = GlobalAlloc(GMEM_MOVEABLE, byte_len)
-            .map_err(|e| format!("GlobalAlloc failed: {:?}", e))?;
-        let mut global_mem = GlobalMemGuard {
-            handle,
-            transferred: false,
-        };
-        let locked = GlobalLock(global_mem.handle);
-        if locked.is_null() {
-            return Err("GlobalLock failed".to_string());
-        }
-
-        ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, locked as *mut u8, byte_len);
-        match GlobalUnlock(global_mem.handle) {
-            Ok(()) => {}
-            // GlobalUnlock returns zero when the lock count reaches zero; in that
-            // success case GetLastError remains ERROR_SUCCESS, which windows-rs
-            // surfaces as an HRESULT(0) Error.
-            Err(e) if e.code().0 == 0 => {}
-            Err(e) => return Err(format!("GlobalUnlock failed: {:?}", e)),
-        }
-        SetClipboardData(13, HANDLE(global_mem.handle.0))
-            .map_err(|e| format!("Failed to set clipboard data: {:?}", e))?;
-        global_mem.transferred = true;
+        set_clipboard_format(sensitive, &[0])?;
+        let bytes = std::slice::from_raw_parts(
+            wide.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(wide.as_slice()),
+        );
+        set_clipboard_format(u32::from(CF_UNICODETEXT.0), bytes)?;
 
         std::mem::forget(clipboard_open);
         CloseClipboard().map_err(|e| format!("Failed to close clipboard: {:?}", e))?;
