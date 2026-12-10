@@ -25,11 +25,11 @@ const emitAuthRequired = () => {
  * 检查当前认证会话是否有效
  * @returns {Promise<boolean>} 是否已认证
  */
-export const checkAuthSession = async () => {
+export const checkAuthSession = async ({ fresh = false } = {}) => {
     const now = Date.now();
     
     // 使用缓存避免频繁调用
-    if (cachedAuthStatus !== null && now - lastCheckTime < CHECK_INTERVAL) {
+    if (!fresh && cachedAuthStatus !== null && now - lastCheckTime < CHECK_INTERVAL) {
         return cachedAuthStatus;
     }
     

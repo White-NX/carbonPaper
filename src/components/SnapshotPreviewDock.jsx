@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Check, ChevronDown, Clock, Copy, ExternalLink, GripVertical, Hash, Image as ImageIcon, Info, Loader2,
@@ -392,12 +392,12 @@ export default function SnapshotPreviewDock({
     lastActiveKeyRef.current = activeKey;
   }, [activeKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!screenshotId || !resolvedActiveKey) return undefined;
     let disposed = false;
     let unlisten;
     listen('office-document-ref-updated', async (event) => {
-      if (event.payload?.screenshot_id !== screenshotId) return;
+      if (disposed || event.payload?.screenshot_id !== screenshotId) return;
       const details = await getScreenshotDetails(screenshotId, getTargetPath(activeTab));
       if (!disposed && details && !details.error) {
         storeLimited(setDetailsCache, detailsOrderRef, resolvedActiveKey, details, DETAILS_CACHE_LIMIT);
@@ -436,7 +436,7 @@ export default function SnapshotPreviewDock({
     return () => { disposed = true; subscriptions.then((unlisten) => unlisten.forEach((dispose) => dispose())); };
   }, [tabs, resolvedActiveKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!activeTab || !resolvedActiveKey) return undefined;
 
     const hasImage = Boolean(imageCache[resolvedActiveKey]);
@@ -474,7 +474,7 @@ export default function SnapshotPreviewDock({
           storeLimited(setImageCache, imageOrderRef, resolvedActiveKey, image, IMAGE_CACHE_LIMIT);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && requestIdRef.current === requestId) {
           setErrorMap((prev) => ({ ...prev, [resolvedActiveKey]: err?.message || String(err) }));
         }
       } finally {
