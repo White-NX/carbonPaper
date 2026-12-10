@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { requestAuth } from '../lib/auth_api';
 import AuthMask from './AuthMask';
 
@@ -12,6 +12,11 @@ function Lock({ onSuccess }) {
   const [error, setError] = useState(null);
   return <AuthMask isVisible authError={error} setAuthError={setError} onAuthSuccess={onSuccess} />;
 }
+
+afterEach(() => {
+  delete document.documentElement.dataset.startup;
+  vi.unstubAllGlobals();
+});
 
 describe('lock screen authentication', () => {
   it('waits for the unlock button and retries a cancelled request through the shared API', async () => {
@@ -56,5 +61,35 @@ describe('lock screen authentication', () => {
     expect(retryButton).not.toBeDisabled();
     expect(retryButton).toHaveAttribute('data-authenticating', 'false');
     expect(retryButton).toHaveFocus();
+  });
+
+  it('tracks the cold-start handoff only while the startup screen is active and motion is allowed', () => {
+    const { container, rerender } = render(<AuthMask isVisible={false} authError={null} setAuthError={vi.fn()} />);
+
+    document.documentElement.dataset.startup = 'handoff';
+    rerender(<AuthMask isVisible authError={null} setAuthError={vi.fn()} />);
+    const paper = container.querySelector('.auth-lock-paper');
+    expect(paper).toHaveAttribute('data-startup-handoff', 'true');
+
+    const opacityEnd = new Event('transitionend', { bubbles: true });
+    Object.defineProperty(opacityEnd, 'propertyName', { value: 'opacity' });
+    fireEvent(paper, opacityEnd);
+    expect(paper).toHaveAttribute('data-startup-handoff', 'true');
+
+    const widthEnd = new Event('transitionend', { bubbles: true });
+    Object.defineProperty(widthEnd, 'propertyName', { value: 'width' });
+    fireEvent(paper, widthEnd);
+    expect(paper).not.toHaveAttribute('data-startup-handoff');
+
+    delete document.documentElement.dataset.startup;
+    rerender(<AuthMask isVisible={false} authError={null} setAuthError={vi.fn()} />);
+    rerender(<AuthMask isVisible authError={null} setAuthError={vi.fn()} />);
+    expect(container.querySelector('.auth-lock-paper')).not.toHaveAttribute('data-startup-handoff');
+
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+    document.documentElement.dataset.startup = 'handoff';
+    rerender(<AuthMask isVisible={false} authError={null} setAuthError={vi.fn()} />);
+    rerender(<AuthMask isVisible authError={null} setAuthError={vi.fn()} />);
+    expect(container.querySelector('.auth-lock-paper')).not.toHaveAttribute('data-startup-handoff');
   });
 });
