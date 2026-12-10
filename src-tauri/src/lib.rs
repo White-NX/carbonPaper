@@ -1063,6 +1063,7 @@ pub fn run() {
             commands::storage::storage_cancel_timeline,
             commands::storage::storage_get_timeline_density,
             commands::storage::storage_search,
+            commands::storage::storage_recent_searches,
             commands::storage::storage_search_unified,
             commands::storage::storage_list_recent_screenshots,
             commands::storage::storage_get_image,

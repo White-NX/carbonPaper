@@ -43,6 +43,7 @@ mod recap;
 mod recap_content;
 mod recap_protected;
 mod recap_search;
+pub(crate) mod recent_searches;
 mod rewrite_budget;
 mod schema;
 mod screenshot;

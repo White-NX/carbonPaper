@@ -18,10 +18,9 @@ import { captureDateOf } from '../lib/search_grouping';
 import {
   getSnapshotPreviewKey,
   normalizeSnapshotPreviewItem,
-  sanitizeSnapshotPreviewState,
+  persistSnapshotPreviewState,
   SNAPSHOT_PREVIEW_TAB_LIMIT,
   SNAPSHOT_PREVIEW_WINDOW_LABEL,
-  SNAPSHOT_PREVIEW_WINDOW_STATE_KEY,
 } from '../lib/snapshot_preview';
 
 function upsertSnapshotPreviewTab(prevTabs, normalized, key) {
@@ -188,13 +187,12 @@ export default function MainArea({
   const buildSnapshotPreviewWindowState = useCallback((tabs = snapshotPreviewTabsRef.current, activeKey = activeSnapshotPreviewKeyRef.current) => ({
     tabs,
     activeKey,
-    updatedAt: Date.now(),
   }), []);
 
   const syncSnapshotPreviewWindow = useCallback(async (state, session) => {
     if (!session || session !== previewSessionRef.current) return null;
     try {
-      localStorage.setItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY, JSON.stringify(sanitizeSnapshotPreviewState(state)));
+      persistSnapshotPreviewState(state);
       const existing = await WebviewWindow.getByLabel(SNAPSHOT_PREVIEW_WINDOW_LABEL);
       if (existing && session === previewSessionRef.current) {
         await existing.emit('snapshot-preview-state', state);
@@ -235,12 +233,6 @@ export default function MainArea({
         focus: true,
       });
 
-      previewWindow.once('tauri://created', () => {
-        if (session !== previewSessionRef.current) return;
-        previewWindow.emit('snapshot-preview-state', state).catch((err) => {
-          console.warn('Failed to send initial snapshot preview state:', err);
-        });
-      });
       previewWindow.once('tauri://error', (event) => {
         console.error('Failed to create snapshot preview window:', event.payload);
       });
@@ -269,7 +261,7 @@ export default function MainArea({
     activeSnapshotPreviewKeyRef.current = null;
     setSnapshotPreviewTabs([]);
     setActiveSnapshotPreviewKey(null);
-    syncSnapshotPreviewWindow({ tabs: [], activeKey: null, updatedAt: Date.now() }, previewSessionRef.current);
+    syncSnapshotPreviewWindow({ tabs: [], activeKey: null }, previewSessionRef.current);
   }, [syncSnapshotPreviewWindow]);
 
   useLayoutEffect(() => {
@@ -278,9 +270,17 @@ export default function MainArea({
     } else if (previewSessionRef.current) {
       previewSessionRef.current = null;
       clearSnapshotPreviewTabs();
-      try { localStorage.removeItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY); } catch { }
+      persistSnapshotPreviewState(null);
     }
   }, [clearSnapshotPreviewTabs, isAuthenticated]);
+
+  useEffect(() => {
+    const subscription = listen('snapshot-preview-ready', () => {
+      const state = buildSnapshotPreviewWindowState();
+      if (state.tabs.length) void syncSnapshotPreviewWindow(state, previewSessionRef.current);
+    });
+    return () => { subscription.then((unlisten) => unlisten()).catch(() => {}); };
+  }, [buildSnapshotPreviewWindowState, syncSnapshotPreviewWindow]);
 
   useEffect(() => {
     let unlisten;
@@ -293,15 +293,7 @@ export default function MainArea({
       activeSnapshotPreviewKeyRef.current = nextActiveKey;
       setSnapshotPreviewTabs(nextTabs);
       setActiveSnapshotPreviewKey(nextActiveKey);
-      try {
-        localStorage.setItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY, JSON.stringify(sanitizeSnapshotPreviewState({
-          tabs: nextTabs,
-          activeKey: nextActiveKey,
-          updatedAt: payload.updatedAt || Date.now(),
-        })));
-      } catch {
-        // best effort
-      }
+      persistSnapshotPreviewState({ tabs: nextTabs, activeKey: nextActiveKey });
     }).then((fn) => {
       unlisten = fn;
     });

@@ -3,7 +3,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { fetchImage, getScreenshotDetails } from '../lib/monitor_api';
+import { fetchImage, getScreenshotDetails, getTimelineDetails } from '../lib/monitor_api';
 import { SNAPSHOT_PREVIEW_WINDOW_STATE_KEY } from '../lib/snapshot_preview';
 import SnapshotPreviewStandalone from './SnapshotPreviewStandalone';
 
@@ -18,6 +18,7 @@ vi.mock('@tauri-apps/api/window', () => ({
 vi.mock('../lib/monitor_api', () => ({
   fetchImage: vi.fn(),
   getScreenshotDetails: vi.fn(),
+  getTimelineDetails: vi.fn(),
 }));
 vi.mock('./InspectorImage', () => ({ InspectorImage: () => <div data-testid="screenshot-image" /> }));
 vi.mock('./ThumbnailCard', () => ({ CategoryBadge: () => null }));
@@ -43,6 +44,7 @@ describe('standalone preview session', () => {
     invoke.mockReset().mockResolvedValue(true);
     fetchImage.mockReset().mockResolvedValue(image);
     getScreenshotDetails.mockReset().mockResolvedValue(details);
+    getTimelineDetails.mockReset().mockResolvedValue([{ id: 10, window_title: tab.window_title }]);
   });
 
   it('checks the current session before restoring any private preview state', async () => {
@@ -53,6 +55,7 @@ describe('standalone preview session', () => {
     expect(invoke).toHaveBeenCalledWith('credential_check_session');
     expect(fetchImage).not.toHaveBeenCalled();
     expect(getScreenshotDetails).not.toHaveBeenCalled();
+    expect(getTimelineDetails).not.toHaveBeenCalled();
     expect(screen.queryByText(tab.window_title)).not.toBeInTheDocument();
   });
 
@@ -61,6 +64,9 @@ describe('standalone preview session', () => {
     let completeDetails;
     render(<SnapshotPreviewStandalone />);
     expect(await screen.findByTestId('screenshot-image')).toBeInTheDocument();
+    expect(getTimelineDetails).toHaveBeenCalledWith([10], expect.anything());
+    expect(JSON.parse(localStorage.getItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY))).toEqual({ ids: [10], activeId: 10 });
+    expect(screen.getAllByText(tab.window_title).length).toBeGreaterThan(0);
     expect(screen.getByRole('button', { name: 'snapshotPreview.copy' })).toBeInTheDocument();
 
     fetchImage.mockReturnValueOnce(new Promise((resolve) => { completeImage = resolve; }));

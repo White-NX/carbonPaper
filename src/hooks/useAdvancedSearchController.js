@@ -64,7 +64,8 @@ export function useAdvancedSearchController({
   const [elapsedMs, setElapsedMs] = useState(null);
   const [resultSetKey, setResultSetKey] = useState(0);
   const [editRevision, setEditRevision] = useState(0);
-  const [recentQueries, setRecentQueries] = useState(() => loadRecentSearches());
+  const [recentQueries, setRecentQueries] = useState([]);
+  const recentSearchSessionRef = useRef(null);
   const [landingCaptures, setLandingCaptures] = useState([]);
   const offsetRef = useRef(0);
   const stageRef = useRef(false);
@@ -86,6 +87,24 @@ export function useAdvancedSearchController({
    */
   const optionsTokenRef = useRef(null);
   const landingTokenRef = useRef(null);
+
+  const updateRecentQueries = useCallback((operation) => {
+    const session = recentSearchSessionRef.current;
+    if (!session) return;
+    operation().then((entries) => {
+      if (recentSearchSessionRef.current === session && Array.isArray(entries)) setRecentQueries(entries);
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!active) {
+      setRecentQueries([]);
+      return undefined;
+    }
+    recentSearchSessionRef.current = {};
+    updateRecentQueries(loadRecentSearches);
+    return () => { recentSearchSessionRef.current = null; };
+  }, [active, updateRecentQueries]);
 
   useEffect(() => {
     let disposed = false;
@@ -222,7 +241,7 @@ export function useAdvancedSearchController({
         setSemanticStatus(response.semantic_status);
         setTotals({ total: response.total, snapshots: response.snapshot_count, recaps: response.recap_count, complete: response.complete });
         setElapsedMs(performance.now() - startedAt); setLoading(false);
-        if (items.length) setRecentQueries(pushRecentSearch(normalizedQuery, 'ocr'));
+        if (items.length && normalizedQuery) updateRecentQueries(() => pushRecentSearch(normalizedQuery, 'ocr'));
       };
       const requestKey = JSON.stringify([normalizedQuery, options, reloadToken, editRevision]);
       const keywords = await keywordQueue.run(requestKey,
@@ -257,7 +276,7 @@ export function useAdvancedSearchController({
         setLoading(false);
       }
     }
-  }, [active, query, debouncedQuery, searchTarget, sortOrder, useRecapSemantic, selectedProcesses, selectedCategories, startDate, endDate, computeTimestamp, hasFilters, reloadToken, editRevision, keywordQueue, semanticQueue]);
+  }, [active, query, debouncedQuery, searchTarget, sortOrder, useRecapSemantic, selectedProcesses, selectedCategories, startDate, endDate, computeTimestamp, hasFilters, reloadToken, editRevision, keywordQueue, semanticQueue, updateRecentQueries]);
 
   useEffect(() => {
     // Query/filter changes and explicit refresh share one trigger. A separate
@@ -419,12 +438,12 @@ export function useAdvancedSearchController({
   }, []);
 
   const clearRecentQueries = useCallback(() => {
-    setRecentQueries(clearRecentSearches());
-  }, []);
+    updateRecentQueries(clearRecentSearches);
+  }, [updateRecentQueries]);
 
   const rememberVisualQuery = useCallback((value) => {
-    setRecentQueries(pushRecentSearch(value, 'ocr'));
-  }, []);
+    updateRecentQueries(() => pushRecentSearch(value, 'ocr'));
+  }, [updateRecentQueries]);
 
   /** 相邻时间里同一窗口的重复命中折叠成一组。 */
   const groupedResults = useMemo(() => results.reduce((groups, item) => {
