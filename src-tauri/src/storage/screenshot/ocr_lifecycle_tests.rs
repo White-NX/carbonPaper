@@ -132,6 +132,88 @@ fn postprocess_retry_uses_bounded_exponential_backoff() {
 }
 
 #[test]
+fn vision_requires_complete_ocr_for_live_matching_versions() {
+    let temp = tempfile::tempdir().unwrap();
+    let credential_state = Arc::new(CredentialManagerState::new(temp.path().to_path_buf()));
+    let storage = StorageState::new(temp.path().to_path_buf(), credential_state);
+    let conn = Connection::open_in_memory().unwrap();
+    storage.init_tables(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO screenshots (id, image_path, image_hash, status) VALUES
+             (1, 'one.enc', 'original', 'committed'), (2, 'two.enc', 'other', 'committed');
+         INSERT INTO screenshot_ocr_status (screenshot_id, status) VALUES (1, 'completed');",
+    )
+    .unwrap();
+    *storage.db.lock().unwrap() = Some(conn);
+
+    assert!(storage
+        .get_vision_ocr_results(1, "original")
+        .unwrap()
+        .is_empty());
+    assert!(storage.get_vision_ocr_results(2, "other").is_err());
+
+    let execute = |sql| {
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    execute(
+        "UPDATE screenshots SET image_hash='edited' WHERE id=1;
+         INSERT INTO screenshot_edit_ocr_jobs (screenshot_id, image_hash, status)
+             VALUES (1, 'edited', 'pending');",
+    );
+    assert_eq!(
+        storage
+            .vision_ocr_readiness(&[(1, "original"), (1, "edited")])
+            .unwrap(),
+        [false, false]
+    );
+    assert!(storage.get_vision_ocr_results(1, "edited").is_err());
+
+    execute("UPDATE screenshot_edit_ocr_jobs SET status='completed' WHERE screenshot_id=1;");
+    storage
+        .set_ocr_status(1, "failed", None, None, None, None, None)
+        .unwrap();
+    assert!(storage
+        .get_vision_ocr_results(1, "edited")
+        .unwrap()
+        .is_empty());
+    execute("UPDATE screenshots SET is_deleted=1 WHERE id=1;");
+    assert_eq!(
+        storage.vision_ocr_readiness(&[(1, "edited")]).unwrap(),
+        [false]
+    );
+}
+
+#[test]
+fn vision_rejects_unreadable_ocr_instead_of_treating_it_as_empty_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let credential_state = Arc::new(CredentialManagerState::new(temp.path().to_path_buf()));
+    credential_state.set_foreground_state(true);
+    credential_state.update_auth_time();
+    let storage = StorageState::new(temp.path().to_path_buf(), credential_state);
+    let conn = Connection::open_in_memory().unwrap();
+    storage.init_tables(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO screenshots (id, image_path, image_hash, status)
+             VALUES (1, 'one.enc', 'version', 'committed');
+         INSERT INTO screenshot_ocr_status (screenshot_id, status) VALUES (1, 'completed');
+         INSERT INTO ocr_results (id, screenshot_id, text_hash, text_enc, text_key_encrypted)
+             VALUES (1, 1, 'text', X'00', X'00');",
+    )
+    .unwrap();
+    *storage.db.lock().unwrap() = Some(conn);
+
+    assert_eq!(storage.get_screenshot_ocr_results(1).unwrap()[0].text, "");
+    assert!(storage.get_vision_ocr_results(1, "version").is_err());
+}
+
+#[test]
 fn expected_clip_images_are_not_counted_per_ocr_row() {
     let temp = tempfile::tempdir().expect("temp storage directory");
     let credential_state = Arc::new(CredentialManagerState::new(temp.path().to_path_buf()));

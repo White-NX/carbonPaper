@@ -50,6 +50,7 @@ pub enum Message {
         handle: String,
         call_id: String,
         screenshot_id: i64,
+        image_hash: String,
         image: ImagePayload,
     },
     /// Opaque backend cache handle, safe to replay through the frontend.
@@ -369,6 +370,7 @@ pub async fn test_image_input(provider: &ResolvedProvider) -> ImageConnectionTes
                     handle: "image-probe".into(),
                     call_id: "image-probe".into(),
                     screenshot_id: 0,
+                    image_hash: String::new(),
                     image: ImagePayload {
                         data: Arc::from(base64::Engine::encode(
                             &base64::engine::general_purpose::STANDARD,
@@ -536,6 +538,7 @@ mod tests {
                     handle: "opaque-handle".into(),
                     call_id: "read".into(),
                     screenshot_id: 7,
+                    image_hash: "version-7".into(),
                     image: ImagePayload {
                         data: Arc::from(data),
                         mime_type: "image/png".into(),

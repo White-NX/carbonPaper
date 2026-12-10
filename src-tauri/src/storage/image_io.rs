@@ -31,6 +31,8 @@ pub(super) fn regular_image_file_exists(path: &Path) -> Result<bool, String> {
 
 const IMAGE_BY_ID_SQL: &str = "SELECT content_key_encrypted, image_path FROM screenshots
     WHERE id = ?1 AND is_deleted = 0";
+const IMAGE_BY_VERSION_SQL: &str = "SELECT content_key_encrypted, image_path FROM screenshots
+    WHERE id = ?1 AND image_hash = ?2 AND is_deleted = 0 AND status = 'committed'";
 const IMAGE_BY_PATH_SQL: &str = "SELECT content_key_encrypted, image_path FROM screenshots
     WHERE image_path = ?1 AND is_deleted = 0";
 const IMAGE_BY_HASH_SQL: &str = "SELECT content_key_encrypted, image_path FROM screenshots
@@ -39,6 +41,7 @@ const IMAGE_BY_HASH_SQL: &str = "SELECT content_key_encrypted, image_path FROM s
 #[derive(Clone, Copy)]
 enum ImageLookup<'a> {
     Id(i64),
+    Version(i64, &'a str),
     Path(&'a str),
     Hash(&'a str),
 }
@@ -60,16 +63,19 @@ impl ImageLookup<'_> {
     fn sql(&self) -> &'static str {
         match self {
             Self::Id(_) => IMAGE_BY_ID_SQL,
+            Self::Version(..) => IMAGE_BY_VERSION_SQL,
             Self::Path(_) => IMAGE_BY_PATH_SQL,
             Self::Hash(_) => IMAGE_BY_HASH_SQL,
         }
     }
 
-    fn parameter(&self) -> &dyn ToSql {
-        match self {
-            Self::Id(id) => id,
-            Self::Path(path) | Self::Hash(path) => path,
-        }
+    fn parameters(&self) -> impl rusqlite::Params + '_ {
+        let parameters: [Option<&dyn ToSql>; 2] = match self {
+            Self::Id(id) => [Some(id), None],
+            Self::Version(id, hash) => [Some(id), Some(hash)],
+            Self::Path(path) | Self::Hash(path) => [Some(path), None],
+        };
+        rusqlite::params_from_iter(parameters.into_iter().flatten())
     }
 
     /// Fetch only the file location and opaque wrapped key, without decrypting metadata.
@@ -78,7 +84,7 @@ impl ImageLookup<'_> {
             .prepare_cached(self.sql())
             .map_err(|error| format!("Failed to prepare image key query: {error}"))?;
         statement
-            .query_row([self.parameter()], |row| {
+            .query_row(self.parameters(), |row| {
                 Ok(ImageLocation {
                     key_enc: row.get(0)?,
                     path: row.get(1)?,
@@ -88,6 +94,7 @@ impl ImageLookup<'_> {
             .map_err(|error| format!("Failed to query image key: {error}"))?
             .ok_or_else(|| match self {
                 Self::Id(_) => "Image not found".to_string(),
+                Self::Version(..) => "Image changed or was deleted".to_string(),
                 Self::Hash(hash) => format!("No screenshot found for hash: {hash}"),
                 Self::Path(_) => "Failed to unwrap image row key".to_string(),
             })
@@ -195,6 +202,14 @@ impl StorageState {
     /// Load a full screenshot by its primary key without hydrating its metadata.
     pub fn read_image_by_id(&self, id: i64) -> Result<(String, String), String> {
         self.read_image_with_lookup(ImageLookup::Id(id))
+    }
+
+    pub(crate) fn read_image_version(
+        &self,
+        id: i64,
+        hash: &str,
+    ) -> Result<(String, String), String> {
+        self.read_image_with_lookup(ImageLookup::Version(id, hash))
     }
 
     fn read_image_with_lookup(&self, lookup: ImageLookup<'_>) -> Result<(String, String), String> {

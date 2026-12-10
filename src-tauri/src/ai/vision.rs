@@ -32,6 +32,7 @@ struct CachedImage {
     binding: [u8; 32],
     call_id: String,
     screenshot_id: i64,
+    image_hash: String,
     image: ImagePayload,
 }
 
@@ -39,6 +40,7 @@ struct CachedImage {
 pub struct PreparedImage {
     image: ImagePayload,
     binding: [u8; 32],
+    image_hash: String,
 }
 
 /// Pixel buffers stay in Rust while replayable history carries random handles.
@@ -73,6 +75,7 @@ impl ImageCache {
             handle: handle.into(),
             call_id: entry.call_id.clone(),
             screenshot_id: entry.screenshot_id,
+            image_hash: entry.image_hash.clone(),
             image: entry.image.clone(),
         };
         self.order.retain(|value| value != handle);
@@ -118,6 +121,7 @@ pub fn retain_image(
             binding: prepared.binding,
             call_id: call_id.into(),
             screenshot_id,
+            image_hash: prepared.image_hash,
             image: prepared.image,
         });
     Message::SnapshotImageRef { handle }
@@ -131,19 +135,60 @@ pub fn hydrate_images(
     let enabled = check_permission(app, provider).is_ok();
     let binding = cache_binding(app, provider);
     let runtime = app.state::<super::AiRuntimeState>();
-    let mut cache = runtime
-        .image_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    messages.iter().map(|message| match message {
-        Message::SnapshotImageRef { handle } => {
-            if enabled {
-                if let Some(image) = cache.get(handle,&binding) { return image; }
-            }
-            Message::User("Earlier screenshot pixels are unavailable under the current settings. Reuse recorded observations; reread for missing visual evidence when permitted.".into())
+    let mut hydrated: Vec<_> = {
+        let mut cache = runtime
+            .image_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        messages
+            .iter()
+            .map(|message| match message {
+                Message::SnapshotImageRef { handle } => enabled
+                    .then(|| cache.get(handle, &binding))
+                    .flatten()
+                    .unwrap_or_else(unavailable_image),
+                _ => message.clone(),
+            })
+            .collect()
+    };
+    discard_stale_images(&app.state::<Arc<StorageState>>(), &mut hydrated);
+    hydrated
+}
+
+fn unavailable_image() -> Message {
+    Message::User("Earlier screenshot pixels are unavailable. Reuse recorded observations or reread the screenshot for missing visual evidence when permitted.".into())
+}
+
+pub fn discard_stale_images(storage: &StorageState, messages: &mut [Message]) -> bool {
+    let versions: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::SnapshotImage {
+                screenshot_id,
+                image_hash,
+                ..
+            } => Some((*screenshot_id, image_hash.as_str())),
+            _ => None,
+        })
+        .collect();
+    if versions.is_empty() {
+        return false;
+    }
+    let ready = storage
+        .vision_ocr_readiness(&versions)
+        .unwrap_or_else(|_| vec![false; versions.len()]);
+    let mut changed = false;
+    for (message, ready) in messages
+        .iter_mut()
+        .filter(|message| matches!(message, Message::SnapshotImage { .. }))
+        .zip(ready)
+    {
+        if !ready {
+            *message = unavailable_image();
+            changed = true;
         }
-        _ => message.clone(),
-    }).collect()
+    }
+    changed
 }
 
 pub fn image_reference(message: &Message) -> Message {
@@ -320,24 +365,24 @@ pub async fn execute(
         budget.reserve_read()?;
         let storage = app.state::<Arc<StorageState>>().inner().clone();
         let filter = app.state::<Arc<SensitiveFilterState>>().inner().clone();
-        let prepared = tokio::task::spawn_blocking(move || prepare(&storage, &filter, input))
+        let prepared = tokio::task::spawn_blocking(move || prepare(&storage, &filter, input, binding))
             .await
             .map_err(|_| "IMAGE_READ_FAILED: Image preparation failed.".to_string())??;
         check_permission(app, provider)?;
         if cache_binding(app, provider) != binding {
             return Err("PRIVACY_REJECTED: Settings or the dataset changed while preparing the image. Retry the read.".into());
         }
-        budget.reserve_tokens(estimated_image_tokens(prepared.0.width, prepared.0.height))?;
-        Ok::<_, String>((prepared, binding))
+        budget.reserve_tokens(estimated_image_tokens(prepared.0.image.width, prepared.0.image.height))?;
+        Ok::<_, String>(prepared)
     }
     .await;
     match work {
-        Ok(((image, reference, metadata), binding)) => ToolOutcome {
+        Ok((image, reference, metadata)) => ToolOutcome {
             content: metadata.to_string(),
             snapshots: vec![reference],
             item_count: Some(1),
             error: None,
-            image: Some(PreparedImage { image, binding }),
+            image: Some(image),
         },
         Err(error) => tools::failure(error),
     }
@@ -347,7 +392,8 @@ fn prepare(
     storage: &StorageState,
     filter: &SensitiveFilterState,
     input: ReadInput,
-) -> Result<(ImagePayload, SnapshotRef, serde_json::Value), String> {
+    binding: [u8; 32],
+) -> Result<(PreparedImage, SnapshotRef, serde_json::Value), String> {
     let _activity = storage.foreground_db_read()?;
     let record = storage
         .screenshots()
@@ -386,7 +432,7 @@ fn prepare(
             );
         }
     }
-    let blocks = storage.get_screenshot_ocr_results(input.screenshot_id)?;
+    let blocks = storage.get_vision_ocr_results(record.id, &record.image_hash)?;
     if let Some(links) = &record.visible_links {
         for link in links {
             let findings = filter.inspect(&link.text, pii::Context::default());
@@ -400,7 +446,7 @@ fn prepare(
             }
         }
     }
-    let (encoded, _) = storage.read_image_by_id(input.screenshot_id)?;
+    let (encoded, _) = storage.read_image_version(record.id, &record.image_hash)?;
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| "IMAGE_READ_FAILED: Invalid image encoding.".to_string())?;
@@ -459,12 +505,16 @@ fn prepare(
         "image_retention":"Image remains in the conversation while context permits. Reuse it for follow-up questions; reread only when omitted or a different crop or quality is needed."
     });
     Ok((
-        ImagePayload {
-            data: Arc::from(encoded),
-            mime_type,
-            width,
-            height,
-            detail: input.quality,
+        PreparedImage {
+            binding,
+            image_hash: record.image_hash,
+            image: ImagePayload {
+                data: Arc::from(encoded),
+                mime_type,
+                width,
+                height,
+                detail: input.quality,
+            },
         },
         reference,
         metadata,
@@ -659,6 +709,7 @@ mod tests {
             binding: [1; 32],
             call_id: "call".into(),
             screenshot_id: 7,
+            image_hash: "version-7".into(),
             image: image.clone(),
         });
         let reference = Message::SnapshotImageRef {
@@ -671,6 +722,7 @@ mod tests {
         for _ in 0..2 {
             let Message::SnapshotImage {
                 screenshot_id,
+                image_hash,
                 image: retained,
                 ..
             } = cache.get(&handle, &[1; 32]).unwrap()
@@ -678,6 +730,7 @@ mod tests {
                 panic!("missing retained image")
             };
             assert_eq!(screenshot_id, 7);
+            assert_eq!(image_hash, "version-7");
             assert!(Arc::ptr_eq(&retained.data, &image.data));
         }
         assert!(cache.get(&handle, &[2; 32]).is_none());

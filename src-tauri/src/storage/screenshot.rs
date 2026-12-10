@@ -85,6 +85,15 @@ struct EncryptedOcrResultRow {
     created_at: String,
 }
 
+const VISION_OCR_READY_SQL: &str = "SELECT EXISTS(
+    SELECT 1 FROM screenshots s
+    JOIN screenshot_ocr_status o ON o.screenshot_id = s.id
+    LEFT JOIN screenshot_edit_ocr_jobs j ON j.screenshot_id = s.id
+    WHERE s.id = ?1 AND s.image_hash = ?2 AND s.is_deleted = 0 AND s.status = 'committed'
+      AND o.status = 'completed'
+      AND (j.screenshot_id IS NULL OR (j.image_hash = s.image_hash AND j.status = 'completed'))
+)";
+
 impl EncryptedOcrResultRow {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -370,11 +379,14 @@ impl StorageState {
         let error = error.map(|value| value.chars().take(500).collect::<String>());
         let guard = self.get_connection_named("set_ocr_status")?;
         let conn = guard.as_ref().unwrap();
+        // After an edit, its versioned job owns the status. A late write
+        // from the capture OCR task must not replace it.
         conn.execute(
             "INSERT INTO screenshot_ocr_status (
                 screenshot_id, status, engine, model_id, execution_provider,
                 error, elapsed_ms, attempted_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+             ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+             WHERE NOT EXISTS (SELECT 1 FROM screenshot_edit_ocr_jobs WHERE screenshot_id = ?1)
              ON CONFLICT(screenshot_id) DO UPDATE SET
                 status = excluded.status,
                 engine = excluded.engine,
@@ -1794,46 +1806,124 @@ impl StorageState {
         &self,
         screenshot_id: i64,
     ) -> Result<Vec<super::OcrResult>, String> {
+        self.read_screenshot_ocr_results(screenshot_id, None)
+    }
+
+    /// Vision requires successful recognition of this exact image, including
+    /// explicit success when recognition produced zero blocks.
+    pub(crate) fn get_vision_ocr_results(
+        &self,
+        screenshot_id: i64,
+        image_hash: &str,
+    ) -> Result<Vec<super::OcrResult>, String> {
+        self.read_screenshot_ocr_results(screenshot_id, Some(image_hash))
+    }
+
+    pub(crate) fn vision_ocr_readiness(
+        &self,
+        versions: &[(i64, &str)],
+    ) -> Result<Vec<bool>, String> {
+        self.with_read_connection_named("vision_ocr_readiness", |conn| {
+            let _snapshot = super::ocr_keys::read_snapshot(conn)?;
+            let mut query = conn
+                .prepare_cached(VISION_OCR_READY_SQL)
+                .map_err(|e| e.to_string())?;
+            versions
+                .iter()
+                .map(|(id, hash)| {
+                    query
+                        .query_row(params![id, hash], |row| row.get(0))
+                        .map_err(|e| e.to_string())
+                })
+                .collect()
+        })
+    }
+
+    fn read_screenshot_ocr_results(
+        &self,
+        screenshot_id: i64,
+        expected_image_hash: Option<&str>,
+    ) -> Result<Vec<super::OcrResult>, String> {
         let decoder = self.ocr_decoder();
-        let encrypted_rows = {
-            let conn = self.open_read_connection_named("get_screenshot_ocr_results")?;
-            let _snapshot = super::ocr_keys::read_snapshot(&conn)?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, screenshot_id, text_enc, text_key_ref, confidence,
+        let encrypted_rows =
+            self.with_read_connection_named("get_screenshot_ocr_results", |conn| {
+                let _snapshot = super::ocr_keys::read_snapshot(conn)?;
+                if let Some(hash) = expected_image_hash {
+                    let ready = conn
+                        .query_row(VISION_OCR_READY_SQL, params![screenshot_id, hash], |row| {
+                            row.get::<_, bool>(0)
+                        })
+                        .map_err(|e| e.to_string())?;
+                    if !ready {
+                        return Err(
+                            "PRIVACY_REJECTED: OCR is not complete for the current image.".into(),
+                        );
+                    }
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, screenshot_id, text_enc, text_key_ref, confidence,
                         box_x1, box_y1, box_x2, box_y2,
                         box_x3, box_y3, box_x4, box_y4, created_at
                  FROM ocr_results_read WHERE screenshot_id = ? AND is_deleted = 0
                  ORDER BY box_y1, box_x1, id",
-                )
-                .map_err(|e| format!("Failed to prepare query: {}", e))?;
-            let rows = stmt
-                .query_map([screenshot_id], EncryptedOcrResultRow::from_row)
-                .map_err(|e| format!("Failed to execute query: {}", e))?
-                .filter_map(|row| row.ok())
-                .collect::<Vec<_>>();
-            decoder.load_blocks(
-                &conn,
-                rows.iter().filter_map(|r| r.text_key_encrypted.as_deref()),
-            )?;
-            rows
-        };
+                    )
+                    .map_err(|e| format!("Failed to prepare query: {}", e))?;
+                let rows = stmt
+                    .query_map([screenshot_id], EncryptedOcrResultRow::from_row)
+                    .map_err(|e| format!("Failed to execute query: {}", e))?;
+                let rows = if expected_image_hash.is_some() {
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("Failed to read OCR row: {e}"))?
+                } else {
+                    rows.filter_map(Result::ok).collect()
+                };
+                decoder.load_blocks(
+                    conn,
+                    rows.iter().filter_map(|r| r.text_key_encrypted.as_deref()),
+                )?;
+                Ok(rows)
+            })?;
 
         // Close the SQLite read before using the retained, silent CNG context.
-        Ok(encrypted_rows
+        encrypted_rows
             .into_iter()
-            .map(|row| Self::decrypt_ocr_row(row, &decoder))
-            .collect())
+            .map(|row| {
+                if expected_image_hash.is_none() {
+                    return Ok(Self::decrypt_ocr_row(row, &decoder));
+                }
+                let decoded = Self::decode_ocr_row(&row, &decoder).map_err(|_| {
+                    "PRIVACY_REJECTED: An OCR block could not be decrypted.".to_string()
+                })?;
+                Ok(Self::ocr_result(row, decoded))
+            })
+            .collect()
     }
 
     fn decrypt_ocr_row(
-        mut row: EncryptedOcrResultRow,
+        row: EncryptedOcrResultRow,
         decoder: &super::ocr_keys::Decoder<'_>,
     ) -> super::OcrResult {
-        let decoded = match (row.text_enc.as_deref(), row.text_key_encrypted.as_deref()) {
-            (Some(data), Some(key)) => decoder.decrypt_record(data, key).unwrap_or_default(),
-            _ => super::ocr_keys::DecodedRecord::default(),
-        };
+        let decoded = Self::decode_ocr_row(&row, decoder).unwrap_or_default();
+        Self::ocr_result(row, decoded)
+    }
+
+    fn decode_ocr_row(
+        row: &EncryptedOcrResultRow,
+        decoder: &super::ocr_keys::Decoder<'_>,
+    ) -> Result<super::ocr_keys::DecodedRecord, BackgroundReadError> {
+        match (row.text_enc.as_deref(), row.text_key_encrypted.as_deref()) {
+            (Some(data), Some(key)) => decoder.decrypt_record(data, key),
+            _ => Err(BackgroundReadError::Other(
+                "Missing OCR ciphertext or key".into(),
+            )),
+        }
+    }
+
+    fn ocr_result(
+        mut row: EncryptedOcrResultRow,
+        decoded: super::ocr_keys::DecodedRecord,
+    ) -> super::OcrResult {
         if let Some(metadata) = decoded.metadata {
             row.confidence = metadata.confidence;
             row.box_coords = metadata.box_coords.map(Vec::from).to_vec();
