@@ -1632,7 +1632,7 @@ async fn generate_inner(
         None
     };
     let settings = if let Some(run) = &protected {
-        run.config.settings.clone()
+        run.config.settings.clone().current_defaults()
     } else {
         storage
             .recap_read_background::<RecapSettings>("settings", "settings", None)?

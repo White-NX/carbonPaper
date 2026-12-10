@@ -676,11 +676,13 @@ mod tests {
     }
 
     fn provider(kind: ProviderKind, base_url: String) -> ResolvedProvider {
+        let api_key =
+            crate::ai::config::BoundApiKey::for_provider(kind, &base_url, "secret".into()).unwrap();
         ResolvedProvider {
             kind,
             base_url,
             model: "m".into(),
-            api_key: Some("secret".into()),
+            api_key: Some(api_key),
             tool_calling: ToolCalling::Unknown,
             context_tokens: super::super::config::DEFAULT_CONTEXT_TOKENS,
             ..Default::default()

@@ -59,6 +59,7 @@ pub(crate) struct SavedEvidence {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RecapConfig {
     pub settings: RecapSettings,
+    #[serde(deserialize_with = "crate::ai::config::deserialize_staged_provider")]
     pub provider: ResolvedProvider,
     pub remote_consent: bool,
     pub ai_hash: String,

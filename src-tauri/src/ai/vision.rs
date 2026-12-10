@@ -97,7 +97,7 @@ fn cache_binding(app: &tauri::AppHandle, provider: &ResolvedProvider) -> [u8; 32
         provider.kind,
         provider.base_url.as_str(),
         provider.model.as_str(),
-        provider.api_key.as_deref(),
+        provider.checked_api_key().ok().flatten(),
         data_dir,
         storage.db_generation(),
         filter.get_config(),
