@@ -340,10 +340,16 @@ impl CredentialManagerState {
 
     /// Returns whether the authenticated UI session is still valid.
     pub fn is_session_valid(&self) -> bool {
+        self.valid_session_marker().is_some()
+    }
+
+    /// Check expiry and identify the unlock under the same authentication lock.
+    pub(crate) fn valid_session_marker(&self) -> Option<std::time::Instant> {
         let last_auth = self
             .last_auth_time
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let auth_time = (*last_auth)?;
         let in_foreground = *self
             .app_in_foreground
             .lock()
@@ -353,21 +359,9 @@ impl CredentialManagerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        match *last_auth {
-            Some(auth_time) => {
-                // Backgrounding invalidates the UI session unless expiry is disabled.
-                if !in_foreground && timeout_secs != -1 {
-                    return false;
-                }
-                // A timeout of -1 keeps the foreground session valid indefinitely.
-                if timeout_secs == -1 {
-                    return true;
-                }
-                // Enforce elapsed-time expiry for foreground sessions.
-                auth_time.elapsed().as_secs() < timeout_secs as u64
-            }
-            None => false,
-        }
+        (timeout_secs == -1
+            || (in_foreground && auth_time.elapsed().as_secs() < timeout_secs as u64))
+            .then_some(auth_time)
     }
 
     /// Returns whether the user authenticated within the specified window.

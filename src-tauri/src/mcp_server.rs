@@ -5,7 +5,7 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::post,
@@ -18,6 +18,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::time::Instant;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use tower_http::cors::CorsLayer;
 
@@ -174,11 +175,24 @@ struct McpServerInner {
     token_hash: [u8; 32],
 }
 
+const INTERACTIVE_AUTH_REQUIRED: &str = "AUTH_REQUIRED: This request requires the current CarbonPaper unlock. Unlock the app if needed, then retry the request.";
+
 fn require_authenticated_session(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let credential_state = app_handle.state::<Arc<CredentialManagerState>>();
-    crate::commands::check_auth_required(&credential_state).map_err(|_| {
-        "AUTH_REQUIRED: CarbonPaper is locked. User needs to complete CNG authentication in the app before retrying this MCP request.".to_string()
-    })
+    let credentials = app_handle.state::<Arc<CredentialManagerState>>();
+    credentials
+        .valid_session_marker()
+        .map(|_| ())
+        .ok_or_else(|| INTERACTIVE_AUTH_REQUIRED.into())
+}
+
+fn require_same_session(
+    credentials: &CredentialManagerState,
+    admitted: Instant,
+) -> Result<(), String> {
+    if credentials.valid_session_marker() != Some(admitted) {
+        return Err(INTERACTIVE_AUTH_REQUIRED.into());
+    }
+    Ok(())
 }
 
 // ==================== JSON-RPC types ====================
@@ -285,10 +299,7 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 async fn handle_mcp(
     State(state): State<Arc<McpServerInner>>,
     Json(req): Json<JsonRpcRequest>,
-) -> (StatusCode, HeaderMap, Json<JsonRpcResponse>) {
-    let mut headers = HeaderMap::new();
-    headers.insert("content-type", "application/json".parse().unwrap());
-
+) -> Response {
     tracing::info!("MCP request: method={}", req.method);
 
     let resp = match req.method.as_str() {
@@ -296,14 +307,14 @@ async fn handle_mcp(
         "notifications/initialized" => JsonRpcResponse::success(req.id, serde_json::json!({})),
         "ping" => JsonRpcResponse::success(req.id, serde_json::json!({})),
         "tools/list" => handle_tools_list(req.id),
-        "tools/call" => handle_tools_call(&state, req.id, req.params).await,
+        "tools/call" => return handle_tools_call(&state, req.id, req.params).await,
         other => {
             tracing::warn!("MCP unknown method: {}", other);
             JsonRpcResponse::error(req.id, -32601, "Method not found".to_string())
         }
     };
 
-    (StatusCode::OK, headers, Json(resp))
+    Json(resp).into_response()
 }
 
 fn handle_initialize(id: Option<Value>) -> JsonRpcResponse {
@@ -358,6 +369,26 @@ mod tool_list_tests {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn interactive_delivery_requires_the_original_unexpired_unlock() {
+    let credentials = CredentialManagerState::new(std::path::PathBuf::new());
+    credentials.set_session_timeout(-1);
+    credentials.update_auth_time();
+    let admitted = credentials.valid_session_marker().unwrap();
+    assert!(require_same_session(&credentials, admitted).is_ok());
+
+    credentials.invalidate_session();
+    assert!(require_same_session(&credentials, admitted).is_err());
+    credentials.update_auth_time();
+    let new_session = credentials.valid_session_marker().unwrap();
+    assert!(require_same_session(&credentials, admitted).is_err());
+    assert!(require_same_session(&credentials, new_session).is_ok());
+
+    credentials.set_session_timeout(0);
+    assert!(require_same_session(&credentials, new_session).is_err());
+}
+
 // ==================== Tool dispatch ====================
 
 macro_rules! define_mcp_tool_dispatch {
@@ -402,10 +433,35 @@ pub async fn call_tool(
     tool_name: &str,
     args: Value,
 ) -> Result<Value, String> {
+    call_tool_with_session(app_handle, tool_name, args, std::convert::identity).await?
+}
+
+/// HTTP prepares its serialized response before rechecking authorization. The
+/// in-process caller likewise receives its result only after the final check.
+async fn call_tool_with_session<T>(
+    app_handle: &tauri::AppHandle,
+    tool_name: &str,
+    args: Value,
+    prepare: impl FnOnce(Result<Value, String>) -> T,
+) -> Result<T, String> {
     if crate::maintenance::is_active() {
         return Err(crate::maintenance::MAINTENANCE_IN_PROGRESS.into());
     }
     mcp_contract::validate_arguments(tool_name, &args)?;
+    let credentials = app_handle.state::<Arc<CredentialManagerState>>();
+    let admitted = credentials
+        .valid_session_marker()
+        .ok_or(INTERACTIVE_AUTH_REQUIRED)?;
+    let response = prepare(evaluate_tool(app_handle, tool_name, args).await);
+    require_same_session(&credentials, admitted)?;
+    Ok(response)
+}
+
+async fn evaluate_tool(
+    app_handle: &tauri::AppHandle,
+    tool_name: &str,
+    args: Value,
+) -> Result<Value, String> {
     let filter = app_handle.state::<Arc<SensitiveFilterState>>();
     let privacy_revision = if mcp_contract::is_write_tool(tool_name) {
         None
@@ -426,10 +482,13 @@ async fn handle_tools_call(
     state: &McpServerInner,
     id: Option<Value>,
     params: Option<Value>,
-) -> JsonRpcResponse {
+) -> Response {
     let params = match params {
         Some(p) => p,
-        None => return JsonRpcResponse::error(id, -32602, "Missing params".into()),
+        None => {
+            return Json(JsonRpcResponse::error(id, -32602, "Missing params".into()))
+                .into_response()
+        }
     };
 
     let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -440,9 +499,14 @@ async fn handle_tools_call(
 
     tracing::info!("MCP tools/call: tool={}", tool_name);
 
-    let result = call_tool(&state.app_handle, tool_name, args).await;
-
-    tool_call_response(id, result)
+    match call_tool_with_session(&state.app_handle, tool_name, args, |result| {
+        Json(tool_call_response(id.clone(), result)).into_response()
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => Json(tool_call_response(id, Err(error))).into_response(),
+    }
 }
 
 fn tool_call_response(id: Option<Value>, result: Result<Value, String>) -> JsonRpcResponse {
