@@ -19,6 +19,8 @@ export default function AgentAccessSection() {
     loading,
     restoreLoading,
     error,
+    privacyFilterAvailable,
+    handleRetryPrivacyDictionaries,
     showPrivacyDialog,
     setShowPrivacyDialog,
     confirmText,
@@ -76,6 +78,8 @@ export default function AgentAccessSection() {
         mode={mode}
         restoreLoading={restoreLoading}
         error={error}
+        privacyFilterAvailable={privacyFilterAvailable}
+        onRetryPrivacyDictionaries={handleRetryPrivacyDictionaries}
         tokenCopied={tokenCopied}
         agentPromptCopied={agentPromptCopied}
         diagnosticsCopied={diagnosticsCopied}

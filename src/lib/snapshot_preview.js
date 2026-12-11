@@ -76,56 +76,46 @@ export function normalizeSnapshotPreviewItem(item, options = {}) {
   };
 }
 
-export function sanitizeSnapshotPreviewItem(item) {
-  if (!item) return null;
-  const screenshotId = getSnapshotScreenshotId(item);
-  const imagePath = pickFirst(item.image_path, item.path, item.metadata?.image_path);
-  const createdAt = previewCreatedAt(item);
-
-  const metadata = {};
-  const metadataFields = [
-    ['screenshot_id', screenshotId],
-    ['image_path', imagePath],
-    ['created_at', createdAt],
-    ['process_name', pickFirst(item.process_name, item.appName, item.metadata?.process_name)],
-    ['window_title', pickFirst(item.window_title, item.windowTitle, item.metadata?.window_title)],
-    ['category', pickFirst(item.category, item.metadata?.category)],
-  ];
-  metadataFields.forEach(([key, value]) => {
-    if (value !== null && value !== undefined && value !== '') metadata[key] = value;
-  });
-
-  return {
-    ...explicitCaptureTime(item),
-    screenshot_id: screenshotId,
-    id: screenshotId,
-    image_path: imagePath,
-    path: imagePath,
-    created_at: createdAt,
-    process_name: pickFirst(item.process_name, item.appName, item.metadata?.process_name),
-    window_title: pickFirst(item.window_title, item.windowTitle, item.metadata?.window_title),
-    category: pickFirst(item.category, item.metadata?.category),
-    sourceLabel: pickFirst(item.sourceLabel, item.source?.label),
-    sourceDetail: pickFirst(item.sourceDetail, item.source?.detail),
-    sourceType: pickFirst(item.sourceType, item.source?.type),
-    similarity: item.similarity ?? null,
-    rerank_score: item.rerank_score ?? null,
-    assigned_at: item.assigned_at ?? null,
-    metadata,
-  };
+export function snapshotPreviewRestoreIds(state) {
+  const tabs = Array.isArray(state?.tabs) ? state.tabs : [];
+  const ids = [...new Set(tabs.map(getSnapshotScreenshotId).filter((id) => id !== null))]
+    .slice(-SNAPSHOT_PREVIEW_TAB_LIMIT);
+  const activeId = ids.find((id) => `id:${id}` === state?.activeKey) ?? ids[0] ?? null;
+  return { ids, activeId };
 }
 
-export function sanitizeSnapshotPreviewState(state = {}) {
-  const tabs = Array.isArray(state.tabs)
-    ? state.tabs.map(sanitizeSnapshotPreviewItem).filter((tab) => getSnapshotPreviewKey(tab))
-    : [];
-  const activeKey = state.activeKey && tabs.some((tab) => getSnapshotPreviewKey(tab) === state.activeKey)
-    ? state.activeKey
-    : (tabs[0] ? getSnapshotPreviewKey(tabs[0]) : null);
+export function persistSnapshotPreviewState(state) {
+  const restore = snapshotPreviewRestoreIds(state);
+  try {
+    if (restore.ids.length) {
+      localStorage.setItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY, JSON.stringify(restore));
+    } else {
+      localStorage.removeItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY);
+    }
+  } catch { /* The live preview uses window events even without WebView storage. */ }
+}
 
-  return {
-    tabs,
-    activeKey,
-    updatedAt: state.updatedAt || Date.now(),
-  };
+/** Also replaces any older state that included titles, paths and search terms. */
+export function readSnapshotPreviewState() {
+  try {
+    const raw = localStorage.getItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY);
+    if (raw !== null) {
+      const stored = JSON.parse(raw);
+      const restore = snapshotPreviewRestoreIds(Array.isArray(stored?.ids) ? {
+        tabs: stored.ids.map((id) => ({ screenshot_id: id })),
+        activeKey: `id:${stored.activeId}`,
+      } : stored);
+      if (!restore.ids.length || JSON.stringify(restore) !== raw) {
+        localStorage.removeItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY);
+        if (restore.ids.length) localStorage.setItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY, JSON.stringify(restore));
+      }
+      return {
+        tabs: restore.ids.map((id) => ({ screenshot_id: id })),
+        activeKey: restore.activeId === null ? null : `id:${restore.activeId}`,
+      };
+    }
+  } catch {
+    try { localStorage.removeItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY); } catch { }
+  }
+  return { tabs: [], activeKey: null };
 }

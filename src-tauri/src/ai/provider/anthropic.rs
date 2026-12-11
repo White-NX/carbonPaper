@@ -14,21 +14,10 @@ use super::{
     ChatRequest, ChatResponse, Message, ProviderError, StreamEvent, ToolCall, Usage,
     STREAM_IDLE_TIMEOUT,
 };
-use crate::ai::config::ResolvedProvider;
+use crate::ai::config::{completion_endpoint, ResolvedProvider};
 
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8_192;
-
-pub(super) fn endpoint(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    if base.ends_with("/messages") {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{base}/messages")
-    } else {
-        format!("{base}/v1/messages")
-    }
-}
 
 pub(super) fn request_body(model: &str, request: &ChatRequest) -> Value {
     let mut system = Vec::new();
@@ -162,11 +151,16 @@ pub(super) async fn complete(
     request: &ChatRequest,
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
 ) -> Result<ChatResponse, ProviderError> {
+    let url = completion_endpoint(provider.kind, &provider.base_url)
+        .map_err(ProviderError::BadRequest)?;
     let mut http = client
-        .post(endpoint(&provider.base_url))
+        .post(url)
         .header("anthropic-version", API_VERSION)
         .json(&request_body(&provider.model, request));
-    if let Some(key) = provider.api_key.as_deref() {
+    if let Some(key) = provider
+        .checked_api_key()
+        .map_err(ProviderError::BadRequest)?
+    {
         http = http.header("x-api-key", key);
     }
     let response = tokio::time::timeout(STREAM_IDLE_TIMEOUT, http.send())
@@ -415,6 +409,11 @@ mod tests {
 
     #[test]
     fn endpoint_accepts_the_common_base_url_forms() {
+        let endpoint = |base| {
+            completion_endpoint(crate::ai::config::ProviderKind::Anthropic, base)
+                .unwrap()
+                .to_string()
+        };
         assert_eq!(
             endpoint("https://api.anthropic.com"),
             "https://api.anthropic.com/v1/messages"

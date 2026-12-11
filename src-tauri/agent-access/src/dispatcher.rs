@@ -5,8 +5,8 @@ use crate::{
     pii,
     repository::AgentRepository,
     sensitive_filter::{
-        filter_identity, filter_joined_text, filter_segment, filter_segment_with_findings,
-        filter_url, Rejected, SensitiveFilterState,
+        filter_identity, filter_joined_text, filter_segment_with_findings, filter_url,
+        filter_visible_link, Rejected, SensitiveFilterState,
     },
     types::*,
 };
@@ -51,13 +51,10 @@ pub(crate) fn clean_snapshot(
     if let Some(text) = v.page_url.take() {
         v.page_url = Some(filter_url(filter, mode, &text)?);
     }
-    let mut links = Vec::new();
+    let mut links = Vec::with_capacity(v.visible_links.len());
     for link in v.visible_links {
-        if let Some(text) = filter_segment(filter, mode, &link.text, pii::Context::default())? {
-            links.push(TextLink {
-                text,
-                url: filter_url(filter, mode, &link.url)?,
-            });
+        if let Some((text, url)) = filter_visible_link(filter, mode, &link.text, &link.url)? {
+            links.push(TextLink { text, url });
         }
     }
     v.visible_links = links;

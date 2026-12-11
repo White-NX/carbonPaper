@@ -414,6 +414,25 @@ fn handle_message(
             }
             response
         }
+        "bind_capture" => {
+            let response = send_to_pipe(
+                &ctx.client,
+                pipe_name,
+                &serde_json::json!({
+                    "command": "bind_extension_capture",
+                    "ipc_protocol_version": IPC_PROTOCOL_VERSION,
+                    "auth_token": auth_token,
+                    "nmh_pid": std::process::id(),
+                    "capture_id": msg.get("capture_id"),
+                    "target": msg.get("target"),
+                }),
+            );
+            serde_json::json!({
+                "type": "capture_bound",
+                "capture_id": msg.get("capture_id"),
+                "accepted": response["status"] == "success" && response["data"]["bound"] == true,
+            })
+        }
         "save_screenshot" => {
             // Complete message with all data
             let image_data = match msg.get("image_data").and_then(|v| v.as_str()) {
@@ -445,37 +464,21 @@ fn handle_message(
                 }
             }
 
-            // The browser identity comes from the NMH's own process-tree
-            // detection — the extension's UA-sniffed value reports every
-            // Chromium fork as "chrome.exe", so it's only a fallback.
-            let browser_name = ctx
-                .browser
-                .as_ref()
-                .map(|b| b.exe_name.clone())
-                .or_else(|| {
-                    msg.get("browser_name")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| "browser-extension".to_string());
-
             let pipe_request = serde_json::json!({
                 "command": "save_extension_screenshot",
                 "ipc_protocol_version": IPC_PROTOCOL_VERSION,
                 "auth_token": auth_token,
                 "image_data": image_data,
                 "image_hash": image_hash,
-                "width": msg.get("width").and_then(|v| v.as_i64()).unwrap_or(0),
-                "height": msg.get("height").and_then(|v| v.as_i64()).unwrap_or(0),
-                "page_url": msg.get("page_url").and_then(|v| v.as_str()).unwrap_or(""),
-                "page_title": msg.get("page_title").and_then(|v| v.as_str()).unwrap_or(""),
+                "capture_id": msg.get("capture_id"),
+                "target": msg.get("target"),
+                "document_title": msg.get("document_title"),
                 "page_icon": msg.get("page_icon").and_then(|v| v.as_str()),
                 "visible_links": msg.get("visible_links"),
-                "browser_name": browser_name,
                 "nmh_pid": std::process::id(),
             });
 
-            let response = send_to_pipe(&ctx.client, pipe_name, &pipe_request);
+            let mut response = send_to_pipe(&ctx.client, pipe_name, &pipe_request);
 
             // App restart rotates the token — mark unregistered so the next
             // save (or the heartbeat) re-registers with the fresh token.
@@ -486,6 +489,8 @@ fn handle_message(
                 }
             }
 
+            response["type"] = "capture_saved".into();
+            response["capture_id"] = msg.get("capture_id").cloned().unwrap_or_default();
             response
         }
         "ping" => {
@@ -540,16 +545,20 @@ fn start_command_pipe_thread(stdout_mutex: Arc<Mutex<io::Stdout>>, cmd_pipe_name
 const CMD_PIPE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn forward_capture_command(request: &serde_json::Value, stdout: &mut impl Write) -> io::Result<()> {
-    if request["command"] != "request_capture"
-        || request["ipc_protocol_version"] != IPC_PROTOCOL_VERSION
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid NMH capture command",
-        ));
-    }
-    let data = serde_json::to_vec(&serde_json::json!({"type": "capture_request"}))
-        .map_err(io::Error::other)?;
+    let capture_id = request["capture_id"]
+        .as_str()
+        .filter(|id| {
+            request["command"] == "request_capture"
+                && request["ipc_protocol_version"] == IPC_PROTOCOL_VERSION
+                && id.len() == 32
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid NMH capture command"))?;
+    let data = serde_json::to_vec(&serde_json::json!({
+        "type": "capture_request",
+        "capture_id": capture_id,
+    }))
+    .map_err(io::Error::other)?;
     nmh_pipe::write_frame(stdout, &data)?;
     stdout.flush()
 }
@@ -783,9 +792,11 @@ mod tests {
     #[test]
     fn capture_command_preserves_the_browser_native_message_contract() {
         let mut output = Vec::new();
+        let capture_id = "01".repeat(16);
         forward_capture_command(
             &serde_json::json!({
                 "command": "request_capture", "ipc_protocol_version": IPC_PROTOCOL_VERSION,
+                "capture_id": capture_id,
             }),
             &mut output,
         )
@@ -793,11 +804,12 @@ mod tests {
         let payload = read_pipe_frame(&mut output.as_slice()).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
-            serde_json::json!({"type": "capture_request"})
+            serde_json::json!({"type": "capture_request", "capture_id": capture_id})
         );
 
         for request in [
             serde_json::json!({"command": "request_capture"}),
+            serde_json::json!({"command": "request_capture", "ipc_protocol_version": IPC_PROTOCOL_VERSION}),
             serde_json::json!({"command": "other", "ipc_protocol_version": IPC_PROTOCOL_VERSION}),
         ] {
             let mut rejected = Vec::new();

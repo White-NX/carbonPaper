@@ -4,7 +4,7 @@ use super::{
     selection::excerpt,
     types::*,
 };
-use crate::ai::config::{is_local_url, AiSettings};
+use crate::ai::config::{is_local_url, screening_endpoint, AiSettings};
 use chrono::Local;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -64,6 +64,8 @@ pub(super) async fn screen(
     if !ai.remote_consent && !is_local_url(&settings.base_url) {
         return Err("AI_REMOTE_CONSENT_REQUIRED".into());
     }
+    let url = screening_endpoint(&settings.base_url)?;
+    let api_key = settings.checked_api_key(&url)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(40))
@@ -127,12 +129,11 @@ pub(super) async fn screen(
             &ctx.settings,
             ctx.generation,
         )?;
-        let url = format!("{}/systemone", settings.base_url.trim_end_matches('/'));
         let submitted = std::sync::atomic::AtomicBool::new(false);
         let response: Value = guarded(ctx, async {
             ctx.check_before_request()?;
-            let mut request = client.post(&url).json(&body);
-            if let Some(key) = settings.api_key.as_deref().filter(|k| !k.is_empty()) {
+            let mut request = client.post(url.clone()).json(&body);
+            if let Some(key) = api_key {
                 request = request.bearer_auth(key);
             }
             submitted.store(true, std::sync::atomic::Ordering::SeqCst);

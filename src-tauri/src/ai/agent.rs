@@ -11,6 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
+use tauri::Manager;
 
 use super::config::{ImageInput, ResolvedProvider, ToolCalling};
 use super::context::{self, TurnContext};
@@ -20,6 +22,8 @@ use super::provider::{
 };
 use super::tools::{self, SnapshotRef, ToolOutcome, ToolScope};
 use super::vision::{self, ImageBudget};
+use crate::sensitive_filter::SensitiveFilterState;
+use crate::storage::StorageState;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AgentLimits {
@@ -221,6 +225,10 @@ pub async fn run(
     sink: &mut (dyn FnMut(AgentEvent) + Send),
     cancel: &Cancellation,
 ) -> Result<AgentOutcome, ProviderError> {
+    let filter = app_handle.state::<Arc<SensitiveFilterState>>();
+    filter
+        .require_dictionaries()
+        .map_err(|_| ProviderError::PrivacyFilterUnavailable)?;
     let client = provider::http_client().map_err(ProviderError::Network)?;
     let mut specs = tools::specs(limits.tool_scope);
     let images_enabled = limits.tool_scope == ToolScope::ReadOnly
@@ -307,6 +315,26 @@ pub async fn run(
             provider_config.kind,
             provider_config.context_tokens,
         )?;
+        while request
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::SnapshotImage { .. }))
+        {
+            vision::check_permission(app_handle, provider_config)
+                .map_err(|_| ProviderError::ImagesDisabled)?;
+            let storage = app_handle.state::<Arc<StorageState>>();
+            // Fitting the context can take time. Check again at dispatch so
+            // an edit or deletion during fitting also suppresses the pixels.
+            if !vision::discard_stale_images(&storage, &mut request.messages) {
+                break;
+            }
+            context::fit_request(
+                &mut request,
+                &mut current_question,
+                provider_config.kind,
+                provider_config.context_tokens,
+            )?;
+        }
         // Persist pruning so the same old material is not reintroduced at the
         // next tool step. The frontend still keeps its complete display history.
         messages = request
@@ -314,15 +342,10 @@ pub async fn run(
             .iter()
             .map(vision::image_reference)
             .collect();
-        if request
-            .messages
-            .iter()
-            .any(|m| matches!(m, Message::SnapshotImage { .. }))
-        {
-            vision::check_permission(app_handle, provider_config)
-                .map_err(|_| ProviderError::ImagesDisabled)?;
-        }
 
+        filter
+            .require_dictionaries()
+            .map_err(|_| ProviderError::PrivacyFilterUnavailable)?;
         let response = complete_step(
             &client,
             provider_config,
@@ -657,6 +680,7 @@ mod tests {
                         handle: "retained-image".into(),
                         call_id: "view".into(),
                         screenshot_id: 7,
+                        image_hash: "version-7".into(),
                         image: super::super::provider::ImagePayload {
                             data: std::sync::Arc::from("synthetic-pixels"),
                             mime_type: "image/png".into(),

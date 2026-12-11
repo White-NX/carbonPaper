@@ -118,6 +118,8 @@ describe('backup cancellation', () => {
 it.each([
   ['BACKUP_LEGACY_DEVICE_REQUIRED', 'settings.backup.error_legacy_device'],
   ['BACKUP_INCORRECT_PASSWORD_OR_CORRUPT', 'settings.backup.error_password_or_corrupt'],
+  ['BACKUP_INSUFFICIENT_SPACE', 'settings.backup.error_insufficient_space'],
+  ['BACKUP_METADATA_TOO_LARGE: backup_manifest.json', 'settings.backup.error_metadata_too_large'],
   ['BACKUP_UNDECLARED_MISSING_SCREENSHOT: id=7', 'settings.backup.error_incomplete'],
 ])('translates %s into a recovery explanation', async (failure, translation) => {
   const { result, operation } = await startBackup('import');

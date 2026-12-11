@@ -273,18 +273,44 @@ impl CaptureState {
         *guard = None;
     }
 
-    /// Loads user-defined exclusion settings (processes and titles) from the `monitor_filters.json` file.
-    pub fn load_exclusion_settings(&self, data_dir: &std::path::Path) {
-        if let Err(error) = self.ensure_exclusion_settings_loaded(data_dir) {
-            tracing::warn!("Could not load capture filters: {error}");
-        }
+    pub(crate) fn invalidate_exclusion_settings(&self) {
+        *self
+            .exclusion_settings_directory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn ensure_exclusion_settings_loaded(
         &self,
         data_dir: &std::path::Path,
     ) -> Result<(), String> {
-        self.refresh_exclusion_settings(data_dir, || true)
+        let mut directory = self
+            .exclusion_settings_directory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if directory.as_deref() == Some(data_dir) {
+            return Ok(());
+        }
+        self.load_filters_locked(data_dir, &mut directory, || true)
+    }
+
+    pub(crate) fn with_capture_filters<T>(
+        &self,
+        data_dir: &std::path::Path,
+        evaluate: impl FnOnce(&ExclusionSettings) -> T,
+    ) -> Option<T> {
+        let directory = self
+            .exclusion_settings_directory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if directory.as_deref() != Some(data_dir) {
+            return None;
+        }
+        let settings = self
+            .exclusion_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(evaluate(&settings))
     }
 
     pub(crate) fn refresh_exclusion_settings(
@@ -308,23 +334,35 @@ impl CaptureState {
         directory: &mut Option<std::path::PathBuf>,
         admitted: impl Fn() -> bool,
     ) -> Result<(), String> {
+        *directory = None;
         let mut next = ExclusionSettings::default();
-        match std::fs::read_to_string(data_dir.join("monitor_filters.json")) {
+        let path = data_dir.join("monitor_filters.json");
+        match std::fs::read_to_string(&path) {
             Ok(content) => {
-                let payload: serde_json::Value =
+                let mut payload: serde_json::Map<String, serde_json::Value> =
                     serde_json::from_str(&content).map_err(|e| e.to_string())?;
-                Self::patch_filters(
-                    &mut next,
-                    payload
-                        .get("processes")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok()),
-                    payload
-                        .get("titles")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok()),
-                    payload.get("ignore_protected").and_then(|v| v.as_bool()),
-                );
+                let processes = payload
+                    .remove("processes")
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let titles = payload
+                    .remove("titles")
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let ignore_protected = payload
+                    .remove("ignore_protected")
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                Self::patch_filters(&mut next, processes, titles, ignore_protected);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && data_dir.is_dir()
+                    && std::fs::symlink_metadata(&path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
             Err(error) => return Err(error.to_string()),
         }
         if !admitted() {
@@ -456,14 +494,15 @@ impl CaptureState {
             next.user_excluded_processes.insert(process);
         }
         Self::persist_filters(data_dir, &next)?;
-        if !admitted() {
-            return Err("AUTH_REQUIRED".into());
-        }
         *self
             .exclusion_settings
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = next;
-        Ok(())
+        if admitted() {
+            Ok(())
+        } else {
+            Err("AUTH_REQUIRED".into())
+        }
     }
 
     fn patch_filters(
@@ -874,7 +913,6 @@ pub(crate) fn usage_window_excluded(
     }
 
     let title = &info.title;
-    let title_lower = title.to_lowercase();
 
     // Hardcoded keyword matching (case-sensitive, matching Python behavior)
     for kw in &settings.exclusion_keywords {
@@ -891,10 +929,8 @@ pub(crate) fn usage_window_excluded(
     }
 
     // User-defined title exclusion (case-insensitive)
-    for user_kw in &settings.user_excluded_titles {
-        if !user_kw.is_empty() && title_lower.contains(user_kw.as_str()) {
-            return true;
-        }
+    if user_excludes_title(settings, title) {
+        return true;
     }
 
     // Protected window check
@@ -904,6 +940,17 @@ pub(crate) fn usage_window_excluded(
 
     // User-defined process name exclusion
     settings.user_excluded_processes.contains(process)
+}
+
+pub(crate) fn user_excludes_title(settings: &ExclusionSettings, value: &str) -> bool {
+    if settings.user_excluded_titles.is_empty() {
+        return false;
+    }
+    let value = value.to_lowercase();
+    settings
+        .user_excluded_titles
+        .iter()
+        .any(|rule| !rule.is_empty() && value.contains(rule))
 }
 
 // ==================== dHash ====================
@@ -1398,6 +1445,7 @@ pub async fn run_capture_loop(
     capture_state: Arc<CaptureState>,
     storage: Arc<StorageState>,
     app: tauri::AppHandle,
+    session_id: u64,
 ) {
     tracing::info!("Rust capture loop started");
 
@@ -1410,6 +1458,7 @@ pub async fn run_capture_loop(
     let mut history_hashes: Vec<DHash> = Vec::new();
     let mut icon_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut current_process_identity: Option<ProcessIdentity> = None;
+    let mut waiting_for_filters = false;
     let office_runtime = app.state::<Arc<OfficeRuntimeState>>().inner().clone();
 
     // Load config
@@ -1456,6 +1505,21 @@ pub async fn run_capture_loop(
             }
             continue;
         }
+        let data_dir = storage
+            .data_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Err(error) = capture_state.ensure_exclusion_settings_loaded(&data_dir) {
+            if !waiting_for_filters {
+                capture_state.clear_wgc_session("capture_filters_unavailable");
+                tracing::warn!("Waiting for capture filters: {error}");
+                waiting_for_filters = true;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            continue;
+        }
+        waiting_for_filters = false;
 
         // Get active window
         let mut window_info = match get_active_window_info() {
@@ -1471,15 +1535,12 @@ pub async fn run_capture_loop(
         }
 
         // Exclusion check
+        if capture_state
+            .with_capture_filters(&data_dir, |settings| !is_excluded(&window_info, settings))
+            != Some(true)
         {
-            let settings = capture_state
-                .exclusion_settings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if is_excluded(&window_info, &settings) {
-                last_window_fingerprint = Some(base_window_fingerprint);
-                continue;
-            }
+            last_window_fingerprint = Some(base_window_fingerprint);
+            continue;
         }
 
         // Process lookup and native child-window fingerprinting are cheap Win32
@@ -1552,15 +1613,13 @@ pub async fn run_capture_loop(
             if !current_window_fingerprint.matches_window_info(&stabilized) {
                 continue;
             }
-            let settings = capture_state
-                .exclusion_settings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if is_excluded(&stabilized, &settings) {
+            if capture_state
+                .with_capture_filters(&data_dir, |settings| !is_excluded(&stabilized, settings))
+                != Some(true)
+            {
                 last_window_fingerprint = Some(current_window_fingerprint);
                 continue;
             }
-            drop(settings);
             window_info = stabilized;
             (process_path, process_name) =
                 process_identity_for_window(&window_info, &mut current_process_identity);
@@ -1642,7 +1701,14 @@ pub async fn run_capture_loop(
                 session.browser_exe_name,
                 session.browser_pid
             );
-            match crate::reverse_ipc::request_extension_capture_session(&session).await {
+            match crate::reverse_ipc::request_extension_capture_session(
+                &session,
+                &window_info,
+                session_id,
+                storage.db_generation(),
+            )
+            .await
+            {
                 Ok(()) => {
                     // Extension confirmed it received the capture request;
                     // skip normal capture for this frame.
@@ -1658,6 +1724,13 @@ pub async fn run_capture_loop(
                         session.browser_exe_name,
                         e
                     );
+                    if !get_active_window_info().is_some_and(|current| {
+                        current.hwnd_raw == window_info.hwnd_raw
+                            && current.pid == window_info.pid
+                            && current.title == window_info.title
+                    }) {
+                        continue;
+                    }
                 }
             }
         }
@@ -1716,6 +1789,12 @@ pub async fn run_capture_loop(
         // Native capture and extension round trips can span a power change.
         // Do not persist a frame after its capture policy has been revoked.
         if !capture_state.accepts_frames(true, crate::power::is_saving_power(&app)) {
+            continue;
+        }
+        if capture_state.with_capture_filters(&data_dir, |settings| {
+            !usage_window_excluded(&window_info, settings, &process_name)
+        }) != Some(true)
+        {
             continue;
         }
         let Some(ocr_slot) = capture_state.try_reserve_ocr_slot() else {
@@ -2372,7 +2451,9 @@ mod tests {
             restored.to_string(),
         )
         .unwrap();
-        state.load_exclusion_settings(directory.path());
+        state
+            .refresh_exclusion_settings(directory.path(), || true)
+            .unwrap();
         assert!(state
             .exclusion_settings
             .lock()
@@ -2425,7 +2506,9 @@ mod tests {
         state
             .toggle_process_exclusion(directory.path(), " chrome ")
             .unwrap();
-        state.load_exclusion_settings(directory.path());
+        state
+            .refresh_exclusion_settings(directory.path(), || true)
+            .unwrap();
         let reopened = CaptureState::new();
         let saved = reopened
             .saved_exclusion_settings(directory.path())
@@ -2444,6 +2527,40 @@ mod tests {
                 .unwrap()["processes"],
             serde_json::json!(["code"])
         );
+    }
+
+    #[test]
+    fn malformed_saved_rules_block_capture_until_the_file_is_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = CaptureState::new();
+        let path = directory.path().join("monitor_filters.json");
+        for invalid in [
+            r#"{"titles": ["private"],"#,
+            r#"{"titles": "private"}"#,
+            r#"["private"]"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(state
+                .ensure_exclusion_settings_loaded(directory.path())
+                .is_err());
+            assert_eq!(state.with_capture_filters(directory.path(), |_| true), None);
+        }
+        std::fs::write(&path, r#"{"titles":["Private"]}"#).unwrap();
+        state
+            .ensure_exclusion_settings_loaded(directory.path())
+            .unwrap();
+        assert_eq!(
+            state.with_capture_filters(directory.path(), |settings| {
+                user_excludes_title(settings, "Private page")
+            }),
+            Some(true)
+        );
+
+        std::fs::write(&path, r#"{"ignore_protected": 1}"#).unwrap();
+        assert!(state
+            .refresh_exclusion_settings(directory.path(), || true)
+            .is_err());
+        assert_eq!(state.with_capture_filters(directory.path(), |_| true), None);
     }
 
     #[test]

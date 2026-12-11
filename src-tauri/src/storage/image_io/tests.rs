@@ -393,13 +393,17 @@ fn assert_bounded_lookup(conn: &Connection, lookup: ImageLookup<'_>, found: bool
     let plan = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {}", lookup.sql()))
         .unwrap()
-        .query_map([lookup.parameter()], |row| row.get::<_, String>(3))
+        .query_map(lookup.parameters(), |row| row.get::<_, String>(3))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
         .join("; ");
     match lookup {
         ImageLookup::Id(_) => assert!(plan.contains("USING INTEGER PRIMARY KEY"), "{plan}"),
+        ImageLookup::Version(..) => assert!(
+            plan.contains("USING INTEGER PRIMARY KEY") || plan.contains("image_hash=?"),
+            "{plan}"
+        ),
         ImageLookup::Path(_) => {
             assert!(plan.contains("idx_screenshots_live_image_path"), "{plan}")
         }
@@ -407,7 +411,7 @@ fn assert_bounded_lookup(conn: &Connection, lookup: ImageLookup<'_>, found: bool
     }
     let mut statement = conn.prepare(lookup.sql()).unwrap();
     let result = statement
-        .query_row([lookup.parameter()], |_| Ok(()))
+        .query_row(lookup.parameters(), |_| Ok(()))
         .optional()
         .unwrap();
     assert_eq!(result.is_some(), found);
@@ -550,13 +554,13 @@ fn compare_image_lookup_queries() {
         let mut statement = conn.prepare(lookup.sql()).unwrap();
         // One warm-up, then three completed queries against the same connection.
         statement
-            .query_row([lookup.parameter()], |_| Ok(()))
+            .query_row(lookup.parameters(), |_| Ok(()))
             .unwrap();
         statement.reset_status(StatementStatus::VmStep);
         let started = Instant::now();
         for _ in 0..3 {
             statement
-                .query_row([lookup.parameter()], |row| {
+                .query_row(lookup.parameters(), |row| {
                     Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
                 })
                 .unwrap();

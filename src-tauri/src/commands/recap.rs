@@ -91,7 +91,7 @@ pub async fn recap_get_usage(
     .map_err(|_| "RECAP_WORKER_FAILED")?
 }
 
-/// Authentication: required. A missing screening key preserves the saved key.
+/// Authentication: required. An unchanged screening endpoint can keep its saved key.
 #[tauri::command]
 pub async fn recap_save_settings(
     app: tauri::AppHandle,
@@ -105,20 +105,7 @@ pub async fn recap_save_settings(
     let old: RecapSettings = storage_state
         .recap_read("settings", "settings", None)?
         .unwrap_or_default();
-    if settings.screening.api_key.is_none() {
-        settings.screening.api_key = old.screening.api_key;
-    }
-    settings.screening.api_key = settings
-        .screening
-        .api_key
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    settings.screening.base_url = settings
-        .screening
-        .base_url
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
+    settings.screening.bind_key_from(&old.screening)?;
     settings.enabled_since = old.enabled_since.or_else(|| {
         settings
             .enabled

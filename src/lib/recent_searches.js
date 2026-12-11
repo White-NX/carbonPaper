@@ -1,64 +1,48 @@
-/**
- * 最近搜索记录。
- *
- * 只存查询词和检索模式，落在 localStorage 里，不经过后端也不落库。
- * 搜索页的着陆区靠它填充，用户可以一键重跑上次的查询。
- */
+import { invoke } from '@tauri-apps/api/core';
+import { withAuth } from './auth_api';
 
-const STORAGE_KEY = 'carbonpaper.recentSearches';
-const MAX_ENTRIES = 8;
+const LEGACY_KEY = 'carbonpaper.recentSearches';
+let legacyEntries = [];
+let pending = Promise.resolve();
 
-function readRaw() {
+// Called at WebView startup, before the lock screen. Keep the old history in
+// memory until the first unlocked write to encrypted storage succeeds.
+export function stageLegacyRecentSearches() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    // localStorage 不可用或内容损坏时当作没有历史，不影响搜索本身。
-    return [];
-  }
+    const raw = localStorage.getItem(LEGACY_KEY);
+    if (raw === null) return;
+    localStorage.removeItem(LEGACY_KEY);
+    const entries = JSON.parse(raw);
+    if (!Array.isArray(entries)) return;
+    legacyEntries = entries.filter((entry) => typeof entry?.query === 'string' && entry.query.trim())
+      .slice(0, 8).map(({ query, mode, at }) => ({
+        query: query.trim(),
+        mode: mode === 'nl' ? 'nl' : 'ocr',
+        at: Number.isSafeInteger(at) ? at : 0,
+      }));
+  } catch { /* An unavailable WebView store or an invalid legacy list has no history to import. */ }
 }
 
-function writeRaw(entries) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
-  } catch {
-    // 写入失败（配额或隐私模式）不需要打扰用户。
-  }
+function updateRecentSearches(action) {
+  // Keep the order of UI actions and only retire the pending legacy import
+  // after an authenticated command succeeds.
+  const result = pending.then(async () => {
+    const entries = await withAuth(() => invoke('storage_recent_searches', { action, legacy: legacyEntries }));
+    legacyEntries = [];
+    return entries;
+  });
+  pending = result.then(() => {}, () => {});
+  return result;
 }
 
-/**
- * 读取最近搜索，最新的排在最前。
- * @returns {{ query: string, mode: string, at: number }[]}
- */
-export function loadRecentSearches() {
-  return readRaw()
-    .filter((entry) => entry && typeof entry.query === 'string' && entry.query.trim())
-    .slice(0, MAX_ENTRIES);
+export const loadRecentSearches = () => updateRecentSearches({ type: 'load' });
+
+export function migrateLegacyRecentSearches() {
+  if (legacyEntries.length) void loadRecentSearches().catch(() => {});
 }
 
-/**
- * 记录一次搜索。同样的查询词只保留最新一条，并移到最前面。
- *
- * @param {string} query 查询词，空字符串会被忽略
- * @param {string} mode 检索模式（ocr / nl）
- * @returns {{ query: string, mode: string, at: number }[]} 更新后的列表
- */
 export function pushRecentSearch(query, mode) {
-  const trimmed = (query || '').trim();
-  if (!trimmed) return loadRecentSearches();
-
-  const rest = readRaw().filter(
-    (entry) => entry && typeof entry.query === 'string' && entry.query.trim() !== trimmed
-  );
-  const next = [{ query: trimmed, mode: mode || 'ocr', at: Date.now() }, ...rest].slice(0, MAX_ENTRIES);
-  writeRaw(next);
-  return next;
+  return updateRecentSearches({ type: 'record', entry: { query, mode, at: Date.now() } });
 }
 
-/** 清空最近搜索。 */
-export function clearRecentSearches() {
-  writeRaw([]);
-  return [];
-}
+export const clearRecentSearches = () => updateRecentSearches({ type: 'clear' });

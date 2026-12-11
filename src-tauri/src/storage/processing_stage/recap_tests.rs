@@ -21,7 +21,14 @@ fn config(storage: &StorageState) -> RecapConfig {
             kind: ProviderKind::OpenaiCompatible,
             base_url: "http://localhost:1234/v1".into(),
             model: "test".into(),
-            api_key: Some("private-api-key".into()),
+            api_key: Some(
+                crate::ai::config::BoundApiKey::for_provider(
+                    ProviderKind::OpenaiCompatible,
+                    "http://localhost:1234/v1",
+                    "private-api-key".into(),
+                )
+                .unwrap(),
+            ),
             tool_calling: ToolCalling::Unknown,
             context_tokens: 32768,
             ..Default::default()
@@ -127,8 +134,8 @@ fn recap_config_and_cross_period_corrections_survive_locked_restart_and_delete_r
             .unwrap()
             .unwrap()
             .provider
-            .api_key
-            .as_deref(),
+            .checked_api_key()
+            .unwrap(),
         Some("private-api-key")
     );
     let saved = storage

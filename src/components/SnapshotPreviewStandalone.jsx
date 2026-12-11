@@ -1,25 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Image as ImageIcon, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import SnapshotPreviewDock from './SnapshotPreviewDock';
+import { checkAuthSession } from '../lib/auth_api';
+import { getTimelineDetails } from '../lib/monitor_api';
 import {
   getSnapshotPreviewKey,
-  sanitizeSnapshotPreviewState,
-  SNAPSHOT_PREVIEW_WINDOW_STATE_KEY,
+  normalizeSnapshotPreviewItem,
+  persistSnapshotPreviewState,
+  readSnapshotPreviewState,
 } from '../lib/snapshot_preview';
-
-function readPreviewState() {
-  try {
-    const raw = localStorage.getItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY);
-    if (!raw) return { tabs: [], activeKey: null };
-    const parsed = JSON.parse(raw);
-    return sanitizeSnapshotPreviewState(parsed);
-  } catch {
-    return { tabs: [], activeKey: null };
-  }
-}
 
 function getSnapshotTitle(tab, t) {
   if (!tab) return t('snapshotPreview.windowTitle');
@@ -76,8 +69,10 @@ function StandaloneTitleBar({ title }) {
 
 export default function SnapshotPreviewStandalone() {
   const { t } = useTranslation();
-  const [tabs, setTabs] = useState(() => readPreviewState().tabs);
-  const [activeKey, setActiveKey] = useState(() => readPreviewState().activeKey);
+  const [tabs, setTabs] = useState([]);
+  const [activeKey, setActiveKey] = useState(null);
+  const [sessionChecked, setSessionChecked] = useState(false);
+  const sessionActiveRef = useRef(false);
   const suppressNextEmitRef = useRef(false);
   const closeTimerRef = useRef(null);
 
@@ -88,14 +83,9 @@ export default function SnapshotPreviewStandalone() {
     const state = {
       tabs: nextTabs,
       activeKey: nextActiveKey,
-      updatedAt: Date.now(),
     };
-    try {
-      localStorage.setItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY, JSON.stringify(sanitizeSnapshotPreviewState(state)));
-      emitTo('main', 'snapshot-preview-state-changed', state).catch(() => {});
-    } catch {
-      // best-effort POC sync
-    }
+    persistSnapshotPreviewState(state);
+    emitTo('main', 'snapshot-preview-state-changed', state).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -108,36 +98,103 @@ export default function SnapshotPreviewStandalone() {
   }, []);
 
   useEffect(() => {
-    document.title = title;
-  }, [title]);
-
-  useEffect(() => {
-    let unlisten;
-    listen('snapshot-preview-state', (event) => {
-      const payload = event.payload || {};
+    let disposed = false;
+    let revoked = false;
+    let checking = false;
+    let pendingState = null;
+    const restore = new AbortController();
+    const applyState = (state) => {
+      if (disposed || !sessionActiveRef.current) return;
       suppressNextEmitRef.current = true;
-      setTabs(Array.isArray(payload.tabs) ? payload.tabs : []);
-      setActiveKey(payload.activeKey || null);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-
-    const handleStorage = (event) => {
-      if (event.key !== SNAPSHOT_PREVIEW_WINDOW_STATE_KEY) return;
-      const next = readPreviewState();
-      suppressNextEmitRef.current = true;
-      setTabs(next.tabs);
-      setActiveKey(next.activeKey);
+      setTabs(state.tabs);
+      setActiveKey(state.activeKey);
+      setSessionChecked(true);
     };
-    window.addEventListener('storage', handleStorage);
+    const revoke = () => {
+      if (disposed || revoked) return;
+      revoked = true;
+      sessionActiveRef.current = false;
+      pendingState = null;
+      restore.abort();
+      // Unmount the dock and its decrypted caches before another UI action.
+      flushSync(() => {
+        setTabs([]);
+        setActiveKey(null);
+        setSessionChecked(true);
+      });
+      persistSnapshotPreviewState(null);
+    };
+
+    const restoreSavedTabs = async () => {
+      const state = readSnapshotPreviewState();
+      if (state.tabs.length) {
+        try {
+          const ids = state.tabs.map((tab) => tab.screenshot_id);
+          const records = await getTimelineDetails(ids, { signal: restore.signal });
+          const byId = new Map(records.map((record) => [record.id, record]));
+          state.tabs = state.tabs.map((tab) => {
+            const record = byId.get(tab.screenshot_id);
+            if (!record) return tab;
+            const { id, image_path, created_at, window_title, process_name, category } = record;
+            return normalizeSnapshotPreviewItem({ id, image_path, created_at, window_title, process_name, category });
+          });
+        } catch { /* An ID-only tab can still load its details when selected. */ }
+      }
+      if (!restore.signal.aborted) applyState(state);
+    };
+
+    const check = async () => {
+      if (disposed || revoked || checking) return;
+      checking = true;
+      const valid = await checkAuthSession({ fresh: true });
+      checking = false;
+      if (disposed || revoked) return;
+      if (!valid) {
+        revoke();
+      } else if (!sessionActiveRef.current) {
+        sessionActiveRef.current = true;
+        if (pendingState) {
+          applyState(pendingState);
+          pendingState = null;
+        } else {
+          void restoreSavedTabs();
+        }
+        emitTo('main', 'snapshot-preview-ready').catch(() => {});
+      }
+    };
+
+    const subscriptions = [
+      listen('auth-session-changed', ({ payload }) => { if (payload !== true) revoke(); }),
+      listen('snapshot-preview-state', ({ payload }) => {
+        if (disposed || revoked) return;
+        restore.abort();
+        const state = { tabs: Array.isArray(payload?.tabs) ? payload.tabs : [], activeKey: payload?.activeKey || null };
+        if (sessionActiveRef.current) applyState(state);
+        else pendingState = state;
+      }),
+    ];
+    let timer;
+    Promise.all(subscriptions).then(() => {
+      if (disposed || revoked) return;
+      void check();
+      timer = setInterval(check, 1000);
+      window.addEventListener('focus', check);
+    }).catch(revoke);
+    window.addEventListener('cp-auth-required', revoke);
 
     return () => {
-      if (unlisten) unlisten();
-      window.removeEventListener('storage', handleStorage);
+      disposed = true;
+      sessionActiveRef.current = false;
+      restore.abort();
+      clearInterval(timer);
+      subscriptions.forEach((subscription) => subscription.then((dispose) => dispose()).catch(() => {}));
+      window.removeEventListener('focus', check);
+      window.removeEventListener('cp-auth-required', revoke);
     };
   }, []);
 
   useEffect(() => {
+    if (!sessionChecked) return undefined;
     if (tabs.length > 0) {
       if (closeTimerRef.current) {
         clearTimeout(closeTimerRef.current);
@@ -156,9 +213,10 @@ export default function SnapshotPreviewStandalone() {
         closeTimerRef.current = null;
       }
     };
-  }, [tabs.length]);
+  }, [sessionChecked, tabs.length]);
 
   useEffect(() => {
+    if (!sessionActiveRef.current) return;
     if (suppressNextEmitRef.current) {
       suppressNextEmitRef.current = false;
       return;
@@ -189,7 +247,7 @@ export default function SnapshotPreviewStandalone() {
 
   const openInMainPreview = useCallback((tab) => {
     const target = tab || activeTab;
-    if (!target) return;
+    if (!sessionActiveRef.current || !target) return;
     emitTo('main', 'snapshot-preview-open-main', target).catch(() => {});
   }, [activeTab]);
 

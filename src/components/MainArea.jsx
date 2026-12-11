@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AdvancedSearch } from './AdvancedSearch';
 import { InspectorImage } from './InspectorImage';
@@ -18,10 +18,9 @@ import { captureDateOf } from '../lib/search_grouping';
 import {
   getSnapshotPreviewKey,
   normalizeSnapshotPreviewItem,
-  sanitizeSnapshotPreviewState,
+  persistSnapshotPreviewState,
   SNAPSHOT_PREVIEW_TAB_LIMIT,
   SNAPSHOT_PREVIEW_WINDOW_LABEL,
-  SNAPSHOT_PREVIEW_WINDOW_STATE_KEY,
 } from '../lib/snapshot_preview';
 
 function upsertSnapshotPreviewTab(prevTabs, normalized, key) {
@@ -157,6 +156,7 @@ export default function MainArea({
   }, [setActiveTab]);
   const snapshotPreviewTabsRef = useRef([]);
   const activeSnapshotPreviewKeyRef = useRef(null);
+  const previewSessionRef = useRef(null);
 
   useEffect(() => {
     snapshotPreviewTabsRef.current = snapshotPreviewTabs;
@@ -187,32 +187,35 @@ export default function MainArea({
   const buildSnapshotPreviewWindowState = useCallback((tabs = snapshotPreviewTabsRef.current, activeKey = activeSnapshotPreviewKeyRef.current) => ({
     tabs,
     activeKey,
-    updatedAt: Date.now(),
   }), []);
 
-  const syncSnapshotPreviewWindow = useCallback(async (state = buildSnapshotPreviewWindowState()) => {
+  const syncSnapshotPreviewWindow = useCallback(async (state, session) => {
+    if (!session || session !== previewSessionRef.current) return null;
     try {
-      localStorage.setItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY, JSON.stringify(sanitizeSnapshotPreviewState(state)));
+      persistSnapshotPreviewState(state);
       const existing = await WebviewWindow.getByLabel(SNAPSHOT_PREVIEW_WINDOW_LABEL);
-      if (existing) {
+      if (existing && session === previewSessionRef.current) {
         await existing.emit('snapshot-preview-state', state);
       }
+      return existing;
     } catch (err) {
       console.warn('Failed to sync snapshot preview window:', err);
+      return null;
     }
-  }, [buildSnapshotPreviewWindowState]);
+  }, []);
 
   const openStandaloneSnapshotPreview = useCallback(async (stateOverride = null) => {
+    const session = previewSessionRef.current;
     const state = stateOverride || buildSnapshotPreviewWindowState();
-    if (!state.tabs.length) return;
-    await syncSnapshotPreviewWindow(state);
+    if (!session || !state.tabs.length) return;
+    const existing = await syncSnapshotPreviewWindow(state, session);
+    if (session !== previewSessionRef.current) return;
 
     try {
-      const existing = await WebviewWindow.getByLabel(SNAPSHOT_PREVIEW_WINDOW_LABEL);
       if (existing) {
         await existing.show();
+        if (session !== previewSessionRef.current) return;
         await existing.setFocus();
-        await existing.emit('snapshot-preview-state', state);
         return;
       }
 
@@ -230,11 +233,6 @@ export default function MainArea({
         focus: true,
       });
 
-      previewWindow.once('tauri://created', () => {
-        previewWindow.emit('snapshot-preview-state', state).catch((err) => {
-          console.warn('Failed to send initial snapshot preview state:', err);
-        });
-      });
       previewWindow.once('tauri://error', (event) => {
         console.error('Failed to create snapshot preview window:', event.payload);
       });
@@ -244,6 +242,7 @@ export default function MainArea({
   }, [buildSnapshotPreviewWindowState, syncSnapshotPreviewWindow, t]);
 
   const openSnapshotPreview = useCallback((item, options = {}) => {
+    if (!previewSessionRef.current) return;
     const normalized = normalizeSnapshotPreviewItem(item, options);
     const key = getSnapshotPreviewKey(normalized);
     if (!key) return;
@@ -262,12 +261,31 @@ export default function MainArea({
     activeSnapshotPreviewKeyRef.current = null;
     setSnapshotPreviewTabs([]);
     setActiveSnapshotPreviewKey(null);
-    syncSnapshotPreviewWindow({ tabs: [], activeKey: null, updatedAt: Date.now() });
+    syncSnapshotPreviewWindow({ tabs: [], activeKey: null }, previewSessionRef.current);
   }, [syncSnapshotPreviewWindow]);
+
+  useLayoutEffect(() => {
+    if (isAuthenticated) {
+      previewSessionRef.current = {};
+    } else if (previewSessionRef.current) {
+      previewSessionRef.current = null;
+      clearSnapshotPreviewTabs();
+      persistSnapshotPreviewState(null);
+    }
+  }, [clearSnapshotPreviewTabs, isAuthenticated]);
+
+  useEffect(() => {
+    const subscription = listen('snapshot-preview-ready', () => {
+      const state = buildSnapshotPreviewWindowState();
+      if (state.tabs.length) void syncSnapshotPreviewWindow(state, previewSessionRef.current);
+    });
+    return () => { subscription.then((unlisten) => unlisten()).catch(() => {}); };
+  }, [buildSnapshotPreviewWindowState, syncSnapshotPreviewWindow]);
 
   useEffect(() => {
     let unlisten;
     listen('snapshot-preview-state-changed', (event) => {
+      if (!previewSessionRef.current) return;
       const payload = event.payload || {};
       const nextTabs = Array.isArray(payload.tabs) ? payload.tabs : [];
       const nextActiveKey = payload.activeKey || null;
@@ -275,15 +293,7 @@ export default function MainArea({
       activeSnapshotPreviewKeyRef.current = nextActiveKey;
       setSnapshotPreviewTabs(nextTabs);
       setActiveSnapshotPreviewKey(nextActiveKey);
-      try {
-        localStorage.setItem(SNAPSHOT_PREVIEW_WINDOW_STATE_KEY, JSON.stringify(sanitizeSnapshotPreviewState({
-          tabs: nextTabs,
-          activeKey: nextActiveKey,
-          updatedAt: payload.updatedAt || Date.now(),
-        })));
-      } catch {
-        // best effort
-      }
+      persistSnapshotPreviewState({ tabs: nextTabs, activeKey: nextActiveKey });
     }).then((fn) => {
       unlisten = fn;
     });
@@ -295,6 +305,7 @@ export default function MainArea({
   useEffect(() => {
     let unlisten;
     listen('snapshot-preview-open-main', (event) => {
+      if (!previewSessionRef.current) return;
       const payload = event.payload || {};
       const screenshotId = payload.screenshot_id ?? payload.id ?? payload.metadata?.screenshot_id;
       const imagePath = payload.image_path || payload.path || payload.metadata?.image_path;

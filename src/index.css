@@ -951,9 +951,9 @@ body {
 }
 
 /*
- * Lock surface (AuthMask): continues startup.css's unboxed canvas and oversized
- * bottom-right carbon-paper mark, with a left-anchored floating island trigger
- * that collapses into a circular loader while Windows Hello is pending.
+ * Lock surface (AuthMask): continues startup.css's unboxed canvas while
+ * settling the bottom-right carbon-paper mark into a subdued watermark after
+ * the cold-start handoff, keeping focus on the left-anchored unlock island.
  */
 .auth-lock-surface {
   --auth-bg: rgba(238, 242, 244, 0.96);
@@ -962,6 +962,9 @@ body {
   --auth-glow: var(--startup-glow, #dce7f6);
   --auth-paper-top: var(--startup-paper-top, #c6d0d7);
   --auth-paper-bottom: var(--startup-paper-bottom, #91a3b0);
+  --auth-paper-size: clamp(380px, min(56cqw, 88vh), 820px);
+  --auth-paper-opacity: 0.46;
+  --auth-paper-opacity-compact: 0.26;
   --auth-island-bg: rgba(255, 255, 255, 0.94);
   --auth-island-bg-hover: #ffffff;
   --auth-island-border: var(--ide-border);
@@ -988,6 +991,8 @@ body {
   --auth-glow: var(--startup-glow, #152839);
   --auth-paper-top: var(--startup-paper-top, #e5ebef);
   --auth-paper-bottom: var(--startup-paper-bottom, #8fa3b5);
+  --auth-paper-opacity: 0.26;
+  --auth-paper-opacity-compact: 0.14;
   --auth-island-bg: rgba(32, 41, 47, 0.94);
   --auth-island-bg-hover: rgba(40, 51, 58, 0.98);
   --auth-island-border: rgba(255, 255, 255, 0.12);
@@ -1002,16 +1007,41 @@ body {
 
 .auth-lock-paper {
   position: absolute;
-  width: max(780px, 78cqw);
-  height: max(780px, 78cqw);
-  right: -14cqw;
-  bottom: -2vh;
+  width: var(--auth-paper-size);
+  height: var(--auth-paper-size);
+  right: calc(var(--auth-paper-size) * -0.12);
+  bottom: calc(var(--auth-paper-size) * -0.09);
   transform: rotate(-10deg);
   background: linear-gradient(150deg, var(--auth-paper-top), var(--auth-paper-bottom));
   mask: url('./assets/carbonpaper-mark.svg') center / contain no-repeat;
   -webkit-mask: url('./assets/carbonpaper-mark.svg') center / contain no-repeat;
-  opacity: 0.83;
+  opacity: var(--auth-paper-opacity);
   pointer-events: none;
+}
+
+.auth-lock-paper[data-startup-handoff="true"] {
+  transition:
+    width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    right 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    bottom 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 300ms ease-out;
+}
+
+html[data-startup] .auth-lock-paper[data-startup-handoff="true"] {
+  width: max(780px, 78cqw);
+  height: max(780px, 78cqw);
+  right: -14cqw;
+  bottom: -2vh;
+  opacity: 0.83;
+  transition: none;
+}
+
+@media (max-width: 900px) {
+  html[data-startup] .auth-lock-paper[data-startup-handoff="true"] {
+    right: -240px;
+    opacity: 0.26;
+  }
 }
 
 .auth-lock-left {
@@ -1156,14 +1186,20 @@ body {
   animation: auth-lock-spin 850ms linear infinite;
 }
 
-@container auth-lock (max-width: 720px) {
+@container auth-lock (max-width: 860px) {
   .auth-lock-paper {
-    right: -240px;
-    opacity: 0.26;
+    right: calc(var(--auth-paper-size) * -0.32);
+    bottom: calc(var(--auth-paper-size) * -0.18);
+    opacity: var(--auth-paper-opacity-compact);
   }
 }
 
 @container auth-lock (max-width: 520px) {
+  .auth-lock-paper {
+    right: calc(var(--auth-paper-size) * -0.46);
+    opacity: calc(var(--auth-paper-opacity-compact) * 0.65);
+  }
+
   .auth-lock-left {
     left: 24px;
     right: 24px;
@@ -1172,6 +1208,7 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .auth-lock-paper,
   .auth-lock-island,
   .auth-lock-island-mark,
   .auth-lock-island-spinner,

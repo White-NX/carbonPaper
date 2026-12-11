@@ -7,6 +7,7 @@
 
 use super::check_auth_required;
 use crate::credential_manager::CredentialManagerState;
+use crate::storage::recent_searches::{RecentSearchAction, RecentSearchEntry};
 use crate::storage::{self, StorageState};
 use once_cell::sync::Lazy;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,32 @@ use tauri::Manager;
 mod timeline_requests;
 static TIMELINE_REQUESTS: Lazy<timeline_requests::TimelineRequests> =
     Lazy::new(timeline_requests::TimelineRequests::default);
+
+/// Loads, updates or clears encrypted recent search history for the main window.
+#[tauri::command]
+pub async fn storage_recent_searches(
+    window: tauri::Window,
+    credential_state: tauri::State<'_, Arc<CredentialManagerState>>,
+    state: tauri::State<'_, Arc<StorageState>>,
+    action: RecentSearchAction,
+    legacy: Option<Vec<RecentSearchEntry>>,
+) -> Result<Vec<RecentSearchEntry>, String> {
+    check_auth_required(&credential_state)?;
+    super::check_main_window(&window)?;
+    let admitted = credential_state
+        .valid_session_marker()
+        .ok_or("AUTH_REQUIRED")?;
+    let state = state.inner().clone();
+    let result = tokio::task::spawn_blocking(move || {
+        state.recent_searches(admitted, action, legacy.unwrap_or_default())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if credential_state.valid_session_marker() != Some(admitted) {
+        return Err("AUTH_REQUIRED".into());
+    }
+    Ok(result)
+}
 
 /// Publishes an edited image, invalidates old evidence and queues recognition.
 /// Authentication: required, main window only. Frontend: `lib/monitor_api.js`.

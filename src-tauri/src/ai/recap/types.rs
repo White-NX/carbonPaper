@@ -4,6 +4,8 @@ pub use crate::calendar::CalendarDay;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::ai::config::{screening_endpoint, trim_endpoint_input, ApiKeyBinding};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecapSettings {
@@ -67,6 +69,8 @@ pub struct ScreeningSettings {
     /// Only the encrypted settings payload contains this field. Views clear it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key_binding: Option<ApiKeyBinding>,
     pub has_api_key: bool,
 }
 
@@ -88,8 +92,50 @@ impl Default for ScreeningSettings {
             base_url: "https://api.typesafe.ai/v1".into(),
             model: "jev-1.13.0".into(),
             api_key: None,
+            api_key_binding: None,
             has_api_key: false,
         }
+    }
+}
+
+impl ScreeningSettings {
+    fn saved_binding(&self) -> Option<ApiKeyBinding> {
+        let binding = ApiKeyBinding::screening(&screening_endpoint(&self.base_url).ok()?);
+        self.api_key_binding
+            .as_ref()
+            .is_none_or(|saved| saved == &binding)
+            .then_some(binding)
+    }
+
+    pub(crate) fn bind_key_from(&mut self, previous: &Self) -> Result<(), String> {
+        self.base_url = trim_endpoint_input(&self.base_url);
+        let binding = screening_endpoint(&self.base_url).map(|url| ApiKeyBinding::screening(&url));
+        let key = match self.api_key.take() {
+            Some(key) => Some(key),
+            None if binding
+                .as_ref()
+                .ok()
+                .is_some_and(|value| previous.saved_binding().as_ref() == Some(value)) =>
+            {
+                previous.api_key.clone()
+            }
+            None => None,
+        }
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty());
+        self.api_key_binding = key.as_ref().map(|_| binding).transpose()?;
+        self.api_key = key;
+        Ok(())
+    }
+
+    pub(super) fn checked_api_key(&self, endpoint: &reqwest::Url) -> Result<Option<&str>, String> {
+        let key = self.api_key.as_deref().filter(|key| !key.is_empty());
+        if key.is_some()
+            && self.api_key_binding.as_ref() != Some(&ApiKeyBinding::screening(endpoint))
+        {
+            return Err("RECAP_SCREENING_KEY_UNREADABLE".into());
+        }
+        Ok(key)
     }
 }
 
@@ -117,6 +163,9 @@ impl RecapSettings {
     /// Upgrade only the complete, untouched legacy budget tuple. Explicitly
     /// customized limits remain authoritative, including small output budgets.
     pub fn current_defaults(mut self) -> Self {
+        if self.screening.api_key.is_some() && self.screening.api_key_binding.is_none() {
+            self.screening.api_key_binding = self.screening.saved_binding();
+        }
         // Key details are part of the searchable recap contract now. Older
         // payloads may contain false, but reads and saves always normalize it.
         self.include_key_details = true;
@@ -149,6 +198,7 @@ impl RecapSettings {
             .as_ref()
             .is_some_and(|s| !s.is_empty());
         self.screening.api_key = None;
+        self.screening.api_key_binding = None;
         self
     }
 
@@ -173,7 +223,7 @@ impl RecapSettings {
             && (s.model.trim().is_empty()
                 || s.model.len() > 200
                 || s.base_url.len() > 512
-                || !(s.base_url.starts_with("https://") || s.base_url.starts_with("http://"))
+                || screening_endpoint(&s.base_url).is_err()
                 || s.api_key.as_ref().is_some_and(|k| k.len() > 2048))
         {
             return Err("RECAP_INVALID_SETTINGS".into());
@@ -585,6 +635,47 @@ pub fn apply_corrections(batches: &mut [RecapBatch], corrections: &Corrections) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screening_keys_require_the_original_service_endpoint() {
+        let legacy: RecapSettings = serde_json::from_value(serde_json::json!({
+            "screening": {"base_url": "https://EXAMPLE.com:443/v1/", "api_key": "old-key"}
+        }))
+        .unwrap();
+        let saved = legacy.current_defaults().screening;
+        let mut edit = ScreeningSettings {
+            base_url: "https://example.com/v1".into(),
+            ..Default::default()
+        };
+        edit.bind_key_from(&saved).unwrap();
+        let original = screening_endpoint(&edit.base_url).unwrap();
+        assert_eq!(edit.checked_api_key(&original).unwrap(), Some("old-key"));
+        let changed = screening_endpoint("https://example.com/other").unwrap();
+        assert!(edit.checked_api_key(&changed).is_err());
+        assert!(!serde_json::to_string(
+            &RecapSettings {
+                screening: edit.clone(),
+                ..Default::default()
+            }
+            .view()
+        )
+        .unwrap()
+        .contains("api_key_binding"));
+
+        let mut moved = ScreeningSettings {
+            base_url: "https://new.example.com/v1".into(),
+            ..Default::default()
+        };
+        moved.bind_key_from(&edit).unwrap();
+        let new_endpoint = screening_endpoint(&moved.base_url).unwrap();
+        assert_eq!(moved.checked_api_key(&new_endpoint).unwrap(), None);
+        moved.api_key = Some("new-key".into());
+        moved.bind_key_from(&edit).unwrap();
+        assert_eq!(
+            moved.checked_api_key(&new_endpoint).unwrap(),
+            Some("new-key")
+        );
+    }
     #[test]
     fn corrections_keep_source_less_warning_entries_without_assigning_screenshots() {
         let mut batch = batch();

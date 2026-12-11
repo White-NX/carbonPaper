@@ -379,6 +379,7 @@
       "MAINTENANCE_IN_PROGRESS": "Recaps can continue after maintenance.",
       "RECAP_DISABLED": "Enable daily recaps first.",
       "RECAP_INVALID_SETTINGS": "Check the model configuration and usage limits.",
+      "PRIVACY_FILTER_UNAVAILABLE": "Privacy dictionaries could not be loaded. Retry in Agent Access settings.",
       "RECAP_INVALID_DATE": "Choose a valid date.",
       "RECAP_BUDGET_EXHAUSTED": "The daily or run limit has been reached. Existing recaps remain available.",
       "RECAP_DAILY_INPUT_EXHAUSTED": "Today's input allowance is insufficient. Increase the daily input limit in advanced settings or wait until tomorrow; processing will then resume.",
@@ -1286,6 +1287,8 @@
         }
       },
       "content_filter": {
+        "unavailable": "Privacy dictionaries could not be loaded. Sharing that uses them is paused. If retrying fails, reinstall CarbonPaper.",
+        "retry": "Reload dictionaries",
         "title": "Content Filter",
         "level_label": "Keyword filtering",
         "levels": {
@@ -1363,6 +1366,8 @@
       "error_password_or_corrupt": "The password is incorrect or the backup file is damaged.",
       "error_legacy_device": "This older backup requires the original computer's Windows security credentials. Restore it there and export a new backup.",
       "error_unsupported_format": "This backup format is not supported. Try updating CarbonPaper.",
+      "error_insufficient_space": "There is not enough space on the restore drive. Free up space and try again.",
+      "error_metadata_too_large": "Backup metadata exceeds the supported size limit.",
       "error_export_target": "Choose a location outside your current data folder to save the backup.",
       "error_legacy_images": "Some older screenshots have no matching records. Please organize them before creating a backup.",
       "error_incomplete": "Images expected in this backup are missing. Choose another backup to complete the import.",
@@ -2587,6 +2592,7 @@
       "AI_INVALID_CONTEXT_BUDGET": "Enter a whole number from 8,192 to 2,000,000.",
       "AI_CONTEXT_LIMIT": "This request exceeds the context limit. Shorten the question or increase the limit in the model service settings.",
       "AI_IMAGES_DISABLED": "Image permission or model settings changed. Start the search again.",
+      "PRIVACY_FILTER_UNAVAILABLE": "Privacy dictionaries could not be loaded. Retry in Agent Access settings.",
       "AI_METADATA_CACHE_FAILED": "Model information was retrieved but could not be saved. Check access to the data directory.",
       "AI_PROVIDER_KEY_UNREADABLE": "The saved API key could not be read. Enter it again.",
       "AI_NO_PROVIDER": "No model service is set up yet.",

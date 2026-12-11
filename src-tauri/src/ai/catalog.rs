@@ -145,7 +145,7 @@ fn connection_key(provider: &ResolvedProvider) -> Result<String, String> {
     hash.update(serde_json::to_vec(&provider.kind).unwrap_or_default());
     hash.update(url.as_str().as_bytes());
     hash.update(b"\0");
-    hash.update(provider.api_key.as_deref().unwrap_or("").as_bytes());
+    hash.update(provider.checked_api_key()?.unwrap_or("").as_bytes());
     Ok(format!("provider-{}.json", hex::encode(hash.finalize())))
 }
 
@@ -580,16 +580,19 @@ async fn fetch_models(provider: &ResolvedProvider) -> Result<Vec<ModelInfo>, Pro
     let client = provider::http_client().map_err(ProviderError::Network)?;
     let mut url =
         models_endpoint(provider.kind, &provider.base_url).map_err(ProviderError::BadRequest)?;
+    let api_key = provider
+        .checked_api_key()
+        .map_err(ProviderError::BadRequest)?;
     let mut models = BTreeMap::new();
     let mut after_ids = HashSet::new();
     for _ in 0..20 {
         let mut request = client.get(url.clone());
         if provider.kind == ProviderKind::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
-            if let Some(key) = &provider.api_key {
+            if let Some(key) = api_key {
                 request = request.header("x-api-key", key);
             }
-        } else if let Some(key) = &provider.api_key {
+        } else if let Some(key) = api_key {
             request = request.bearer_auth(key);
         }
         let body = response_json(request.send().await?).await?;
@@ -698,6 +701,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn set_test_key(provider: &mut ResolvedProvider, secret: &str) {
+        provider.api_key = Some(
+            crate::ai::config::BoundApiKey::for_provider(
+                provider.kind,
+                &provider.base_url,
+                secret.into(),
+            )
+            .unwrap(),
+        );
+    }
+
     #[test]
     fn automatic_context_uses_model_capacity_and_preserves_legacy_manual_limits() {
         use super::super::config::{AiSettings, DEFAULT_CONTEXT_TOKENS, LOCAL_CONTEXT_TOKENS};
@@ -778,7 +792,7 @@ mod tests {
             32768
         );
         let mut other_account = auto;
-        other_account.api_key = Some("different-account".into());
+        set_test_key(&mut other_account, "different-account");
         assert_eq!(resolve_context_tokens(&storage, &other_account), 1048576);
     }
 
@@ -872,17 +886,18 @@ mod tests {
             kind: ProviderKind::OpenaiCompatible,
             base_url: "https://api.example.com/v1".into(),
             model: "a".into(),
-            api_key: Some("first-secret".into()),
+            api_key: None,
             tool_calling: ToolCalling::Unknown,
             context_tokens: 32768,
             allow_images: false,
             image_input: ImageInput::Unknown,
         };
+        set_test_key(&mut provider, "first-secret");
         let first = connection_key(&provider).unwrap();
         assert!(!first.contains("first-secret"));
         provider.model = "b".into();
         assert_eq!(first, connection_key(&provider).unwrap());
-        provider.api_key = Some("second-secret".into());
+        set_test_key(&mut provider, "second-secret");
         assert_ne!(first, connection_key(&provider).unwrap());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("models.json");
@@ -951,9 +966,9 @@ mod tests {
         );
         let mut provider = ResolvedProvider {
             base_url: format!("http://{address}/v1"),
-            api_key: Some("test-key".into()),
             ..Default::default()
         };
+        set_test_key(&mut provider, "test-key");
         let first = discover_models(&storage, &provider, true).await.unwrap();
         assert!(first.warning.is_none());
         assert_eq!(first.models[0].id, "new-model");
@@ -973,7 +988,7 @@ mod tests {
             std::fs::read_to_string(root(&storage).join(connection_key(&provider).unwrap()))
                 .unwrap();
         assert!(!bytes.contains("test-key"));
-        provider.api_key = Some("another-account".into());
+        set_test_key(&mut provider, "another-account");
         assert!(discover_models(&storage, &provider, false)
             .await
             .unwrap()

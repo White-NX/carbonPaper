@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 pub(crate) const DATABASE_FILE_NAME: &str = "screenshots.db";
 pub(crate) const DATABASE_WAL_FILE_NAME: &str = "screenshots.db-wal";
@@ -24,6 +25,12 @@ pub(crate) const DATABASE_JOURNAL_FILE_NAME: &str = "screenshots.db-journal";
 pub(crate) const BACKUP_MANIFEST_FILE_NAME: &str = "backup_manifest.json";
 pub(crate) const BACKUP_METADATA_FILE_NAME: &str = "metadata.json";
 pub(crate) const BACKUP_MASTER_KEY_FILE_NAME: &str = "master_key.enc";
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LEGACY_METADATA_BYTES: u64 = 16 * 1024;
+const MAX_LEGACY_KEY_BYTES: u64 = 4 * 1024;
+const RESTORE_FREE_SPACE_RESERVE: u64 = 16 * 1024 * 1024;
+pub(super) const INSUFFICIENT_RESTORE_SPACE: &str = "BACKUP_INSUFFICIENT_SPACE";
+const METADATA_TOO_LARGE: &str = "BACKUP_METADATA_TOO_LARGE";
 pub(crate) const DATABASE_FILE_NAMES: [&str; 3] = [
     DATABASE_FILE_NAME,
     DATABASE_WAL_FILE_NAME,
@@ -227,9 +234,7 @@ pub(crate) struct ExtractedBackup {
     directory: TemporaryDirectory,
     pub(crate) manifest: BackupManifest,
     pub(crate) legacy: bool,
-    pub(crate) metadata: Vec<u8>,
-    pub(crate) encrypted_master_key: Vec<u8>,
-    pub(crate) portable_keys: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub(crate) portable_keys: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for ExtractedBackup {
@@ -755,11 +760,6 @@ fn validate_archive_payload_path(name: &str) -> Result<(), String> {
     Err(format!("Unsupported backup entry: {name}"))
 }
 
-fn read_required_file(root: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let path = root.join(name);
-    std::fs::read(&path).map_err(|error| format!("{name} missing or unreadable: {error}"))
-}
-
 fn actual_database_file_map(root: &Path) -> Result<BTreeMap<String, BackupDatabaseFile>, String> {
     let mut files = BTreeMap::new();
     for name in DATABASE_FILE_NAMES {
@@ -850,11 +850,132 @@ where
             archive_path.display()
         )
     })?;
-    extract_backup_reader(archive_file, temporary_parent, false, progress)
+    let archive = open_backup_zip(archive_file)?;
+    extract_backup_zip(archive, temporary_parent, false, progress)
 }
 
-pub(super) fn extract_backup_reader<R, F>(
-    reader: R,
+pub(super) fn open_backup_zip<R: Read + Seek>(reader: R) -> Result<zip::ZipArchive<R>, String> {
+    zip::ZipArchive::new(reader).map_err(|error| format!("Invalid ZIP: {error}"))
+}
+
+pub(super) struct LegacyBackupKeys {
+    pub metadata: Zeroizing<Vec<u8>>,
+    pub encrypted_master_key: Zeroizing<Vec<u8>>,
+}
+
+pub(super) fn read_legacy_backup_keys<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Result<LegacyBackupKeys, String> {
+    let metadata = read_archive_metadata(
+        archive,
+        BACKUP_METADATA_FILE_NAME,
+        MAX_LEGACY_METADATA_BYTES,
+    )?
+    .ok_or("metadata.json missing from legacy backup")?;
+    let encrypted_master_key =
+        read_archive_metadata(archive, BACKUP_MASTER_KEY_FILE_NAME, MAX_LEGACY_KEY_BYTES)?
+            .ok_or("master_key.enc missing from legacy backup")?;
+    Ok(LegacyBackupKeys {
+        metadata,
+        encrypted_master_key,
+    })
+}
+
+fn read_archive_metadata<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    let entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(error) => return Err(format!("Failed to read backup entry {name}: {error}")),
+    };
+    if entry.is_dir() || entry.is_symlink() {
+        return Err(format!("Backup metadata must be a regular file: {name}"));
+    }
+    if entry.size() > limit {
+        return Err(format!("{METADATA_TOO_LARGE}: {name}"));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    entry
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Failed to read backup entry {name}: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{METADATA_TOO_LARGE}: {name}"));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(windows)]
+pub(super) fn restore_available_bytes(path: &Path) -> Result<u64, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let directory = std::fs::canonicalize(path)
+        .map_err(|error| format!("Cannot resolve backup staging directory: {error}"))?;
+    let wide: Vec<u16> = directory
+        .as_os_str()
+        .encode_wide()
+        .chain([b'\\' as u16, 0])
+        .collect();
+    let mut available = 0;
+    // SAFETY: the directory is NUL-terminated and the output points to a live u64.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut available), None, None) }
+        .map_err(|error| {
+            format!("Cannot check free space on the backup staging volume: {error}")
+        })?;
+    Ok(available.saturating_sub(RESTORE_FREE_SPACE_RESERVE))
+}
+
+#[cfg(not(windows))]
+pub(super) fn restore_available_bytes(path: &Path) -> Result<u64, String> {
+    super::policy::disk_totals_for_path(path)
+        .map(|(_, available)| available.saturating_sub(RESTORE_FREE_SPACE_RESERVE))
+        .ok_or_else(|| "Cannot check free space on the backup staging volume".into())
+}
+
+struct BackupBudgetWriter<'a, W> {
+    writer: W,
+    remaining: &'a mut u64,
+    limit_error: &'static str,
+}
+
+impl<W: Write> Write for BackupBudgetWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > *self.remaining {
+            return Err(io::Error::other(self.limit_error));
+        }
+        let written = self.writer.write(bytes)?;
+        *self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+pub(super) fn write_backup_manifest(
+    writer: impl Write,
+    manifest: &BackupManifest,
+) -> Result<(), String> {
+    let mut remaining = MAX_MANIFEST_BYTES;
+    serde_json::to_writer(
+        BackupBudgetWriter {
+            writer,
+            remaining: &mut remaining,
+            limit_error: METADATA_TOO_LARGE,
+        },
+        manifest,
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn extract_backup_zip<R, F>(
+    mut archive: zip::ZipArchive<R>,
     temporary_parent: &Path,
     portable: bool,
     mut progress: F,
@@ -863,17 +984,42 @@ where
     R: Read + Seek,
     F: FnMut(usize, usize, &str),
 {
-    let mut archive =
-        zip::ZipArchive::new(reader).map_err(|error| format!("Invalid ZIP: {error}"))?;
     archive
         .validate_header_consistency()
         .map_err(|error| format!("Inconsistent backup ZIP headers: {error}"))?;
+    let manifest =
+        read_archive_metadata(&mut archive, BACKUP_MANIFEST_FILE_NAME, MAX_MANIFEST_BYTES)?
+            .map(|bytes| {
+                serde_json::from_slice::<BackupManifest>(&bytes)
+                    .map_err(|error| format!("Invalid backup manifest: {error}"))
+            })
+            .transpose()?;
+    let portable_keys = if portable {
+        if manifest.is_none() {
+            return Err("Portable backup manifest is missing".into());
+        }
+        Some(
+            read_archive_metadata(
+                &mut archive,
+                super::backup_keys::FILE_NAME,
+                super::backup_keys::MAX_BUNDLE_BYTES as u64,
+            )?
+            .ok_or("Portable backup key bundle is missing")?,
+        )
+    } else {
+        None
+    };
     let directory = TemporaryDirectory::create(temporary_parent, "carbonpaper-restore-staging")?;
+    let mut remaining = restore_available_bytes(directory.path())?;
     let total = archive.len();
     let mut names = HashSet::new();
-    let mut portable_keys = None;
 
     for index in 0..total {
+        // Reconcile directory allocation and other processes' writes without
+        // querying the volume separately for every screenshot.
+        if index != 0 && index % 128 == 0 {
+            remaining = remaining.min(restore_available_bytes(directory.path())?);
+        }
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("Failed to read ZIP entry {index}: {error}"))?;
@@ -889,7 +1035,7 @@ where
         }
         let is_directory = entry.is_dir() || raw_name.ends_with('/');
         let name = normalize_archive_name(&raw_name, is_directory)?;
-        let is_key_bundle = portable && name == super::backup_keys::FILE_NAME && !is_directory;
+        let is_key_bundle = portable && name == super::backup_keys::FILE_NAME;
         if !is_key_bundle {
             validate_archive_payload_path(&name)?;
         }
@@ -906,18 +1052,21 @@ where
             return Err(format!("Duplicate backup entry: {name}"));
         }
 
-        if is_key_bundle {
-            let mut bytes = zeroize::Zeroizing::new(Vec::new());
-            entry
-                .take(super::backup_keys::MAX_BUNDLE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| format!("Failed to read portable key bundle: {error}"))?;
-            if bytes.len() > super::backup_keys::MAX_BUNDLE_BYTES {
-                return Err("Backup key inventory is too large".into());
+        if is_key_bundle
+            || matches!(
+                name.as_str(),
+                BACKUP_MANIFEST_FILE_NAME | BACKUP_METADATA_FILE_NAME | BACKUP_MASTER_KEY_FILE_NAME
+            )
+        {
+            if is_directory {
+                return Err(format!("Backup metadata must be a regular file: {name}"));
             }
-            portable_keys = Some(bytes);
             progress(index + 1, total, &name);
             continue;
+        }
+        // Even empty entries need filesystem metadata on the staging volume.
+        if remaining == 0 || (!is_directory && entry.size() > remaining) {
+            return Err(INSUFFICIENT_RESTORE_SPACE.into());
         }
         let output = directory.path().join(Path::new(&name));
         if is_directory {
@@ -946,41 +1095,28 @@ where
                         output.display()
                     )
                 })?;
-            std::io::copy(&mut entry, &mut output_file)
-                .map_err(|error| format!("Failed to extract {}: {error}", output.display()))?;
-            output_file.flush().map_err(|error| {
-                format!(
-                    "Failed to flush extracted file {}: {error}",
-                    output.display()
-                )
-            })?;
+            let mut writer = BackupBudgetWriter {
+                writer: &mut output_file,
+                remaining: &mut remaining,
+                limit_error: INSUFFICIENT_RESTORE_SPACE,
+            };
+            io::copy(&mut entry, &mut writer)
+                .and_then(|_| writer.flush())
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::StorageFull {
+                        INSUFFICIENT_RESTORE_SPACE.into()
+                    } else {
+                        format!("Failed to extract {}: {error}", output.display())
+                    }
+                })?;
         }
         progress(index + 1, total, &name);
     }
 
-    let (metadata, encrypted_master_key) = if portable {
-        if portable_keys.is_none() {
-            return Err("Portable backup key bundle is missing".into());
-        }
-        (Vec::new(), Vec::new())
-    } else {
-        (
-            read_required_file(directory.path(), BACKUP_METADATA_FILE_NAME)?,
-            read_required_file(directory.path(), BACKUP_MASTER_KEY_FILE_NAME)?,
-        )
-    };
     let actual = actual_database_file_map(directory.path())?;
-    let manifest_path = directory.path().join(BACKUP_MANIFEST_FILE_NAME);
-    let (manifest, legacy) = if manifest_path.exists() {
-        let raw = std::fs::read(&manifest_path)
-            .map_err(|error| format!("Failed to read backup manifest: {error}"))?;
-        let manifest: BackupManifest = serde_json::from_slice(&raw)
-            .map_err(|error| format!("Invalid backup manifest: {error}"))?;
+    let (manifest, legacy) = if let Some(manifest) = manifest {
         (manifest, false)
     } else {
-        if portable {
-            return Err("Portable backup manifest is missing".into());
-        }
         if actual.contains_key(DATABASE_WAL_FILE_NAME)
             || actual.contains_key(DATABASE_SHM_FILE_NAME)
         {
@@ -1011,8 +1147,6 @@ where
         directory,
         manifest,
         legacy,
-        metadata,
-        encrypted_master_key,
         portable_keys,
     })
 }

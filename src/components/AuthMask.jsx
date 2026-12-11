@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Lock } from 'lucide-react';
 import { requestAuth } from '../lib/auth_api';
@@ -46,6 +46,17 @@ function CircularLoader() {
   );
 }
 
+function shouldAnimateStartupHandoff() {
+  if (typeof document === 'undefined' || !document.documentElement.dataset.startup) {
+    return false;
+  }
+  return !(
+    typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 /**
  * Windows Hello 认证遮罩组件
  * 当用户未认证或会话失效时显示
@@ -62,6 +73,11 @@ export default function AuthMask({
   const wasAuthenticatingRef = useRef(false);
 
   const visible = useOverlaySlot('auth', Boolean(isVisible));
+  const [startupHandoff, setStartupHandoff] = useState(() => visible && shouldAnimateStartupHandoff());
+
+  useLayoutEffect(() => {
+    setStartupHandoff(visible && shouldAnimateStartupHandoff());
+  }, [visible]);
 
   useEffect(() => {
     const finished = wasAuthenticatingRef.current && !isAuthenticating;
@@ -111,7 +127,16 @@ export default function AuthMask({
       ariaLabel={t('authMask.title')}
       className="auth-lock-surface"
     >
-      <div className="auth-lock-paper" aria-hidden="true" />
+      <div
+        className="auth-lock-paper"
+        aria-hidden="true"
+        data-startup-handoff={startupHandoff ? 'true' : undefined}
+        onTransitionEnd={(event) => {
+          if (event.target === event.currentTarget && event.propertyName === 'width') {
+            setStartupHandoff(false);
+          }
+        }}
+      />
 
       <div className="auth-lock-left">
         <div className="mb-3 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--auth-muted)] select-none">

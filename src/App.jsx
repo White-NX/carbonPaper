@@ -32,6 +32,7 @@ import { useMonitorLifecycle } from './hooks/useMonitorLifecycle';
 import { useRequiredModels } from './hooks/useRequiredModels';
 import { useSelectedSnapshot, normalizeTimestampToMs } from './hooks/useSelectedSnapshot';
 import { searchResultToSnapshotEvent } from './lib/snapshot_preview';
+import { migrateLegacyRecentSearches } from './lib/recent_searches';
 import { useRequiredModelDownload } from './hooks/useRequiredModelDownload';
 import { useUpdateManager } from './hooks/useUpdateManager';
 import { useTauriEventListener } from './hooks/useTauriEventListener';
@@ -126,6 +127,9 @@ function App() {
     handleAuthSuccess,
     handleLockSession,
   } = useAuthSession();
+  useEffect(() => {
+    if (isAuthenticated && initialization.ready) migrateLegacyRecentSearches();
+  }, [isAuthenticated, initialization.ready]);
   const { criticalErrors, criticalErrorLogPath } = useCriticalErrors();
   const {
     modelsCheckDone,

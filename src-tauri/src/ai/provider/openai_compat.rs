@@ -13,16 +13,7 @@ use super::{
     ChatRequest, ChatResponse, Message, ProviderError, StreamEvent, ToolCall, Usage,
     STREAM_IDLE_TIMEOUT,
 };
-use crate::ai::config::ResolvedProvider;
-
-pub(super) fn endpoint(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    if base.ends_with("/chat/completions") {
-        base.to_string()
-    } else {
-        format!("{base}/chat/completions")
-    }
-}
+use crate::ai::config::{completion_endpoint, ResolvedProvider};
 
 pub(super) fn request_body(model: &str, request: &ChatRequest) -> Value {
     let messages: Vec<Value> = request
@@ -132,10 +123,15 @@ pub(super) async fn complete(
     request: &ChatRequest,
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
 ) -> Result<ChatResponse, ProviderError> {
+    let url = completion_endpoint(provider.kind, &provider.base_url)
+        .map_err(ProviderError::BadRequest)?;
     let mut http = client
-        .post(endpoint(&provider.base_url))
+        .post(url)
         .json(&request_body(&provider.model, request));
-    if let Some(key) = provider.api_key.as_deref() {
+    if let Some(key) = provider
+        .checked_api_key()
+        .map_err(ProviderError::BadRequest)?
+    {
         http = http.bearer_auth(key);
     }
     let response = tokio::time::timeout(STREAM_IDLE_TIMEOUT, http.send())
@@ -396,6 +392,11 @@ mod tests {
 
     #[test]
     fn endpoint_accepts_base_urls_with_or_without_the_path() {
+        let endpoint = |base| {
+            completion_endpoint(crate::ai::config::ProviderKind::OpenaiCompatible, base)
+                .unwrap()
+                .to_string()
+        };
         assert_eq!(
             endpoint("https://api.deepseek.com/v1/"),
             "https://api.deepseek.com/v1/chat/completions"

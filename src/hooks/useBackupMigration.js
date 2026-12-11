@@ -12,6 +12,8 @@ const backupErrors = {
   BACKUP_INCORRECT_PASSWORD_OR_CORRUPT: 'settings.backup.error_password_or_corrupt',
   BACKUP_LEGACY_DEVICE_REQUIRED: 'settings.backup.error_legacy_device',
   BACKUP_UNSUPPORTED_FORMAT: 'settings.backup.error_unsupported_format',
+  BACKUP_INSUFFICIENT_SPACE: 'settings.backup.error_insufficient_space',
+  BACKUP_METADATA_TOO_LARGE: 'settings.backup.error_metadata_too_large',
   BACKUP_EXPORT_TARGET_CONFLICT: 'settings.backup.error_export_target',
   BACKUP_UNREFERENCED_PLAINTEXT: 'settings.backup.error_legacy_images',
   BACKUP_UNDECLARED_MISSING_SCREENSHOT: 'settings.backup.error_incomplete',

@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::io;
 
-pub const IPC_PROTOCOL_VERSION: u32 = 3;
+pub const IPC_PROTOCOL_VERSION: u32 = 4;
 pub const IPC_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const RESPONSE_ACK: u8 = 0x06;
 pub const DATA_PIPE_PREFIX: &str = r"\\.\pipe\carbon_nmh_data_r_";

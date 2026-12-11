@@ -379,6 +379,7 @@
       "MAINTENANCE_IN_PROGRESS": "维护完成后可继续整理。",
       "RECAP_DISABLED": "请先启用每日回顾。",
       "RECAP_INVALID_SETTINGS": "请检查模型配置和用量上限。",
+      "PRIVACY_FILTER_UNAVAILABLE": "隐私词典加载失败，请在代理访问设置中重试。",
       "RECAP_INVALID_DATE": "请选择有效日期。",
       "RECAP_BUDGET_EXHAUSTED": "已达到今日或本次用量上限。已有回顾仍可查看。",
       "RECAP_DAILY_INPUT_EXHAUSTED": "今日输入额度不足。可在高级设置中提高每日输入上限，或等待明天，程序将恢复尝试。",
@@ -1286,6 +1287,8 @@
         }
       },
       "content_filter": {
+        "unavailable": "隐私词典加载失败，依赖词典过滤的数据共享已暂停。如果重试仍失败，请重新安装 CarbonPaper。",
+        "retry": "重新加载词典",
         "title": "内容过滤",
         "level_label": "关键词过滤",
         "levels": {
@@ -1363,6 +1366,8 @@
       "error_password_or_corrupt": "密码不正确，或备份文件已损坏。",
       "error_legacy_device": "此旧版备份需要原电脑的 Windows 安全凭据。请在原电脑恢复后重新导出备份。",
       "error_unsupported_format": "此备份格式不受支持。请尝试更新 CarbonPaper。",
+      "error_insufficient_space": "恢复目标磁盘空间不足，请释放空间后重试。",
+      "error_metadata_too_large": "备份元数据超出大小限制。",
       "error_export_target": "请选择当前数据文件夹以外的位置保存备份。",
       "error_legacy_images": "发现无法对应记录的旧截图。请先整理旧截图，再创建备份。",
       "error_incomplete": "备份中缺少应有的图片，无法完成导入。请选择其他备份。",
@@ -2587,6 +2592,7 @@
       "AI_INVALID_CONTEXT_BUDGET": "请输入 8,192 至 2,000,000 之间的整数。",
       "AI_CONTEXT_LIMIT": "本次请求超过上下文上限。请缩短问题，或在模型服务设置中调高上限。",
       "AI_IMAGES_DISABLED": "图片访问权限或模型设置已改变，请重新开始搜索。",
+      "PRIVACY_FILTER_UNAVAILABLE": "隐私词典加载失败，请在代理访问设置中重试。",
       "AI_METADATA_CACHE_FAILED": "模型信息已获取，但未能保存。请检查数据目录的访问权限。",
       "AI_PROVIDER_KEY_UNREADABLE": "无法读取已保存的 API 密钥，请重新填写。",
       "AI_NO_PROVIDER": "还没有配置模型服务。",

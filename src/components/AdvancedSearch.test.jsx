@@ -45,6 +45,7 @@ vi.mock('../lib/monitor_api', () => ({
 
 import { AdvancedSearch } from './AdvancedSearch';
 import { searchSnapshotsAndRecaps } from '../lib/search_api';
+import { stageLegacyRecentSearches } from '../lib/recent_searches';
 vi.mock('../lib/search_api', () => ({ searchSnapshotsAndRecaps: vi.fn() }));
 vi.mock('../lib/ai_api', async (importOriginal) => ({
   ...await importOriginal(), getAiSettings: vi.fn(), runAiSearch: vi.fn(),
@@ -1089,14 +1090,28 @@ describe('AdvancedSearch', () => {
     expect(screen.getByText('text-1')).toBeVisible();
   });
 
-  it('remembers queries that match only visual results', async () => {
+  it('migrates legacy history and remembers visual-only searches through authenticated storage', async () => {
+    const key = 'carbonpaper.recentSearches';
+    const legacy = { query: 'before-upgrade', mode: 'ocr', at: 1 };
+    localStorage.setItem(key, JSON.stringify([legacy]));
+    stageLegacyRecentSearches();
+    expect(localStorage.getItem(key)).toBeNull();
+    const originalInvoke = invoke.getMockImplementation();
+    let stored = [];
+    invoke.mockImplementation(async (command, args) => {
+      if (command !== 'storage_recent_searches') return originalInvoke(command, args);
+      stored = [...stored, ...args.legacy];
+      if (args.action.type === 'record') stored = [args.action.entry, ...stored];
+      return stored;
+    });
     searchSnapshotsAndRecaps.mockResolvedValue(response([]));
     searchScreenshots.mockResolvedValueOnce([{ ...makeOcrResult(27), similarity: 0.8 }]);
     render(<AdvancedSearch active searchParams={{ query: 'visual-only' }} />);
-    await waitFor(() => expect(JSON.parse(localStorage.getItem('carbonpaper.recentSearches')))
-      .toEqual(expect.arrayContaining([expect.objectContaining({ query: 'visual-only' })])));
+    await waitFor(() => expect(stored).toEqual([expect.objectContaining({ query: 'visual-only' }), legacy]));
     fireEvent.change(screen.getByPlaceholderText('advancedSearch.search.placeholder_unified'), { target: { value: '' } });
     expect(await screen.findByRole('button', { name: 'visual-only' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'before-upgrade' })).toBeInTheDocument();
+    expect(localStorage.getItem(key)).toBeNull();
   });
 
   it('displays search error banner when search fails', async () => {

@@ -75,14 +75,14 @@ export function cancelAiSearch(requestId) {
 /** Maps a backend error string such as `AI_UNAUTHORIZED: ...` to a message key. */
 export function aiErrorKey(error) {
   const text = String(error?.message ?? error ?? '');
-  const code = text.match(/\b(AI_[A-Z_]+|MAINTENANCE_IN_PROGRESS)/)?.[1];
+  const code = text.match(/\b(AI_[A-Z_]+|MAINTENANCE_IN_PROGRESS|PRIVACY_FILTER_UNAVAILABLE)/)?.[1];
   const known = [
     'AI_UNAUTHORIZED', 'AI_NOT_FOUND', 'AI_RATE_LIMITED', 'AI_BAD_REQUEST', 'AI_SERVER_ERROR',
     'AI_NETWORK_ERROR', 'AI_TIMEOUT', 'AI_INVALID_RESPONSE', 'AI_PROVIDER_INCOMPLETE',
     'AI_PROVIDER_INVALID_URL', 'AI_PROVIDER_FIELD_TOO_LONG', 'AI_PROVIDER_KEY_UNREADABLE',
     'AI_NO_PROVIDER', 'AI_BUSY', 'AI_EMPTY_QUESTION', 'AI_PROVIDER_NOT_FOUND', 'MAINTENANCE_IN_PROGRESS',
     'AI_INVALID_CONTEXT_BUDGET', 'AI_CONTEXT_LIMIT',
-    'AI_IMAGES_DISABLED', 'AI_METADATA_CACHE_FAILED',
+    'AI_IMAGES_DISABLED', 'AI_METADATA_CACHE_FAILED', 'PRIVACY_FILTER_UNAVAILABLE',
   ];
   if (text.includes('AUTH_REQUIRED')) return 'ai.errors.AUTH_REQUIRED';
   return known.includes(code) ? `ai.errors.${code}` : 'ai.errors.unknown';

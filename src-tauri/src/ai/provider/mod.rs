@@ -50,6 +50,7 @@ pub enum Message {
         handle: String,
         call_id: String,
         screenshot_id: i64,
+        image_hash: String,
         image: ImagePayload,
     },
     /// Opaque backend cache handle, safe to replay through the frontend.
@@ -172,6 +173,7 @@ pub enum ProviderError {
     Cancelled,
     ContextLimit,
     ImagesDisabled,
+    PrivacyFilterUnavailable,
     InvalidResponse(String),
 }
 
@@ -188,6 +190,7 @@ impl ProviderError {
             Self::Cancelled => "AI_CANCELLED",
             Self::ContextLimit => "AI_CONTEXT_LIMIT",
             Self::ImagesDisabled => "AI_IMAGES_DISABLED",
+            Self::PrivacyFilterUnavailable => "PRIVACY_FILTER_UNAVAILABLE",
             Self::InvalidResponse(_) => "AI_INVALID_RESPONSE",
         }
     }
@@ -369,6 +372,7 @@ pub async fn test_image_input(provider: &ResolvedProvider) -> ImageConnectionTes
                     handle: "image-probe".into(),
                     call_id: "image-probe".into(),
                     screenshot_id: 0,
+                    image_hash: String::new(),
                     image: ImagePayload {
                         data: Arc::from(base64::Engine::encode(
                             &base64::engine::general_purpose::STANDARD,
@@ -536,6 +540,7 @@ mod tests {
                     handle: "opaque-handle".into(),
                     call_id: "read".into(),
                     screenshot_id: 7,
+                    image_hash: "version-7".into(),
                     image: ImagePayload {
                         data: Arc::from(data),
                         mime_type: "image/png".into(),
@@ -673,11 +678,13 @@ mod tests {
     }
 
     fn provider(kind: ProviderKind, base_url: String) -> ResolvedProvider {
+        let api_key =
+            crate::ai::config::BoundApiKey::for_provider(kind, &base_url, "secret".into()).unwrap();
         ResolvedProvider {
             kind,
             base_url,
             model: "m".into(),
-            api_key: Some("secret".into()),
+            api_key: Some(api_key),
             tool_calling: ToolCalling::Unknown,
             context_tokens: super::super::config::DEFAULT_CONTEXT_TOKENS,
             ..Default::default()
