@@ -113,8 +113,7 @@ fn clip_orphan_scan_reclaims_a_row_the_delete_triggers_never_saw() {
     // `screenshots.image_hash` is UNIQUE and the capture path skips a hash
     // it already holds, so an image maps to exactly one screenshot. When
     // that screenshot is soft-deleted through the ordinary path the trigger
-    // removes the derived rows inside the deleting transaction and this
-    // scan finds nothing — which is what the middle assertion pins.
+    // removes the derived rows inside the deleting transaction.
     //
     // The scan exists for rows that arrived some other way: a database
     // written before those triggers, or a step-7 import that committed for a
@@ -136,11 +135,6 @@ fn clip_orphan_scan_reclaims_a_row_the_delete_triggers_never_saw() {
     storage
         .upsert_derived_index_job(&job(DerivedIndexKind::ClipImage, "only"))
         .unwrap();
-    assert!(storage
-        .list_orphaned_clip_image_subjects(10)
-        .unwrap()
-        .is_empty());
-
     {
         let guard = storage.db.lock().unwrap_or_else(|error| error.into_inner());
         let conn = guard.as_ref().unwrap();
@@ -162,9 +156,97 @@ fn clip_orphan_scan_reclaims_a_row_the_delete_triggers_never_saw() {
             .unwrap();
     }
     assert_eq!(
-        storage.list_orphaned_clip_image_subjects(10).unwrap(),
-        vec!["only".to_string()]
+        storage.reap_orphaned_clip_image_batch(10).unwrap(),
+        (1, false)
     );
+    let guard = storage.db.lock().unwrap();
+    let jobs: i64 = guard
+        .as_ref()
+        .unwrap()
+        .query_row("SELECT count(*) FROM derived_index_jobs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(jobs, 0);
+}
+
+#[test]
+fn clip_orphan_pages_pass_live_prefixes_and_retry_a_failed_page() {
+    let (_temp, storage) = test_storage();
+    let sql = |sql: &str| {
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    sql(
+        "INSERT INTO screenshots (image_path, image_hash) VALUES ('a','a'),('b','b'),('c','c');
+         INSERT INTO derived_index_jobs
+            (index_kind,subject_key,status,model_id,model_revision,embedding_version,source_fingerprint)
+         VALUES ('clip_image','a','completed','m','r',1,'f'),
+                ('clip_image','b','completed','m','r',1,'f'),
+                ('clip_image','j','completed','m','r',1,'f'),
+                ('clip_image','z','completed','m','r',1,'f');
+         INSERT INTO derived_embeddings
+            (index_kind,subject_key,dimensions,vector_f32,model_id,model_revision,embedding_version,source_fingerprint)
+         VALUES ('clip_image','c',1,X'0000803F','m','r',1,'f'),
+                ('clip_image','v',1,X'0000803F','m','r',1,'f'),
+                ('clip_image','z',1,X'0000803F','m','r',1,'f'),
+                ('semantic_text','z',1,X'0000803F','m','r',1,'f');
+         CREATE TRIGGER reject_orphan_delete BEFORE DELETE ON derived_embeddings
+         WHEN OLD.index_kind='clip_image' AND OLD.subject_key='v'
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    );
+
+    assert_eq!(
+        storage.reap_orphaned_clip_image_batch(1).unwrap(),
+        (0, true)
+    );
+    assert!(storage.reap_orphaned_clip_image_batch(1).is_err());
+    sql("DROP TRIGGER reject_orphan_delete;");
+    assert_eq!(
+        storage.reap_orphaned_clip_image_batch(1).unwrap(),
+        (1, true)
+    );
+    assert_eq!(
+        storage.reap_orphaned_clip_image_batch(1).unwrap(),
+        (2, true)
+    );
+    assert_eq!(
+        storage.reap_orphaned_clip_image_batch(1).unwrap(),
+        (0, false)
+    );
+
+    let guard = storage.db.lock().unwrap();
+    let conn = guard.as_ref().unwrap();
+    let remaining = |table: &str| -> String {
+        conn.query_row(
+            &format!(
+                "SELECT group_concat(subject_key, ',') FROM (
+                    SELECT subject_key FROM {table}
+                    WHERE index_kind = 'clip_image' ORDER BY subject_key
+                 )"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(remaining("derived_index_jobs"), "a,b");
+    assert_eq!(remaining("derived_embeddings"), "c");
+    let ann_epoch: i64 = conn
+        .query_row(
+            "SELECT change_epoch FROM derived_ann_changes
+             WHERE index_kind = 'clip_image' AND subject_key = 'z'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ann_epoch, 2);
 }
 
 #[test]

@@ -195,23 +195,37 @@ fn progress_reads_are_cached_and_a_database_swap_rejects_old_updates() {
         .storage_compaction_progress
         .lock()
         .unwrap()
-        .update(generation, "running", Some(42.0))
+        .update(generation, "running", Some(42.0), None)
         .unwrap();
     let database = storage.db.lock().unwrap();
     // This read must complete even while the database is held by a writer.
     let before = storage.storage_compaction_progress();
     assert!(before.running);
     assert_eq!(before.percent, Some(42.0));
+    {
+        let mut progress = storage.storage_compaction_progress.lock().unwrap();
+        let first = progress
+            .update(generation, "running", None, Some(0))
+            .unwrap();
+        let next = progress
+            .update(generation, "running", None, Some(1))
+            .unwrap();
+        assert!(next.revision > first.revision);
+        assert!(progress
+            .update(generation, "running", None, Some(1))
+            .is_none());
+    }
     storage.bump_db_generation();
     let after = storage.storage_compaction_progress();
     assert_eq!(after.phase, "idle");
     assert_eq!(after.percent, None);
+    assert_eq!(after.optimized_images, None);
     assert!(after.revision > before.revision);
     assert!(storage
         .storage_compaction_progress
         .lock()
         .unwrap()
-        .update(generation, "running", Some(80.0))
+        .update(generation, "running", None, Some(80))
         .is_none());
     drop(database);
 }

@@ -182,6 +182,11 @@ fn main() {
         Path::new("pre-bundle/licenses/rapidocr-core.txt"),
     );
     println!("cargo:rerun-if-changed=licenses/rapidocr-core.txt");
+    copy_file_if_needed(
+        Path::new("licenses/jpeg-xl.txt"),
+        Path::new("pre-bundle/licenses/jpeg-xl.txt"),
+    );
+    println!("cargo:rerun-if-changed=licenses/jpeg-xl.txt");
 
     // --- 2. Bundle only the five reviewed, encrypted dictionaries. ---
     // Local plaintext and curation artifacts must never enter a release, even

@@ -1920,6 +1920,7 @@
       "modelDownloadRunningTitle": "后台模型下载中",
       "modelDownloadRunningDesc": "正在下载所需的模型文件，当前进度 {{progress}}%。",
       "storageCompactionRunningTitle": "正在优化数据库",
+      "screenshotOptimizationProgress": "正在优化历史截图，本次已优化 {{optimized}} 张",
       "storageCompactionSummaryPlaceholder": "正在优化数据库 · 约 {{progress}}%",
       "storageCompactionWaitingForUnlock": "数据库优化等待解锁",
       "storageCompactionWaitingForVerification": "数据库优化等待身份验证",

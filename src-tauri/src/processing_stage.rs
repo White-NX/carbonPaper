@@ -156,6 +156,19 @@ struct Store {
     generation: u64,
 }
 
+impl Store {
+    fn payload_bytes(&self) -> Result<u64, String> {
+        self.connection
+            .query_row(
+                "SELECT (SELECT COALESCE(SUM(length(payload)), 0) FROM staged_inputs)
+                      + (SELECT COALESCE(SUM(length(payload)), 0) FROM recap_objects)",
+                [],
+                |row| row.get::<_, i64>(0).map(|bytes| bytes as u64),
+            )
+            .map_err(|error| error.to_string())
+    }
+}
+
 struct IssuedReceipt {
     receipt: TaskReceipt,
     deadline: i64,
@@ -668,20 +681,12 @@ impl ProcessingStaging {
     fn make_local_room(&self, incoming: u64) -> Result<(), String> {
         let capacity = self.status().limits.capacity_bytes;
         loop {
-            let usage = self.with_store(|s| {
-                s.connection
-                    .query_row(
-                        "SELECT COALESCE(SUM(length(payload)),0) FROM (SELECT payload FROM staged_inputs UNION ALL SELECT payload FROM recap_objects)",
-                        [],
-                        |r| r.get::<_, i64>(0).map(|v| v as u64),
-                    )
-                    .map_err(|e| e.to_string())
-            })?;
+            let usage = self.with_store(Store::payload_bytes)?;
             if usage.saturating_add(incoming) <= capacity {
                 return Ok(());
             }
             let _ = self.make_recap_room(incoming)?;
-            let after=self.with_store(|s|s.connection.query_row("SELECT COALESCE(SUM(length(payload)),0) FROM (SELECT payload FROM staged_inputs UNION ALL SELECT payload FROM recap_objects)",[],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string()))? as u64;
+            let after = self.with_store(Store::payload_bytes)?;
             if after.saturating_add(incoming) <= capacity {
                 return Ok(());
             }

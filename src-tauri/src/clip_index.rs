@@ -523,13 +523,36 @@ async fn run_pass(
         }));
     }
 
+    if mode.is_manual() || (run_maintenance && !locked) {
+        let mut removed = 0;
+        loop {
+            let storage = storage.clone();
+            let (batch_removed, has_more) =
+                tokio::task::spawn_blocking(move || reap_orphan_batch(&storage))
+                    .await
+                    .map_err(|error| format!("orphan reaper task failed: {error}"))??;
+            removed += batch_removed;
+            // Explicit runs can reach legacy orphans even when unattended
+            // archive reads are disabled. Yield the connection after each page.
+            if !mode.is_manual()
+                || !has_more
+                || removed >= MAINTENANCE_BATCH as usize
+                || app.state::<Arc<ClipIndexRunState>>().stopped_by_user()
+                || !may_run(app, mode)
+                || app
+                    .state::<Arc<SemanticRuntimeState>>()
+                    .foreground_waiting()
+            {
+                break;
+            }
+        }
+    }
+
     match mode {
         PassMode::Idle => {
-            // Both of these read the encrypted store, so a locked pass skips
-            // them and does nothing but drain what is already prepared. Run
-            // them once per quantum rather than once per image request.
+            // Repair reads the encrypted archive. Run it once per quantum
+            // during an unlocked pass.
             if run_maintenance && !locked {
-                reap_orphans(storage.clone()).await?;
                 let scope_storage = storage.clone();
                 let scope = tokio::task::spawn_blocking(move || repair_scope(&scope_storage))
                     .await
@@ -548,7 +571,6 @@ async fn run_pass(
             .await
         }
         PassMode::Manual => {
-            reap_orphans(storage.clone()).await?;
             let scope_storage = storage.clone();
             let scope = tokio::task::spawn_blocking(move || repair_scope(&scope_storage))
                 .await
@@ -1217,26 +1239,12 @@ async fn commit_batch(
     .map_err(|error| format!("commit task failed: {error}"))?
 }
 
-async fn reap_orphans(storage: Arc<StorageState>) -> Result<(), TaskError> {
-    let removed = tokio::task::spawn_blocking(move || -> Result<usize, TaskError> {
-        let subjects = storage.list_orphaned_clip_image_subjects(MAINTENANCE_BATCH)?;
-        let mut removed = 0;
-        for subject in &subjects {
-            if storage
-                .delete_derived_index_subject(DerivedIndexKind::ClipImage, subject)
-                .is_ok()
-            {
-                removed += 1;
-            }
-        }
-        Ok(removed)
-    })
-    .await
-    .map_err(|error| format!("orphan reaper task failed: {error}"))??;
+pub(crate) fn reap_orphan_batch(storage: &StorageState) -> Result<(usize, bool), String> {
+    let (removed, has_more) = storage.reap_orphaned_clip_image_batch(MAINTENANCE_BATCH)?;
     if removed > 0 {
-        tracing::info!("[CLIP:INDEX] removed {removed} orphaned image vector(s)");
+        tracing::info!("[CLIP:INDEX] removed {removed} orphaned image subject(s)");
     }
-    Ok(())
+    Ok((removed, has_more))
 }
 
 /// Queue eligible images that have no ledger row, as far back as `scope` allows.

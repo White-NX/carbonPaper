@@ -1,0 +1,4 @@
+# Build vendored libjxl with the installed MSVC compiler. Its default Visual
+# Studio generator requests a separately installed ClangCL MSBuild toolset.
+[env]
+CMAKE_GENERATOR_x86_64_pc_windows_msvc = "Ninja"

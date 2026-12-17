@@ -4,8 +4,12 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import zhCN from '../i18n/locales/zh-CN.json';
 
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key) => key }) }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({
+  t: (key, values) => key === 'search.task.screenshotOptimizationProgress'
+    ? zhCN.search.task.screenshotOptimizationProgress.replace('{{optimized}}', values.optimized) : key,
+}) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('../lib/monitor_api', () => ({
   searchScreenshots: vi.fn(), fetchThumbnailBatch: vi.fn(),
@@ -208,5 +212,21 @@ describe('SearchBox', () => {
     }));
     expect(screen.getByPlaceholderText('search.placeholder.unified')).toBeInTheDocument();
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+  });
+
+  it('shows successful screenshot optimizations this session without a database percentage', async () => {
+    const archive = { phase: 'running', running: true, percent: null, optimized_images: 0, revision: 1 };
+    getBackgroundIndexProgress.mockResolvedValue({ storage_compaction: archive });
+    render(<SearchBox onSelectResult={vi.fn()} />);
+    const input = await screen.findByPlaceholderText('正在优化历史截图，本次已优化 0 张');
+    fireEvent.focus(input);
+    act(() => events['storage-compaction-progress']({ payload: { ...archive, optimized_images: 832, revision: 2 } }));
+    expect(input).toHaveAttribute('placeholder', '正在优化历史截图，本次已优化 832 张');
+    expect(screen.getByRole('status')).toHaveTextContent('正在优化历史截图，本次已优化 832 张');
+    expect(screen.getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
+    act(() => events['storage-compaction-progress']({
+      payload: { phase: 'running', running: true, percent: 37, optimized_images: null, revision: 3 },
+    }));
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '37');
   });
 });

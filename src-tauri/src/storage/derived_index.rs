@@ -15,6 +15,9 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod orphans;
+pub(super) use orphans::ClipOrphanReconciliation;
+
 const MAX_SUBJECT_KEY_BYTES: usize = 1024;
 pub(super) const MAX_METADATA_BYTES: usize = 4096;
 const MAX_VECTOR_DIMENSIONS: usize = 65_536;
@@ -1541,43 +1544,6 @@ impl StorageState {
         .map_err(|error| format!("Failed to size the CLIP backfill: {error}"))
     }
 
-    /// CLIP subjects with no live screenshot behind them.
-    ///
-    /// Deliberately not an age query. The delete triggers already remove a row
-    /// when its screenshot goes, so this is the safety net for rows written
-    /// before those triggers existed — including every row the M2.5 step-7
-    /// migration imported for a screenshot deleted between the snapshot and the
-    /// commit.
-    pub fn list_orphaned_clip_image_subjects(&self, limit: u32) -> Result<Vec<String>, String> {
-        let limit = limit.clamp(1, 10_000);
-        let guard = self.get_connection_named("list_orphaned_clip_image_subjects")?;
-        let conn = guard.as_ref().ok_or("Database not initialized")?;
-        let mut statement = conn
-            .prepare(
-                r#"
-                SELECT t.subject_key
-                FROM (
-                    SELECT subject_key FROM derived_index_jobs
-                    WHERE index_kind = 'clip_image'
-                    UNION
-                    SELECT subject_key FROM derived_embeddings
-                    WHERE index_kind = 'clip_image'
-                ) t
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM screenshots s
-                     WHERE s.image_hash = t.subject_key AND s.is_deleted = 0
-                )
-                LIMIT ?1
-                "#,
-            )
-            .map_err(|error| format!("Failed to prepare orphaned CLIP subject query: {error}"))?;
-        let rows = statement
-            .query_map(params![limit], |row| row.get::<_, String>(0))
-            .map_err(|error| format!("Failed to query orphaned CLIP subjects: {error}"))?;
-        rows.collect::<rusqlite::Result<Vec<String>>>()
-            .map_err(|error| format!("Failed to read orphaned CLIP subject row: {error}"))
-    }
-
     /// Records that a subject has nothing to index, so the repair scan stops
     /// selecting it.
     ///
@@ -1711,25 +1677,14 @@ impl StorageState {
         let tx = conn
             .transaction()
             .map_err(|error| format!("Failed to start derived deletion transaction: {error}"))?;
-        let vectors = tx
-            .execute(
-                "DELETE FROM derived_embeddings WHERE index_kind = ?1 AND subject_key = ?2",
-                params![index_kind.as_str(), subject_key],
-            )
-            .map_err(|error| format!("Failed to delete derived embedding: {error}"))?;
-        let jobs = tx
-            .execute(
-                "DELETE FROM derived_index_jobs WHERE index_kind = ?1 AND subject_key = ?2",
-                params![index_kind.as_str(), subject_key],
-            )
-            .map_err(|error| format!("Failed to delete derived index job: {error}"))?;
+        let removed = delete_derived_subject_rows(&tx, index_kind, subject_key)?;
         tx.commit()
             .map_err(|error| format!("Failed to commit derived deletion: {error}"))?;
         if let Some(epoch_before) = epoch_before {
             let epoch_after = read_derived_data_epoch(conn, index_kind)?;
             self.note_semantic_cache_removal(index_kind, subject_key, epoch_before, epoch_after);
         }
-        Ok(vectors > 0 || jobs > 0)
+        Ok(removed)
     }
 
     /// Invalidates rows that do not match the selected model contract. Stale
@@ -1894,6 +1849,22 @@ fn job_record_from_row(
         next_retry_at,
         updated_at,
     })
+}
+
+fn delete_derived_subject_rows(
+    conn: &rusqlite::Connection,
+    index_kind: DerivedIndexKind,
+    subject_key: &str,
+) -> Result<bool, String> {
+    let vectors = conn
+        .prepare_cached("DELETE FROM derived_embeddings WHERE index_kind = ?1 AND subject_key = ?2")
+        .and_then(|mut stmt| stmt.execute(params![index_kind.as_str(), subject_key]))
+        .map_err(|error| format!("Failed to delete derived embedding: {error}"))?;
+    let jobs = conn
+        .prepare_cached("DELETE FROM derived_index_jobs WHERE index_kind = ?1 AND subject_key = ?2")
+        .and_then(|mut stmt| stmt.execute(params![index_kind.as_str(), subject_key]))
+        .map_err(|error| format!("Failed to delete derived index job: {error}"))?;
+    Ok(vectors > 0 || jobs > 0)
 }
 
 pub(super) fn derived_subject_is_active(

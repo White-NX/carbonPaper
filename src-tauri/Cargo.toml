@@ -94,6 +94,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 flate2 = "1"
 zstd = "0.13"
+jpegxl-rs = { version = "0.17", default-features = false, features = ["vendored"] }
 window-vibrancy = "0.5"
 raw-window-handle = "0.6"
 open = "5"
@@ -175,6 +176,10 @@ incremental = true
 
 [profile.dev.package."*"]
 debug = 0
+
+# The vendored CMake build uses this package's optimization level as well.
+[profile.dev.package.jpegxl-sys]
+opt-level = 2
 
 # Optimize the concrete storage crypto entry point and its primitive callees.
 # Generic AES code instantiated in the desktop crate would still run at opt=0.

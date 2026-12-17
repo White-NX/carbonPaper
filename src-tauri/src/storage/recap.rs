@@ -24,6 +24,8 @@ impl StorageState {
                 day TEXT PRIMARY KEY, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
                 revision INTEGER NOT NULL DEFAULT 0, privacy_hash TEXT NOT NULL,
                 covered_until_ms INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS idx_recap_days_coverage
+                ON recap_days(covered_until_ms, start_ms);
              CREATE TABLE IF NOT EXISTS recap_payloads (
                 kind TEXT NOT NULL, key TEXT NOT NULL, day TEXT NOT NULL,
                 revision INTEGER NOT NULL, data BLOB NOT NULL, row_key BLOB NOT NULL,

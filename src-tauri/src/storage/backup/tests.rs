@@ -292,6 +292,61 @@ fn export(storage: &StorageState, path: &Path) -> BackupSummary {
 }
 
 #[test]
+fn screenshot_archive_star_survives_portable_restore_with_new_cng_keys() {
+    let root = TempDir::new().unwrap();
+    let source = storage(&root.path().join("source"));
+    let images = crate::storage::image_archive::tests::seed(&source, 4);
+    let predecessor = "screenshots/archive-test-1.jpg.enc";
+    let old_bytes = std::fs::read(source.resolve_image_path(predecessor)).unwrap();
+    source.archive_window_for_test().unwrap();
+    // Two crash windows: the previous file survived a committed switch, and
+    // an incompletely written new slot never became the active representation.
+    let abandoned = "screenshots/archive-test-4.jpg.enc.cpdelta.enc";
+    for (owner, path, bytes) in [
+        (1, predecessor, old_bytes.as_slice()),
+        (4, abandoned, &b"incomplete"[..]),
+    ] {
+        let guard = source.db.lock().unwrap();
+        crate::storage::image_archive::retire(guard.as_ref().unwrap(), owner, path, false).unwrap();
+        std::fs::write(source.resolve_image_path(path), bytes).unwrap();
+    }
+    let backup = root.path().join("star.cpbackup");
+    export(&source, &backup);
+    let target = storage(&root.path().join("restore"));
+    let _operation = target.backup.begin();
+    let prepared = prepare(&target, &backup, root.path());
+    {
+        let _maintenance = target.database_maintenance("test archive star import");
+        install_prepared(&target, &prepared).unwrap();
+    }
+    target.credential_state.update_auth_time();
+    for (i, original) in images.iter().enumerate() {
+        let (bytes, _) = target.read_image_by_id(i as i64 + 1).unwrap();
+        assert_eq!(&STANDARD.decode(bytes).unwrap(), original);
+    }
+    assert!(!target.resolve_image_path(predecessor).exists());
+    assert!(!target.resolve_image_path(abandoned).exists());
+    source.credential_state.invalidate_session();
+    source.archive_window_for_test().unwrap();
+    assert!(!source.resolve_image_path(predecessor).exists());
+    assert!(!source.resolve_image_path(abandoned).exists());
+    source.credential_state.update_auth_time();
+    let base: String = source
+        .db
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .query_row("SELECT image_path FROM screenshots WHERE id=4", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    std::fs::remove_file(source.resolve_image_path(&base)).unwrap();
+    let missing = export(&source, &root.path().join("missing-base.cpbackup"));
+    assert_eq!(missing.missing_screenshots, 4);
+}
+
+#[test]
 fn missing_committed_image_preserves_ocr_and_metadata_across_credentials() {
     let root = TempDir::new().unwrap();
     let archive = root.path().join("missing.cpbackup");

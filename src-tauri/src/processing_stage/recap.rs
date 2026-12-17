@@ -242,10 +242,9 @@ impl ProcessingStaging {
         let capacity = self.status().limits.capacity_bytes;
         loop {
             let (used,oldest)=self.with_store(|s| {
-                let used:i64=s.connection.query_row("SELECT COALESCE(SUM(length(payload)),0) FROM (
-                    SELECT payload FROM staged_inputs UNION ALL SELECT payload FROM recap_objects)",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+                let used = s.payload_bytes()?;
                 let oldest=s.connection.query_row("SELECT object_id FROM recap_objects WHERE slot!='config' ORDER BY created,object_id LIMIT 1",[],|r|r.get::<_,String>(0)).optional().map_err(|e|e.to_string())?;
-                Ok((used as u64,oldest))
+                Ok((used,oldest))
             })?;
             if used.saturating_add(incoming) <= capacity {
                 return Ok(true);

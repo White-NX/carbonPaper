@@ -83,7 +83,7 @@ impl ImageLookup<'_> {
         let mut statement = conn
             .prepare_cached(self.sql())
             .map_err(|error| format!("Failed to prepare image key query: {error}"))?;
-        statement
+        let location = statement
             .query_row(self.parameters(), |row| {
                 Ok(ImageLocation {
                     key_enc: row.get(0)?,
@@ -91,13 +91,36 @@ impl ImageLookup<'_> {
                 })
             })
             .optional()
-            .map_err(|error| format!("Failed to query image key: {error}"))?
-            .ok_or_else(|| match self {
-                Self::Id(_) => "Image not found".to_string(),
-                Self::Version(..) => "Image changed or was deleted".to_string(),
-                Self::Hash(hash) => format!("No screenshot found for hash: {hash}"),
-                Self::Path(_) => "Failed to unwrap image row key".to_string(),
-            })
+            .map_err(|error| format!("Failed to query image key: {error}"))?;
+        if let Some(location) = location {
+            return Ok(location);
+        }
+        if let Self::Path(path) = self {
+            let names = super::image_archive::family(path);
+            if let Some(location) = conn
+                .prepare_cached(
+                    "SELECT content_key_encrypted,image_path FROM screenshots
+                WHERE is_deleted=0 AND image_path IN (?1,?2,?3)",
+                )
+                .map_err(|e| e.to_string())?
+                .query_row(rusqlite::params_from_iter(&names), |r| {
+                    Ok(ImageLocation {
+                        key_enc: r.get(0)?,
+                        path: r.get(1)?,
+                    })
+                })
+                .optional()
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(location);
+            }
+        }
+        Err(match self {
+            Self::Id(_) => "Image not found".to_string(),
+            Self::Version(..) => "Image changed or was deleted".to_string(),
+            Self::Hash(hash) => format!("No screenshot found for hash: {hash}"),
+            Self::Path(_) => "Failed to unwrap image row key".to_string(),
+        })
     }
 }
 
@@ -107,7 +130,7 @@ struct ImageFileReadTimings {
     decrypt: Duration,
 }
 
-fn remove_screenshot_file(root: &Path, file: &Path) -> Result<(), String> {
+pub(super) fn remove_screenshot_file(root: &Path, file: &Path) -> Result<(), String> {
     let parent = file
         .parent()
         .ok_or("Screenshot cleanup path has no parent")?;
@@ -258,7 +281,7 @@ impl StorageState {
         let mut base64_elapsed = Duration::ZERO;
         let result = (|| -> Result<(String, String), String> {
             let (data, mime_type) =
-                read_encrypted_image_bytes_measured(&abs_path_str, &row_key, &mut file_timings)?;
+                self.read_archive_image(&abs_path_str, &row_key, &mut file_timings)?;
             let base64_started = Instant::now();
             let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data);
             base64_elapsed = base64_started.elapsed();
@@ -327,8 +350,13 @@ impl StorageState {
             })?;
 
         let abs_path_str = abs_path.to_string_lossy().to_string();
-        let result =
-            read_encrypted_image_bytes(&abs_path_str, &row_key).map_err(BackgroundReadError::Other);
+        let result = self
+            .read_archive_image(
+                &abs_path_str,
+                &row_key,
+                &mut ImageFileReadTimings::default(),
+            )
+            .map_err(BackgroundReadError::Other);
         Self::zeroize_bytes(&mut row_key);
         if diag_start.elapsed().as_secs() >= 5 {
             tracing::warn!(
@@ -382,6 +410,10 @@ impl StorageState {
         };
         let thumbnail = Self::thumbnail_path_for(&image);
         let image_result = remove_screenshot_file(&root, &image);
+        let _publisher = self
+            .thumbnail_publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let thumbnail_result = remove_screenshot_file(&root, &thumbnail);
         image_result.and(thumbnail_result)
     }
@@ -602,7 +634,7 @@ impl StorageState {
         }
 
         // Single DB query to get all content_key_encrypted values
-        let key_map: std::collections::HashMap<String, Option<Vec<u8>>> = {
+        let key_map: std::collections::HashMap<String, (String, Option<Vec<u8>>)> = {
             let conn = match self.open_read_connection_named("batch_read_thumbnails") {
                 Ok(conn) => conn,
                 Err(e) => {
@@ -614,7 +646,11 @@ impl StorageState {
             };
 
             let mut map = std::collections::HashMap::new();
-            for chunk in paths.chunks(500) {
+            let names: Vec<_> = paths
+                .iter()
+                .flat_map(|p| super::image_archive::family(p))
+                .collect();
+            for chunk in names.chunks(500) {
                 let placeholders: Vec<&str> = chunk.iter().map(|_| "?").collect();
                 let sql = format!(
                     "SELECT image_path, content_key_encrypted FROM screenshots WHERE is_deleted = 0 AND image_path IN ({})",
@@ -628,7 +664,7 @@ impl StorageState {
                         Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
                     }) {
                         for row in rows.filter_map(|r| r.ok()) {
-                            map.insert(row.0, row.1);
+                            map.insert(super::image_archive::logical(&row.0).to_string(), row);
                         }
                     }
                 }
@@ -641,8 +677,8 @@ impl StorageState {
             .iter()
             .map(|path| {
                 let result = (|| -> Result<(String, String), String> {
-                    let key_enc = key_map
-                        .get(path)
+                    let (actual, key_enc) = key_map
+                        .get(super::image_archive::logical(path))
                         .ok_or_else(|| format!("No screenshot found for path: {}", path))?;
 
                     let mut row_key = key_enc
@@ -650,7 +686,7 @@ impl StorageState {
                         .and_then(|enc| decrypt_row_key_with_cng(&self.credential_state, enc).ok())
                         .ok_or_else(|| "Failed to unwrap image row key".to_string())?;
 
-                    let abs_path = self.resolve_image_path(path);
+                    let abs_path = self.resolve_image_path(actual);
                     let thumb_path = Self::thumbnail_path_for(&abs_path);
 
                     let result = if thumb_path.exists() {
@@ -761,22 +797,8 @@ impl StorageState {
         thumb_path: &Path,
         row_key: &[u8],
     ) -> Result<(String, String), String> {
-        let original = Path::new(original_path);
-        if !original.exists() {
-            return Err(format!("Image file not found: {}", original_path));
-        }
-
-        // Read and decrypt original image
-        let raw_data =
-            std::fs::read(original).map_err(|e| format!("Failed to read image: {}", e))?;
-        let fname = original.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let is_encrypted = fname.contains(".enc");
-        let image_data = if is_encrypted {
-            decrypt_with_master_key(row_key, &raw_data)
-                .map_err(|e| format!("Failed to decrypt image: {}", e))?
-        } else {
-            raw_data
-        };
+        let (image_data, _) =
+            self.read_archive_image(original_path, row_key, &mut ImageFileReadTimings::default())?;
 
         // Decode and resize
         let img = image::load_from_memory(&image_data)
@@ -793,10 +815,45 @@ impl StorageState {
         // Encrypt and write to cache
         let encrypted = encrypt_with_master_key(row_key, &jpeg_bytes)
             .map_err(|e| format!("Failed to encrypt thumbnail: {}", e))?;
-        if let Some(parent) = thumb_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        {
+            // Redaction may have retired this logical image during decoding.
+            // Serialize only the small cache publication with file cleanup.
+            let _publisher = self
+                .thumbnail_publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let relative = self.to_relative_image_path(Path::new(original_path));
+            let names = super::image_archive::family(&relative);
+            let absolute = super::image_archive::family(original_path);
+            let current = |conn: &Connection| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM screenshots WHERE is_deleted=0 AND image_path IN (?1,?2,?3,?4,?5,?6))",
+                    rusqlite::params_from_iter(names.iter().chain(&absolute)),
+                    |row| row.get::<_, bool>(0),
+                ).map_err(|e| e.to_string())
+            };
+            let live = if self.is_initialized() {
+                match self.try_get_connection_named("thumbnail_publish_current") {
+                    Ok(Some(guard)) => current(guard.as_ref().unwrap()),
+                    Ok(None) => self
+                        .with_read_connection_named("thumbnail_publish_current", |conn| {
+                            current(conn)
+                        }),
+                    Err(error) => Err(error),
+                }
+                .unwrap_or(false)
+            } else {
+                // The file-and-key helper also repairs standalone legacy
+                // thumbnails before a database is open.
+                Path::new(original_path).is_file()
+            };
+            if live {
+                if let Some(parent) = thumb_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(thumb_path, &encrypted);
+            }
         }
-        let _ = std::fs::write(thumb_path, &encrypted);
 
         // Return base64
         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpeg_bytes);
@@ -875,6 +932,50 @@ pub fn read_encrypted_image_bytes(path: &str, row_key: &[u8]) -> Result<(Vec<u8>
 }
 
 fn read_encrypted_image_bytes_measured(
+    path: &str,
+    row_key: &[u8],
+    timings: &mut ImageFileReadTimings,
+) -> Result<(Vec<u8>, String), String> {
+    let (data, mime) = read_image_envelope(path, row_key, timings)?;
+    Ok((super::image_archive::unpack_independent(data)?, mime))
+}
+
+impl StorageState {
+    fn read_archive_image(
+        &self,
+        path: &str,
+        key: &[u8],
+        timings: &mut ImageFileReadTimings,
+    ) -> Result<(Vec<u8>, String), String> {
+        let load = |name: &str, t: &mut ImageFileReadTimings| {
+            let (data, mime) = read_image_envelope(name, key, t)?;
+            self.unpack_image(data).map(|data| (data, mime))
+        };
+        match load(path, timings) {
+            Ok(result) => Ok(result),
+            Err(original) => {
+                // A reader can hold the previous immutable file name across a
+                // representation switch. Retry only the same logical image.
+                let relative = self.to_relative_image_path(Path::new(path));
+                let replacement =
+                    self.with_read_connection_named("image_archive_read_retry", |conn| {
+                        ImageLookup::Path(&relative)
+                            .query(conn)
+                            .or_else(|_| ImageLookup::Path(path).query(conn))
+                    });
+                match replacement {
+                    Ok(row) if self.resolve_image_path(&row.path) != Path::new(path) => load(
+                        &self.resolve_image_path(&row.path).to_string_lossy(),
+                        timings,
+                    ),
+                    _ => Err(original),
+                }
+            }
+        }
+    }
+}
+
+fn read_image_envelope(
     path: &str,
     row_key: &[u8],
     timings: &mut ImageFileReadTimings,

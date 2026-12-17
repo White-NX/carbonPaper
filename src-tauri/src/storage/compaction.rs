@@ -182,6 +182,8 @@ fn compact_ocr_markers(conn: &Connection, limit: usize) -> Result<usize, String>
 /// racing rows can be visited again. Vector work also includes block GC.
 #[derive(Debug, Default, Clone, Copy)]
 struct BatchWork {
+    archive_images: u64,
+    archive_time: Duration,
     marker_rows_scanned: u64,
     vector_work_units: u64,
     icon_rows_scanned: u64,
@@ -194,13 +196,16 @@ struct BatchWork {
 
 impl BatchWork {
     fn total(&self) -> u64 {
-        self.marker_rows_scanned
+        self.archive_images
+            + self.marker_rows_scanned
             + self.vector_work_units
             + self.icon_rows_scanned
             + self.ocr_block_members_repacked
     }
 
     fn add(&mut self, batch: Self) {
+        self.archive_images += batch.archive_images;
+        self.archive_time += batch.archive_time;
         self.marker_rows_scanned += batch.marker_rows_scanned;
         self.vector_work_units += batch.vector_work_units;
         self.icon_rows_scanned += batch.icon_rows_scanned;
@@ -213,6 +218,7 @@ impl BatchWork {
 }
 
 struct Diagnostics {
+    image_archive: super::image_archive::Migration,
     generation: u64,
     snapshot: Snapshot,
     started: Instant,
@@ -222,7 +228,10 @@ struct Diagnostics {
     batches: u64,
     batch_time: Duration,
     throttle_time: Duration,
-    rewrite_io_bytes: u64,
+    budget_queue_wait: Duration,
+    rewrite_read_bytes: u64,
+    rewrite_write_bytes: u64,
+    rewrite_io_time: Duration,
     rewrite_cpu_time: Duration,
     active: bool,
 }
@@ -230,6 +239,7 @@ struct Diagnostics {
 impl Diagnostics {
     fn new(generation: u64, snapshot: Snapshot) -> Self {
         Self {
+            image_archive: super::image_archive::Migration::default(),
             generation,
             snapshot,
             started: Instant::now(),
@@ -239,7 +249,10 @@ impl Diagnostics {
             batches: 0,
             batch_time: Duration::ZERO,
             throttle_time: Duration::ZERO,
-            rewrite_io_bytes: 0,
+            budget_queue_wait: Duration::ZERO,
+            rewrite_read_bytes: 0,
+            rewrite_write_bytes: 0,
+            rewrite_io_time: Duration::ZERO,
             rewrite_cpu_time: Duration::ZERO,
             active: snapshot.pending(),
         }
@@ -252,9 +265,13 @@ impl Diagnostics {
             elapsed_ms = self.started.elapsed().as_millis() as u64,
             batch_time_ms = self.batch_time.as_millis() as u64,
             throttle_time_ms = self.throttle_time.as_millis() as u64,
-            estimated_rewrite_io_bytes = self.rewrite_io_bytes,
+            budget_queue_wait_ms = self.budget_queue_wait.as_millis() as u64,
+            estimated_rewrite_io_bytes = self.rewrite_read_bytes + self.rewrite_write_bytes,
+            estimated_rewrite_write_bytes = self.rewrite_write_bytes,
+            rewrite_io_time_ms = self.rewrite_io_time.as_millis() as u64,
             rewrite_cpu_time_ms = self.rewrite_cpu_time.as_millis() as u64,
             work = ?self.work,
+            optimized_images = self.image_archive.optimized_images,
             estimated_percent = ?self.snapshot.estimated_percent(),
             checkpoints = ?self.snapshot.checkpoints,
             max_ids = ?self.snapshot.max_ids,
@@ -263,6 +280,28 @@ impl Diagnostics {
             "[DB:COMPACT] {message}"
         );
         self.last_report = Instant::now();
+    }
+
+    fn publish(&self, storage: &StorageState, app: &AppHandle, phase: &'static str) {
+        let mut snapshot = self.snapshot;
+        // OCR and vector maintenance can still run while image access is locked.
+        if phase == "running" && snapshot.archive_pending && !storage.is_silent_read_authorized() {
+            snapshot.archive_pending = false;
+        }
+        let percent = if phase == "running" && !snapshot.pending() {
+            None
+        } else {
+            snapshot.estimated_percent()
+        };
+        storage.publish_compaction_progress(
+            app,
+            self.generation,
+            phase,
+            percent,
+            snapshot
+                .archive_pending
+                .then_some(self.image_archive.optimized_images),
+        );
     }
 }
 
@@ -288,6 +327,7 @@ impl StorageState {
                             storage.db_generation(),
                             "waiting_for_maintenance",
                             progress.percent,
+                            progress.optimized_images,
                         );
                     }
                     std::thread::sleep(Duration::from_secs(1));
@@ -310,6 +350,7 @@ impl StorageState {
                                 storage.db_generation(),
                                 "retry_wait",
                                 None,
+                                None,
                             );
                             tracing::warn!("[DB:COMPACT] Checkpoint read deferred: {error}");
                             std::thread::sleep(Duration::from_secs(30));
@@ -322,11 +363,10 @@ impl StorageState {
                 // Continue reporting activity while queue/GC work is making
                 // progress. Only a zero-work batch establishes an auth wait.
                 if state.snapshot.pending() && !storage.storage_compaction_progress().running {
-                    storage.publish_compaction_progress(
+                    state.publish(
+                        &storage,
                         &app,
-                        generation,
                         state.snapshot.phase(storage.silent_read_wait_reason()),
-                        state.snapshot.estimated_percent(),
                     );
                 }
 
@@ -338,6 +378,7 @@ impl StorageState {
                     break;
                 };
                 state.throttle_time += waiting.elapsed();
+                state.budget_queue_wait += rewrite_permit.queue_wait;
                 // Maintenance or a database swap may have begun during the
                 // cooldown. Recheck before entering any rewrite transaction.
                 if storage.db_generation() != generation
@@ -349,7 +390,12 @@ impl StorageState {
                 }
                 let started = Instant::now();
                 let mut work = BatchWork::default();
-                let mut result = storage.compact_storage_batch(&mut work);
+                let mut result = storage.compact_storage_batch(&mut work).and_then(|()| {
+                    let started = Instant::now();
+                    work.archive_images = state.image_archive.step(&storage, generation)?;
+                    work.archive_time = started.elapsed();
+                    Ok(())
+                });
                 let usage = rewrite_permit.usage();
                 // Release the shared slot after every database guard has left
                 // scope. The next worker pays the cooldown without DB locks.
@@ -360,19 +406,25 @@ impl StorageState {
                     continue;
                 }
                 state.work.add(work);
-                state.rewrite_io_bytes += usage.io_bytes.unwrap_or(0);
+                state.rewrite_read_bytes += usage.io.read_bytes;
+                state.rewrite_write_bytes += usage.io.write_bytes;
+                state.rewrite_io_time += usage.io.active_time;
                 state.rewrite_cpu_time += usage.cpu_time.unwrap_or_default();
                 state.batches += 1;
                 state.batch_time += started.elapsed();
                 if work.total() > 0 {
                     state.active = true;
                 }
-                if work.total() == 0
+                let refresh_progress = work.total() == 0
                     || result.is_err()
-                    || state.last_progress.elapsed() >= PROGRESS_INTERVAL
-                {
+                    || state.last_progress.elapsed() >= PROGRESS_INTERVAL;
+                if refresh_progress {
                     match storage.read_compaction_snapshot() {
-                        Ok((current, snapshot)) if current == generation => {
+                        Ok((current, mut snapshot)) if current == generation => {
+                            // A full window of recent captures can fall below the
+                            // age/size threshold as soon as its first image commits.
+                            snapshot.archive_pending |=
+                                work.archive_images > 0 || state.image_archive.has_window();
                             state.snapshot = snapshot;
                             state.last_progress = Instant::now();
                         }
@@ -384,12 +436,7 @@ impl StorageState {
                     }
                 }
                 if let Err(error) = result {
-                    storage.publish_compaction_progress(
-                        &app,
-                        generation,
-                        "retry_wait",
-                        state.snapshot.estimated_percent(),
-                    );
+                    state.publish(&storage, &app, "retry_wait");
                     // Earlier stages may have committed before this failure;
                     // their visits remain included in the diagnostic totals.
                     tracing::warn!("[DB:COMPACT] Background rewrite deferred: {error}");
@@ -399,41 +446,28 @@ impl StorageState {
                 }
                 if work.total() == 0 {
                     if state.snapshot.pending() {
-                        storage.publish_compaction_progress(
+                        state.publish(
+                            &storage,
                             &app,
-                            generation,
                             storage
                                 .silent_read_wait_reason()
                                 .unwrap_or("waiting_for_verification"),
-                            state.snapshot.estimated_percent(),
                         );
                     } else {
                         if state.active {
                             state.report("Background scan completed");
                             state.active = false;
                         }
-                        storage.publish_compaction_progress(
-                            &app,
-                            generation,
-                            "idle",
-                            state.snapshot.estimated_percent(),
-                        );
+                        state.publish(&storage, &app, "idle");
                     }
                     if state.active && state.last_report.elapsed() >= LOG_INTERVAL {
                         state.report("Background scan waiting");
                     }
                     std::thread::sleep(Duration::from_secs(5));
                 } else {
-                    storage.publish_compaction_progress(
-                        &app,
-                        generation,
-                        "running",
-                        state
-                            .snapshot
-                            .pending()
-                            .then(|| state.snapshot.estimated_percent())
-                            .flatten(),
-                    );
+                    if refresh_progress || !storage.storage_compaction_progress().running {
+                        state.publish(&storage, &app, "running");
+                    }
                     if state.last_report.elapsed() >= LOG_INTERVAL {
                         state.report("Background scan progress");
                     }
@@ -441,7 +475,7 @@ impl StorageState {
             }
             if let Some(mut state) = diagnostics {
                 state.report("Background rewrite stopped");
-                storage.publish_compaction_progress(&app, state.generation, "idle", None);
+                storage.publish_compaction_progress(&app, state.generation, "idle", None, None);
             }
         });
     }
@@ -458,6 +492,7 @@ impl StorageState {
         generation: u64,
         phase: &'static str,
         percent: Option<f64>,
+        optimized_images: Option<u64>,
     ) {
         let mut state = self
             .storage_compaction_progress
@@ -467,7 +502,7 @@ impl StorageState {
             return;
         }
         let previous_phase = state.snapshot().phase;
-        if let Some(progress) = state.update(generation, phase, percent) {
+        if let Some(progress) = state.update(generation, phase, percent, optimized_images) {
             if previous_phase != phase {
                 tracing::info!(
                     generation,

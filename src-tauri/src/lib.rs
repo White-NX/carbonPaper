@@ -347,52 +347,22 @@ async fn run_delete_queue_maintenance_loop(app_handle: tauri::AppHandle) {
             waiting_for_unlock_logged = false;
         }
 
-        let screenshot_candidates = match tokio::task::spawn_blocking({
+        let finalized_screenshots = match tokio::task::spawn_blocking({
             let storage = storage.clone();
-            move || storage.fetch_screenshot_delete_candidates(SCREENSHOT_BATCH_SIZE)
+            move || storage.process_screenshot_delete_batch(SCREENSHOT_BATCH_SIZE)
         })
         .await
         {
-            Ok(Ok(rows)) => rows,
+            Ok(Ok(count)) => count,
             Ok(Err(e)) => {
-                tracing::warn!("[DELETE_QUEUE] Screenshot queue read failed: {}", e);
-                Vec::new()
+                tracing::warn!("[DELETE_QUEUE] Screenshot cleanup failed: {}", e);
+                0
             }
             Err(e) => {
                 tracing::warn!("[DELETE_QUEUE] Screenshot queue join error: {:?}", e);
-                Vec::new()
+                0
             }
         };
-
-        let mut finalized_screenshots = 0usize;
-        if !screenshot_candidates.is_empty() {
-            // SQLite triggers remove Rust-owned semantic and CLIP derived rows
-            // in the same transaction as the screenshot lifecycle update, so
-            // physical cleanup needs no further acknowledgement.
-            for item in &screenshot_candidates {
-                if let Err(error) = storage.remove_screenshot_files(&item.image_path) {
-                    tracing::debug!("[DELETE_QUEUE] Screenshot file cleanup failed: {error}");
-                }
-            }
-
-            let ids: Vec<i64> = screenshot_candidates.iter().map(|item| item.id).collect();
-            finalized_screenshots = match tokio::task::spawn_blocking({
-                let storage = storage.clone();
-                move || storage.finalize_screenshot_delete_batch(&ids)
-            })
-            .await
-            {
-                Ok(Ok(count)) => count,
-                Ok(Err(e)) => {
-                    tracing::warn!("[DELETE_QUEUE] Screenshot finalize failed: {}", e);
-                    0
-                }
-                Err(e) => {
-                    tracing::warn!("[DELETE_QUEUE] Screenshot finalize join error: {:?}", e);
-                    0
-                }
-            };
-        }
 
         let vacuum = if !power::is_saving_power(&app_handle)
             && ocr_batch.queue_rows == 0
@@ -405,6 +375,13 @@ async fn run_delete_queue_maintenance_loop(app_handle: tauri::AppHandle) {
                 move || {
                     if let Err(error) = storage.reconcile_orphaned_dedup_batch() {
                         tracing::warn!("[DELETE_QUEUE] reference reconciliation failed: {error}");
+                    }
+                    // Continue orphan pages even when there is no model work
+                    // left to trigger another CLIP indexing pass.
+                    if storage.is_background_authorized() {
+                        if let Err(error) = clip_index::reap_orphan_batch(&storage) {
+                            tracing::warn!("[CLIP:INDEX] orphan reaper failed: {error}");
+                        }
                     }
                     storage.run_incremental_vacuum_if_idle(500, 500)
                 }

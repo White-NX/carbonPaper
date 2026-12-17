@@ -74,6 +74,7 @@ pub(super) struct SourceImages {
     references: BTreeMap<String, Vec<Reference>>,
     missing_ids: HashSet<i64>,
     archived_ids: HashSet<i64>,
+    bases: HashMap<i64, i64>,
     pub(super) files: Vec<(PathBuf, String, u64)>,
     pub(super) missing: Vec<MissingScreenshot>,
     pub(super) repaired_paths: u64,
@@ -101,6 +102,17 @@ impl SourceImages {
                         reference.rowid, reference.relative
                     )
                 })?;
+                if reference.required && super::image_archive::logical(name) != name {
+                    let plain = Zeroizing::new(
+                        decrypt_with_master_key(key, bytes).map_err(|e| e.to_string())?,
+                    );
+                    super::image_archive::check_backup_record(
+                        name,
+                        &plain,
+                        self.bases.get(&reference.rowid).copied(),
+                    )?;
+                    continue;
+                }
                 carbonpaper_app_bound::crypto::authenticate_storage_bytes(key, bytes, b"", scratch)
                     .map_err(|error| {
                         format!(
@@ -171,6 +183,13 @@ impl SourceImages {
         self.missing
             .retain(|missing| !self.archived_ids.contains(&missing.screenshot_id));
         self.missing.sort_by_key(|missing| missing.screenshot_id);
+        for (child, base) in &self.bases {
+            if self.archived_ids.contains(child) && !self.archived_ids.contains(base) {
+                return Err(
+                    "A screenshot archive base disappeared during backup. Retry the backup.".into(),
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -188,10 +207,12 @@ pub(super) fn prepare_source_images(
         references: BTreeMap::new(),
         missing_ids: HashSet::new(),
         archived_ids: HashSet::new(),
+        bases: super::image_archive::backup_edges(conn)?,
         files: Vec::new(),
         missing: Vec::new(),
         repaired_paths: 0,
     };
+    let mut absent_files = HashSet::new();
     let mut query = conn.prepare("SELECT rowid,image_path,content_key_encrypted,is_deleted,status FROM screenshots ORDER BY rowid")
         .map_err(|error| error.to_string())?;
     let count = conn
@@ -283,6 +304,7 @@ pub(super) fn prepare_source_images(
                             required,
                         });
                     if !exists {
+                        absent_files.insert(rowid);
                         images.record_missing(&relative);
                     }
                 }
@@ -296,6 +318,48 @@ pub(super) fn prepare_source_images(
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, enabled)
         .map_err(|error| error.to_string())?;
     result?;
+
+    let mut omit = HashSet::new();
+    // A delta without its base is another missing image. Preserve its row and
+    // OCR through the same manifest contract used for missing legacy files.
+    for (name, refs) in &images.references {
+        if refs.iter().any(|r| {
+            images
+                .bases
+                .get(&r.rowid)
+                .is_some_and(|b| absent_files.contains(b))
+        }) {
+            omit.insert(name.clone());
+        }
+    }
+    for name in &omit {
+        images.record_missing(name);
+    }
+    let has_gc: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_archive_gc')",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if has_gc {
+        let mut stmt = conn
+            .prepare("SELECT path FROM image_archive_gc")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for path in rows {
+            if let Ok(name) = relative_image_path(&path.map_err(|e| e.to_string())?) {
+                let name = name.to_ascii_lowercase();
+                if !images.references.contains_key(&name) {
+                    omit.insert(name);
+                }
+            }
+        }
+        drop(stmt);
+        // This is the export database copy, not the source. Staging and
+        // retired locations belong to the exporting machine.
+        conn.execute("DELETE FROM image_archive_gc", [])
+            .map_err(|e| e.to_string())?;
+    }
 
     let root = directory.join("screenshots");
     progress("scan", 0, 0);
@@ -334,6 +398,13 @@ pub(super) fn prepare_source_images(
             .to_string_lossy()
             .replace('\\', "/");
         database_snapshot::normalize_archive_name(&relative, false)?;
+        let lower = relative.to_ascii_lowercase();
+        if omit.contains(&lower)
+            || (super::image_archive::logical(&relative) != relative
+                && !images.references.contains_key(&lower))
+        {
+            continue;
+        }
         if relative.contains(".enc")
             || images
                 .references

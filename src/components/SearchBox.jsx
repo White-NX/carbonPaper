@@ -36,6 +36,7 @@ export function SearchBox({ onSelectResult, onSubmit, monitorPaused, handlePause
         hasAnnIndexTask,
         annIndexTaskLabel,
         hasStorageCompactionTask,
+        hasScreenshotOptimization,
         storageCompactionLabel,
         showProgressBar,
         progressFillPercent,
@@ -156,7 +157,8 @@ export function SearchBox({ onSelectResult, onSubmit, monitorPaused, handlePause
                         </div>
                     )}
                     {hasStorageCompactionTask && (
-                        <Banner icon={Database} title={t('search.task.storageCompactionRunningTitle')}
+                        <Banner icon={hasScreenshotOptimization ? ImageIcon : Database}
+                            title={hasScreenshotOptimization ? undefined : t('search.task.storageCompactionRunningTitle')}
                             className="shrink-0 rounded-none border-x-0 border-t-0">
                             <p role="status">{storageCompactionLabel}</p>
                         </Banner>

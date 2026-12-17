@@ -25,6 +25,7 @@ mod derived_index;
 mod derived_migration;
 mod document_ref;
 mod encryption;
+mod image_archive;
 mod image_io;
 mod initialization;
 mod layout;
@@ -146,9 +147,15 @@ pub struct StorageState {
     /// Whether the lazy OCR indexer background thread has been started.
     lazy_indexer_started: AtomicBool,
     storage_compaction_started: AtomicBool,
+    // Only representation publishers, redactions and physical image GC take
+    // this lock. Search, capture, image readers and soft deletion do not.
+    image_archive_writer: Mutex<()>,
+    thumbnail_publication: Mutex<()>,
     storage_compaction_progress: Mutex<compaction::ProgressState>,
     /// Online compaction and incremental vacuum share one paced execution slot.
     rewrite_budget: rewrite_budget::RewriteBudget,
+    dedup_reconciliation: Mutex<screenshot::DedupReconciliation>,
+    clip_orphan_reconciliation: Mutex<derived_index::ClipOrphanReconciliation>,
     /// Whether thumbnail warmup has already completed this session
     pub(crate) thumbnail_warmup_done: AtomicBool,
     /// Whether startup VACUUM is currently running
@@ -209,7 +216,6 @@ pub struct StorageState {
     /// would otherwise land on an unrelated screenshot that happens to share
     /// the id. See `document_ref.rs::save_screenshot_document_ref_for_generation`.
     db_generation: AtomicU64,
-    dedup_reconciliation: Mutex<screenshot::dedup::DedupReconciliation>,
 }
 
 struct NamedConnectionGuard<'a> {
@@ -237,7 +243,7 @@ impl DerefMut for NamedConnectionGuard<'_> {
 impl Drop for NamedConnectionGuard<'_> {
     fn drop(&mut self) {
         if let Some(sample) = self.rewrite_io.take() {
-            sample.finish(self.guard.as_ref());
+            sample.finish(self.guard.as_ref(), self.acquired_at.elapsed());
         }
         let hold_duration = self.acquired_at.elapsed();
         if hold_duration.as_secs() >= 1 {
@@ -296,8 +302,12 @@ impl StorageState {
             ocr_row_count: AtomicU64::new(0),
             lazy_indexer_started: AtomicBool::new(false),
             storage_compaction_started: AtomicBool::new(false),
+            image_archive_writer: Mutex::new(()),
+            thumbnail_publication: Mutex::new(()),
             storage_compaction_progress: Mutex::new(compaction::ProgressState::default()),
             rewrite_budget: rewrite_budget::RewriteBudget::default(),
+            dedup_reconciliation: Mutex::default(),
+            clip_orphan_reconciliation: Mutex::default(),
             thumbnail_warmup_done: AtomicBool::new(false),
             startup_vacuum_in_progress: AtomicBool::new(false),
             derived_generation_publish_lock: Mutex::new(()),
@@ -314,7 +324,6 @@ impl StorageState {
             search_order_cache: Mutex::new(None),
             clip_chronological_cache: Mutex::new(None),
             db_generation: AtomicU64::new(0),
-            dedup_reconciliation: Mutex::new(screenshot::dedup::DedupReconciliation::default()),
         }
     }
 

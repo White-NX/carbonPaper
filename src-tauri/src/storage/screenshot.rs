@@ -20,9 +20,10 @@ use super::{
     SoftDeleteResult, SoftDeleteScreenshotsResult, StorageState,
 };
 
-const MAX_OCR_POSTPROCESS_ATTEMPTS: i64 = 5;
+mod dedup;
+pub(super) use dedup::DedupReconciliation;
 
-pub(super) mod dedup;
+const MAX_OCR_POSTPROCESS_ATTEMPTS: i64 = 5;
 
 type EncryptedMetadataRow = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
 const MAX_OCR_DELETE_CLEANUP_FAILURES: i64 = 3;
@@ -2637,7 +2638,7 @@ impl StorageState {
                     "SELECT id, image_path
                      FROM screenshots
                      WHERE is_deleted = 0
-                     ORDER BY created_at ASC
+                     ORDER BY created_at ASC, id ASC
                      LIMIT ?1",
                 )
                 .map_err(|e| format!("Failed to prepare reclaim candidate query: {}", e))?;
@@ -2721,7 +2722,7 @@ impl StorageState {
                     "SELECT id, image_path
                      FROM screenshots
                      WHERE is_deleted = 0 AND created_at < ?1
-                     ORDER BY created_at ASC
+                     ORDER BY created_at ASC, id ASC
                      LIMIT ?2",
                 )
                 .map_err(|e| format!("Failed to prepare retention candidate query: {}", e))?;
@@ -3098,18 +3099,20 @@ impl StorageState {
                  FROM delete_queue_screenshots q
                  LEFT JOIN screenshots s ON s.id = q.id
                  WHERE s.id IS NULL
-                    OR NOT EXISTS (
+                 OR (s.is_deleted=1 AND NOT EXISTS(SELECT 1 FROM image_archive_retry r WHERE r.id=q.id AND r.retry_at>unixepoch()) AND NOT EXISTS (
                         SELECT 1 FROM ocr_results o WHERE o.screenshot_id = q.id
-                    )
+                    ) AND (?2 OR NOT EXISTS(SELECT 1 FROM screenshots c
+                       WHERE c.archive_base=q.id AND c.archive_base>0 AND c.is_deleted=0)))
                  ORDER BY q.id ASC
                  LIMIT ?1",
             )
             .map_err(|e| format!("Failed to prepare screenshot queue read: {}", e))?;
 
         let rows: Vec<(i64, Option<String>, Option<String>)> = stmt
-            .query_map([safe_batch_size], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
+            .query_map(
+                params![safe_batch_size, self.is_silent_read_authorized()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .map_err(|e| format!("Failed to read screenshot queue rows: {}", e))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Failed to decode screenshot queue row: {}", e))?;
@@ -3169,7 +3172,7 @@ impl StorageState {
             {
                 let mut stmt = tx
                     .prepare_cached(&sql_delete_screenshots)
-                    .map_err(|error| format!("Failed to prepare screenshot deletion: {error}"))?;
+                    .map_err(|e| format!("Failed to prepare screenshot deletion: {e}"))?;
                 let rows = stmt
                     .query_map(params_from_iter(chunk), |row| {
                         Ok((
@@ -3178,26 +3181,22 @@ impl StorageState {
                             row.get::<_, Option<i64>>(2)?,
                         ))
                     })
-                    .map_err(|error| format!("Failed to hard-delete screenshots: {error}"))?;
+                    .map_err(|e| format!("Failed to hard-delete screenshots: {e}"))?;
                 for row in rows {
-                    let (page_icon, process_icon, link_set) = row.map_err(|error| {
-                        format!("Failed to read deleted screenshot reference: {error}")
-                    })?;
+                    let (page_icon, process_icon, link_set) = row
+                        .map_err(|e| format!("Failed to read deleted screenshot reference: {e}"))?;
                     icons.extend(page_icon);
                     icons.extend(process_icon);
                     links.extend(link_set);
                     deleted_screenshots += 1;
                 }
             }
+
             dedup::prune_deleted_references(&tx, &icons, &links)?;
 
-            let sql_delete_queue = format!(
-                "DELETE FROM delete_queue_screenshots WHERE id IN ({})",
-                placeholders
-            );
-            let params_queue: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-            tx.execute(&sql_delete_queue, params_queue.as_slice())
+            let sql_delete_queue =
+                format!("DELETE FROM delete_queue_screenshots WHERE id IN ({placeholders})");
+            tx.execute(&sql_delete_queue, params_from_iter(chunk))
                 .map_err(|e| format!("Failed to clear screenshot queue rows: {}", e))?;
         }
 
