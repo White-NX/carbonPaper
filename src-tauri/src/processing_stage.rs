@@ -1738,14 +1738,20 @@ pub(crate) async fn run_model_slice(
                 if !deferred {
                     return Err(error);
                 }
-                break;
+                let reason = match error {
+                    TaskError::Paused(reason) => reason,
+                    _ => "background_paused",
+                };
+                return Ok(ScheduledSliceResult::skipped(reason).with_processed(processed));
             }
         }
     }
-    Ok(
-        ScheduledSliceResult::complete(storage.processing_stage.has_ready(consumer))
-            .with_processed(processed),
-    )
+    let has_more = storage.processing_stage.has_ready(consumer);
+    Ok(if has_more && processed == 0 {
+        ScheduledSliceResult::skipped("index_no_progress")
+    } else {
+        ScheduledSliceResult::complete(has_more).with_processed(processed)
+    })
 }
 
 async fn encode_staged(

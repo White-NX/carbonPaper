@@ -298,7 +298,10 @@ impl StorageState {
              SET status = 'parked', next_attempt_at_ms = 0, last_error = ?2,
                  manual_pending = CASE WHEN manual_in_flight = 1 THEN 1 ELSE manual_pending END,
                  manual_in_flight = 0
-             WHERE task_kind = ?1",
+             WHERE task_kind = ?1 AND (
+                 status != 'parked' OR next_attempt_at_ms != 0
+                 OR last_error IS NOT ?2 OR manual_in_flight != 0
+             )",
             params![task_kind, reason],
         )
         .map_err(|e| format!("Failed to park background task: {e}"))?;
@@ -932,5 +935,48 @@ mod tests {
         assert!(resumed.manual_pending);
         assert!(resumed.is_eligible(40));
         assert_eq!(raw_manual_flags(&storage, "smart_cluster"), (1, 0));
+    }
+
+    #[test]
+    fn duplicate_parking_is_read_only_but_reason_changes_and_manual_recovery_are_saved() {
+        let (_temp, storage) = test_storage();
+        let task = "smart_cluster";
+        storage.enqueue_background_task(task, false, 10).unwrap();
+        storage
+            .park_background_task(task, "feature_disabled")
+            .unwrap();
+        let changes = scheduler_total_change_count(&storage);
+        storage
+            .park_background_task(task, "feature_disabled")
+            .unwrap();
+        assert_eq!(scheduler_total_change_count(&storage), changes);
+
+        storage.park_background_task(task, "disabled").unwrap();
+        assert_eq!(scheduler_total_change_count(&storage), changes + 1);
+        assert_eq!(
+            storage
+                .background_scheduler_task(task)
+                .unwrap()
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("disabled")
+        );
+        {
+            let guard = storage.db.lock().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .execute(
+                    "UPDATE background_scheduler_tasks SET manual_in_flight=1 WHERE task_kind=?1",
+                    [task],
+                )
+                .unwrap();
+        }
+        storage.park_background_task(task, "disabled").unwrap();
+        assert_eq!(raw_manual_flags(&storage, task), (1, 0));
+        let changes = scheduler_total_change_count(&storage);
+        storage.park_background_task(task, "disabled").unwrap();
+        assert_eq!(scheduler_total_change_count(&storage), changes);
     }
 }

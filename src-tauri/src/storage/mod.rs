@@ -209,6 +209,7 @@ pub struct StorageState {
     /// would otherwise land on an unrelated screenshot that happens to share
     /// the id. See `document_ref.rs::save_screenshot_document_ref_for_generation`.
     db_generation: AtomicU64,
+    dedup_reconciliation: Mutex<screenshot::dedup::DedupReconciliation>,
 }
 
 struct NamedConnectionGuard<'a> {
@@ -313,6 +314,7 @@ impl StorageState {
             search_order_cache: Mutex::new(None),
             clip_chronological_cache: Mutex::new(None),
             db_generation: AtomicU64::new(0),
+            dedup_reconciliation: Mutex::new(screenshot::dedup::DedupReconciliation::default()),
         }
     }
 

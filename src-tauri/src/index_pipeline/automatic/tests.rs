@@ -150,7 +150,7 @@ async fn a_refused_request_preserves_progress_without_completion_work() {
         let result = run_quantum(&mut runner).await.unwrap();
         assert!(result.has_more);
         assert_eq!(result.processed, 4);
-        assert!(result.skipped_reason.is_none());
+        assert_eq!(result.skipped_reason.as_deref(), Some("waiting_for_unlock"));
         assert_eq!(runner.finished, 0);
 
         let mut first = FakeQuantum::new(
@@ -160,6 +160,74 @@ async fn a_refused_request_preserves_progress_without_completion_work() {
         let result = run_quantum(&mut first).await.unwrap();
         assert_eq!(result.skipped_reason.as_deref(), Some("waiting_for_unlock"));
         assert_eq!(first.finished, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_queue_defers_after_one_request_in_either_profile() {
+    for kind in kinds() {
+        for background in [false, true] {
+            let mut runner = FakeQuantum::new(kind, vec![Ok(ScheduledSliceResult::complete(true))]);
+            runner.background = background;
+            let result = run_quantum(&mut runner).await.unwrap();
+            assert!(result.has_more);
+            assert_eq!(result.skipped_reason.as_deref(), Some("index_no_progress"));
+            assert_eq!(result.processed, 0);
+            assert_eq!(runner.requests.len(), 1);
+            assert_eq!(runner.finished, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_transitions_continue_without_inflating_encoded_counts() {
+    for kind in kinds() {
+        let mut runner = FakeQuantum::new(
+            kind,
+            vec![
+                Ok(ScheduledSliceResult::complete(true).with_queue_progress(2)),
+                Ok(ScheduledSliceResult::complete(false).with_processed(1)),
+            ],
+        );
+        let result = run_quantum(&mut runner).await.unwrap();
+        assert!(!result.has_more);
+        assert!(result.skipped_reason.is_none());
+        assert_eq!(result.processed, 1);
+        assert_eq!(result.queue_progress, 3);
+        assert_eq!(runner.requests, vec![(true, false), (false, true)]);
+        assert_eq!(runner.finished, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_stall_after_progress_preserves_counts_and_defers_completion() {
+    for kind in kinds() {
+        let mut runner = FakeQuantum::new(
+            kind,
+            vec![
+                Ok(ScheduledSliceResult::complete(true).with_processed(4)),
+                Ok(ScheduledSliceResult::complete(true)),
+            ],
+        );
+        let result = run_quantum(&mut runner).await.unwrap();
+        assert!(result.has_more);
+        assert_eq!(result.skipped_reason.as_deref(), Some("index_no_progress"));
+        assert_eq!(result.processed, 4);
+        assert_eq!(result.queue_progress, 4);
+        assert_eq!(runner.requests.len(), 2);
+        assert_eq!(runner.finished, 0);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_queue_completes_without_encoding() {
+    for kind in kinds() {
+        let mut runner = FakeQuantum::new(kind, vec![Ok(ScheduledSliceResult::complete(false))]);
+        let result = run_quantum(&mut runner).await.unwrap();
+        assert!(!result.has_more);
+        assert!(result.skipped_reason.is_none());
+        assert_eq!(result.processed, 0);
+        assert_eq!(runner.finished, 1);
     }
 }
 

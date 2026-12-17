@@ -64,6 +64,8 @@ describe('BackgroundSchedulerCard status', () => {
   it.each([
     ['disabled', 'settings.advanced.background_processing.states.disabled'],
     ['waiting_for_index', 'settings.advanced.background_processing.states.preparing'],
+    ['index_no_progress', 'settings.advanced.background_processing.states.retry_wait'],
+    ['smart_cluster_no_progress', 'settings.advanced.background_processing.states.retry_wait'],
   ])('shows a user-facing label for %s', (blockedReason, expectedKey) => {
     render(
       <BackgroundSchedulerCard

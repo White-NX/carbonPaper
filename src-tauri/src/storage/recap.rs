@@ -234,7 +234,8 @@ impl StorageState {
             ON CONFLICT(day) DO UPDATE SET revision=revision+1,privacy_hash=excluded.privacy_hash
             WHERE privacy_hash<>excluded.privacy_hash", params![day,start,end,privacy.as_str(),covered]).map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE recap_days SET covered_until_ms=max(covered_until_ms,?) WHERE day=?",
+            "UPDATE recap_days SET covered_until_ms=?1
+             WHERE day=?2 AND covered_until_ms<?1",
             params![covered, day],
         )
         .map_err(|e| e.to_string())?;
@@ -2092,6 +2093,71 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn unchanged_day_reads_do_not_fire_updates_but_coverage_and_privacy_changes_do() {
+        let (_temp, s) = storage();
+        let day = "2026-01-01";
+        let (start, end) = crate::ai::recap::day_bounds(day).unwrap();
+        let original = s
+            .recap_day_revision(day, start, end, &privacy(true))
+            .unwrap();
+        {
+            let guard = s.db.lock().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE observed_recap_updates(covered INTEGER);
+                 CREATE TRIGGER observe_recap_updates AFTER UPDATE ON recap_days
+                 BEGIN INSERT INTO observed_recap_updates VALUES(NEW.covered_until_ms); END;",
+                )
+                .unwrap();
+        }
+        let updates = || -> i64 {
+            let guard = s.db.lock().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT count(*) FROM observed_recap_updates", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                s.recap_day_revision(day, start, end, &privacy(true))
+                    .unwrap(),
+                original
+            );
+        }
+        assert_eq!(updates(), 0);
+        {
+            let guard = s.db.lock().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .execute(
+                    "UPDATE recap_days SET covered_until_ms=start_ms WHERE day=?1",
+                    [day],
+                )
+                .unwrap();
+        }
+        assert_eq!(updates(), 1);
+        assert_eq!(
+            s.recap_day_revision(day, start, end, &privacy(true))
+                .unwrap(),
+            original
+        );
+        assert_eq!(updates(), 2);
+        assert!(
+            s.recap_day_revision(day, start, end, &privacy(false))
+                .unwrap()
+                .0
+                > original.0
+        );
+        assert_eq!(updates(), 3);
     }
 
     #[test]

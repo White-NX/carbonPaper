@@ -290,6 +290,96 @@ fn claimable_jobs_keep_global_order_and_limit_across_retry_and_pending_states() 
 }
 
 #[test]
+fn a_one_job_claim_does_not_sort_or_scan_a_large_ready_queue() {
+    use rusqlite::StatementStatus;
+
+    let (_temp, storage) = test_storage();
+    let guard = storage.db.lock().unwrap();
+    let conn = guard.as_ref().unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE n(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM n WHERE id<10000)
+         INSERT INTO derived_index_jobs
+            (index_kind,subject_key,status,model_id,model_revision,embedding_version,source_fingerprint,updated_at)
+         SELECT 'semantic_text',printf('%05d',id),'pending','m','r',1,'f','2026-01-01 00:00:00' FROM n;",
+    )
+    .unwrap();
+    let mut statement = conn.prepare(&claimable_jobs_sql()).unwrap();
+    let subjects = statement
+        .query_map(params!["semantic_text", 5, 1], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(subjects, ["00001"]);
+    assert_eq!(statement.get_status(StatementStatus::Sort), 0);
+    assert_eq!(statement.get_status(StatementStatus::FullscanStep), 0);
+    let steps = statement.get_status(StatementStatus::VmStep);
+    assert!(steps < 200, "a LIMIT 1 claim took {steps} VM steps");
+}
+
+#[test]
+fn the_ready_probe_respects_backoff_retry_budget_and_index_kind() {
+    let (_temp, storage) = test_storage();
+    {
+        let guard = storage.db.lock().unwrap();
+        guard.as_ref().unwrap().execute_batch(
+            "INSERT INTO derived_index_jobs
+                (index_kind,subject_key,status,model_id,model_revision,embedding_version,source_fingerprint,attempts,next_retry_at)
+             VALUES ('semantic_text','1','failed','m','r',1,'f',5,NULL),
+                    ('semantic_text','2','pending','m','r',1,'f',0,'9999-12-31 23:59:59'),
+                    ('semantic_text','3','waiting_for_auth','m','r',1,'f',0,'9999-12-31 23:59:59'),
+                    ('semantic_text','4','processing','m','r',1,'f',0,NULL),
+                    ('clip_image','other','pending','m','r',1,'f',0,NULL);",
+        ).unwrap();
+    }
+    let assert_ready = |expected| {
+        assert_eq!(
+            storage
+                .has_ready_derived_index_jobs(DerivedIndexKind::SemanticText, 5)
+                .unwrap(),
+            expected,
+        );
+        assert_eq!(
+            storage
+                .derived_index_backlog(DerivedIndexKind::SemanticText, 5)
+                .unwrap()
+                .ready
+                > 0,
+            expected,
+        );
+    };
+    assert_ready(false);
+    assert!(storage
+        .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, 5)
+        .unwrap());
+    {
+        let guard = storage.db.lock().unwrap();
+        guard.as_ref().unwrap().execute(
+            "UPDATE derived_index_jobs SET next_retry_at=NULL WHERE index_kind='semantic_text' AND subject_key='3'",
+            [],
+        ).unwrap();
+    }
+    assert_ready(true);
+    {
+        let guard = storage.db.lock().unwrap();
+        guard.as_ref().unwrap().execute_batch(
+            "UPDATE derived_index_jobs SET status='completed' WHERE index_kind='semantic_text' AND subject_key='3';
+             UPDATE derived_index_jobs SET attempts=4 WHERE index_kind='semantic_text' AND subject_key='1';",
+        ).unwrap();
+    }
+    assert_ready(true);
+    {
+        let guard = storage.db.lock().unwrap();
+        guard.as_ref().unwrap().execute(
+            "UPDATE derived_index_jobs SET next_retry_at='9999-12-31 23:59:59' WHERE index_kind='semantic_text' AND subject_key='1'",
+            [],
+        ).unwrap();
+    }
+    assert_ready(false);
+}
+
+#[test]
 fn index_candidates_are_screenshots_with_text_no_ledger_row_and_inside_retention() {
     let (_temp, storage) = test_storage();
     for id in [10, 11, 12, 13] {

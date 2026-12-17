@@ -358,6 +358,10 @@ impl StorageState {
                 ON derived_embeddings(index_kind, model_id, model_revision, embedding_version);
             CREATE INDEX IF NOT EXISTS idx_derived_index_jobs_status
                 ON derived_index_jobs(index_kind, status, next_retry_at, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_derived_index_jobs_ready_order
+                ON derived_index_jobs(index_kind, updated_at, subject_key,
+                                      status, next_retry_at, attempts)
+                WHERE status IN ('pending', 'waiting_for_auth', 'failed');
 
             -- Count/existence/cache-shape reads must not visit vector BLOB
             -- pages or the completed job payloads for every historical row.
@@ -1595,6 +1599,12 @@ impl StorageState {
             CREATE INDEX IF NOT EXISTS idx_screenshots_startup_pending
                 ON screenshots(status, is_deleted, id)
                 WHERE status = 'pending' AND is_deleted = 0;
+            CREATE INDEX IF NOT EXISTS idx_screenshots_live_page_icon
+                ON screenshots(page_icon_id) WHERE is_deleted = 0 AND page_icon_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_screenshots_live_process_icon
+                ON screenshots(process_icon_id) WHERE is_deleted = 0 AND process_icon_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_screenshots_live_link_set
+                ON screenshots(link_set_id) WHERE is_deleted = 0 AND link_set_id IS NOT NULL;
             "#,
         )
         .map_err(|e| format!("Failed to create soft-delete indexes: {}", e))?;

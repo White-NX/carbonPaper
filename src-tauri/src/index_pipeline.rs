@@ -73,6 +73,7 @@ pub struct IndexRunSummary {
 pub(crate) struct PassOutcome {
     pub indexed: u64,
     pub failed: u64,
+    pub queue_progress: u64,
     pub stopped_because: Option<&'static str>,
     pub refused: Option<&'static str>,
 }
@@ -82,6 +83,20 @@ impl PassOutcome {
         Self {
             refused: Some(reason),
             ..Self::default()
+        }
+    }
+}
+
+pub(crate) struct ClaimBatch<J> {
+    pub jobs: Vec<J>,
+    pub queue_progress: u64,
+}
+
+impl<J> ClaimBatch<J> {
+    pub(crate) fn new(jobs: Vec<J>, transitions: u64) -> Self {
+        Self {
+            queue_progress: transitions.saturating_add(jobs.len() as u64),
+            jobs,
         }
     }
 }
@@ -105,7 +120,7 @@ pub(crate) trait IndexPipeline {
     fn claim(
         storage: Arc<StorageState>,
         locked: bool,
-    ) -> impl Future<Output = TaskResult<Vec<Self::Job>>> + Send;
+    ) -> impl Future<Output = TaskResult<ClaimBatch<Self::Job>>> + Send;
     fn encode<'a>(
         app: &'a AppHandle,
         semantic: &'a Arc<SemanticRuntimeState>,
@@ -134,8 +149,12 @@ pub(crate) async fn drain_queue<P: IndexPipeline>(
             });
         }
     }
-    let mut pending: VecDeque<P::Job> = P::claim(storage.clone(), locked).await?.into();
-    let mut outcome = PassOutcome::default();
+    let claimed = P::claim(storage.clone(), locked).await?;
+    let mut pending: VecDeque<P::Job> = claimed.jobs.into();
+    let mut outcome = PassOutcome {
+        queue_progress: claimed.queue_progress,
+        ..PassOutcome::default()
+    };
     let mut failure = None;
     while !pending.is_empty() {
         let stopped = if mode.is_manual() && P::stopped_by_user(app) {

@@ -21,13 +21,13 @@ pub(super) fn ordered_token_hashes<'a>(hashes: impl Iterator<Item = &'a String>)
 /// with SQLite's default ~2 MiB cache. Raise the budget only for this transaction,
 /// preserving larger configured budgets and restoring the exact setting on exit.
 /// This does not change synchronous, checkpoint, or cache-spill policy.
-pub(super) struct PostingsCacheBudget<'a> {
+pub(in crate::storage) struct PostingsCacheBudget<'a> {
     conn: &'a Connection,
     previous: Option<i64>,
 }
 
 impl<'a> PostingsCacheBudget<'a> {
-    pub(super) fn new(conn: &'a Connection) -> rusqlite::Result<Self> {
+    pub(in crate::storage) fn new(conn: &'a Connection) -> rusqlite::Result<Self> {
         let previous: i64 = conn.pragma_query_value(None, "cache_size", |row| row.get(0))?;
         // A negative setting is KiB; a positive setting counts database pages.
         let previous_bytes = if previous < 0 {

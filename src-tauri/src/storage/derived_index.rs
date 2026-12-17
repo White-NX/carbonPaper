@@ -1261,22 +1261,7 @@ impl StorageState {
         let guard = self.get_connection_named("claimable_derived_index_jobs")?;
         let conn = guard.as_ref().ok_or("Database not initialized")?;
         let mut statement = conn
-            .prepare(&format!(
-                r#"
-                SELECT {JOB_ROW_COLUMNS}
-                FROM (
-                    SELECT {JOB_ROW_COLUMNS} FROM derived_index_jobs
-                    WHERE index_kind = ?1 AND status IN ('pending', 'waiting_for_auth')
-                      AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)
-                    UNION ALL
-                    SELECT {JOB_ROW_COLUMNS} FROM derived_index_jobs
-                    WHERE index_kind = ?1 AND status = 'failed' AND attempts < ?2
-                      AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)
-                )
-                ORDER BY updated_at, subject_key
-                LIMIT ?3
-                "#
-            ))
+            .prepare(&claimable_jobs_sql())
             .map_err(|error| format!("Failed to prepare claimable job query: {error}"))?;
         let rows = statement
             .query_map(
@@ -1290,6 +1275,30 @@ impl StorageState {
             job_record_from_row(index_kind, row)
         })
         .collect()
+    }
+
+    /// Scheduling only needs availability, not a count of every pending row.
+    /// The ordered partial index covers retry checks without reading job
+    /// payloads while looking for an eligible subject.
+    pub(crate) fn has_ready_derived_index_jobs(
+        &self,
+        index_kind: DerivedIndexKind,
+        max_attempts: u32,
+    ) -> Result<bool, String> {
+        let guard = self.get_connection_named("has_ready_derived_index_jobs")?;
+        let conn = guard.as_ref().ok_or("Database not initialized")?;
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS (
+                    SELECT 1 FROM derived_index_jobs
+                        INDEXED BY idx_derived_index_jobs_ready_order
+                    WHERE {READY_JOB_PREDICATE}
+                 )"
+            ),
+            params![index_kind.as_str(), max_attempts],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to inspect ready derived index jobs: {error}"))
     }
 
     /// Ledger depth, for the read path's backend diagnostic.
@@ -1596,7 +1605,7 @@ impl StorageState {
         spec: &DerivedIndexJobSpec,
         error_code: &str,
         error: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, TaskError> {
         validate_job_spec(spec)?;
         validate_required_text("error_code", error_code, MAX_METADATA_BYTES)?;
         validate_required_text("error", error, MAX_METADATA_BYTES)?;
@@ -1609,14 +1618,15 @@ impl StorageState {
         if !derived_subject_is_active(&tx, spec.index_kind, &spec.subject_key)? {
             return Ok(false);
         }
-        // A row that already describes this exact empty source is left alone.
+        // A terminal row describing this exact empty source is left alone.
+        // Pending rows must still leave the claimable queue.
         // The M2.4 migration deliberately copies a legacy Chroma vector for a
         // screenshot whose current SQLite text is empty — it cannot be
         // recomputed from nothing — and stamps it with this same fingerprint.
-        let contract_matches: Option<bool> = tx
+        let existing: Option<(String, bool)> = tx
             .query_row(
                 r#"
-                SELECT model_id = ?3 AND model_revision = ?4
+                SELECT status, model_id = ?3 AND model_revision = ?4
                        AND embedding_version = ?5 AND source_fingerprint = ?6
                 FROM derived_index_jobs
                 WHERE index_kind = ?1 AND subject_key = ?2
@@ -1629,12 +1639,17 @@ impl StorageState {
                     spec.embedding_version,
                     spec.source_fingerprint,
                 ],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|error| format!("Failed to inspect derived index job: {error}"))?;
-        if contract_matches == Some(true) {
-            return Ok(true);
+        if let Some((status, true)) = existing {
+            if matches!(status.as_str(), "completed" | "discarded") {
+                return Ok(true);
+            }
+            if status == "processing" {
+                return Err(TaskError::Paused("derived_job_busy"));
+            }
         }
         // Any vector still held describes a source that no longer exists, so it
         // must not stay query-visible.
@@ -1791,6 +1806,22 @@ type RawEmbeddingRow = (String, i64, Vec<u8>, String, String, i64, String, Strin
 const JOB_ROW_COLUMNS: &str = "subject_key, status, error_code, error, attempts, \
      next_retry_at, model_id, model_revision, embedding_version, source_fingerprint, \
      updated_at";
+
+const READY_JOB_PREDICATE: &str = "index_kind = ?1 \
+     AND status IN ('pending', 'waiting_for_auth', 'failed') \
+     AND (status != 'failed' OR attempts < ?2) \
+     AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)";
+
+fn claimable_jobs_sql() -> String {
+    // The first ordered entries must not require sorting every pending job
+    // before an automatic pass can claim its one subject.
+    format!(
+        "SELECT {JOB_ROW_COLUMNS}
+         FROM derived_index_jobs INDEXED BY idx_derived_index_jobs_ready_order
+         WHERE {READY_JOB_PREDICATE}
+         ORDER BY updated_at, subject_key LIMIT ?3"
+    )
+}
 
 /// One definition of "a worker could still pick this up", with `?2` bound to
 /// the retry budget. `waiting_for_auth` counts because the session it stalled

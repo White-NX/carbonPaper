@@ -402,7 +402,12 @@ async fn run_delete_queue_maintenance_loop(app_handle: tauri::AppHandle) {
         {
             match tokio::task::spawn_blocking({
                 let storage = storage.clone();
-                move || storage.run_incremental_vacuum_if_idle(500, 500)
+                move || {
+                    if let Err(error) = storage.reconcile_orphaned_dedup_batch() {
+                        tracing::warn!("[DELETE_QUEUE] reference reconciliation failed: {error}");
+                    }
+                    storage.run_incremental_vacuum_if_idle(500, 500)
+                }
             })
             .await
             {

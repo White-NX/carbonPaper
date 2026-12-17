@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod bench;
 mod postings_io;
+pub(in crate::storage) use postings_io::PostingsCacheBudget;
 
 #[derive(Default)]
 struct LazyIndexWriteDiagnostics {
