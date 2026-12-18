@@ -10,6 +10,9 @@ pub struct StorageCompactionProgress {
     pub phase: &'static str,
     pub running: bool,
     pub percent: Option<f64>,
+    /// Committed size-reducing archive publishes in this database session.
+    /// Present while reporting image optimization, including before its first publish.
+    pub optimized_images: Option<u64>,
     pub revision: u64,
 }
 
@@ -19,6 +22,7 @@ impl Default for StorageCompactionProgress {
             phase: "idle",
             running: false,
             percent: None,
+            optimized_images: None,
             revision: 0,
         }
     }
@@ -48,15 +52,19 @@ impl ProgressState {
         generation: u64,
         phase: &'static str,
         percent: Option<f64>,
+        optimized_images: Option<u64>,
     ) -> Option<StorageCompactionProgress> {
         if self.generation != generation
-            || (self.progress.phase == phase && self.progress.percent == percent)
+            || (self.progress.phase == phase
+                && self.progress.percent == percent
+                && self.progress.optimized_images == optimized_images)
         {
             return None;
         }
         self.progress.phase = phase;
         self.progress.running = phase == "running";
         self.progress.percent = percent;
+        self.progress.optimized_images = optimized_images;
         self.progress.revision += 1;
         Some(self.snapshot())
     }
@@ -83,6 +91,7 @@ pub(super) struct Snapshot {
     pub max_ids: MaxIds,
     pub free_pages: u64,
     pub ocr_blocks_dirty: bool,
+    pub archive_pending: bool,
 }
 
 impl Snapshot {
@@ -137,11 +146,18 @@ impl Snapshot {
                     r.get::<_, bool>(0)
                 })
                 .map_err(|e| e.to_string())?;
+        let has_archive: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='image_archive_retry' AND type='table')",
+            [], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        let archive_pending =
+            has_archive && !crate::storage::image_archive::ready_window(conn)?.is_empty();
         Ok(Self {
             checkpoints,
             max_ids,
             free_pages,
             ocr_blocks_dirty,
+            archive_pending,
         })
     }
 
@@ -151,7 +167,8 @@ impl Snapshot {
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.ocr_blocks_dirty
+        self.archive_pending
+            || self.ocr_blocks_dirty
             || self.unprotected_pending()
             || (self.max_ids.screenshots > 0 && self.checkpoints.icons != i64::MAX)
     }
@@ -171,7 +188,7 @@ impl Snapshot {
     pub(super) fn estimated_percent(&self) -> Option<f64> {
         let total =
             self.max_ids.ocr as f64 + self.max_ids.screenshots as f64 + self.max_ids.vectors as f64;
-        if total <= 0.0 {
+        if self.archive_pending || total <= 0.0 {
             return None;
         }
         if !self.pending() {

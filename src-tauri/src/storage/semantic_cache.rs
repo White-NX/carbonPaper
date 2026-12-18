@@ -1341,6 +1341,16 @@ impl StorageState {
         epoch_before: i64,
         epoch_after: i64,
     ) {
+        self.note_semantic_cache_removals(index_kind, [subject_key], epoch_before, epoch_after);
+    }
+
+    pub(super) fn note_semantic_cache_removals<'a>(
+        &self,
+        index_kind: DerivedIndexKind,
+        subject_keys: impl IntoIterator<Item = &'a str>,
+        epoch_before: i64,
+        epoch_after: i64,
+    ) {
         let (cache_lock, _) = self.cache_slot(index_kind);
         let mut guard = cache_lock
             .write()
@@ -1351,7 +1361,9 @@ impl StorageState {
         if cache.epoch != epoch_before || epoch_after == epoch_before {
             return;
         }
-        cache.remove(subject_key);
+        for subject_key in subject_keys {
+            cache.remove(subject_key);
+        }
         cache.epoch = epoch_after;
     }
 

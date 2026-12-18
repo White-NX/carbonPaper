@@ -10,7 +10,7 @@ use crate::idle::IdleState;
 pub use crate::index_pipeline::IndexRunSummary as ClipIndexRunSummary;
 pub(crate) use crate::index_pipeline::MAX_ATTEMPTS;
 use crate::index_pipeline::{
-    self, may_run, scheduled_pass_mode, IndexPipeline, JobLease, PassMode, PassOutcome,
+    self, may_run, scheduled_pass_mode, ClaimBatch, IndexPipeline, JobLease, PassMode, PassOutcome,
     FOREGROUND_QUERY_STOP, MAINTENANCE_STARTED, STOPPED_BY_USER,
 };
 use crate::ml_protocol::MlErrorKind;
@@ -398,22 +398,21 @@ async fn run_scheduled_request(
     .await?;
     crate::background_activity::index_progress(outcome.indexed);
     if let Some(reason) = outcome.refused.or(outcome.stopped_because) {
-        return Ok(ScheduledSliceResult::skipped(reason));
+        return Ok(ScheduledSliceResult::skipped(reason)
+            .with_processed(outcome.indexed)
+            .with_queue_progress(outcome.queue_progress));
     }
     if outcome.indexed > 0 {
         rebuild_ann(app).await;
     }
     let backlog = tokio::task::spawn_blocking(move || {
-        storage
-            .derived_index_backlog(DerivedIndexKind::ClipImage, MAX_ATTEMPTS)
-            .map(|backlog| backlog.ready)
+        storage.has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, MAX_ATTEMPTS)
     })
     .await
     .map_err(|error| format!("clip backlog task failed: {error}"))??;
-    Ok(
-        ScheduledSliceResult::complete(backlog > 0 || has_prepared_captures())
-            .with_processed(outcome.indexed),
-    )
+    Ok(ScheduledSliceResult::complete(backlog)
+        .with_processed(outcome.indexed)
+        .with_queue_progress(outcome.queue_progress))
 }
 
 pub type ClipIndexRunState = crate::index_progress::IndexRunState<true>;
@@ -524,13 +523,36 @@ async fn run_pass(
         }));
     }
 
+    if mode.is_manual() || (run_maintenance && !locked) {
+        let mut removed = 0;
+        loop {
+            let storage = storage.clone();
+            let (batch_removed, has_more) =
+                tokio::task::spawn_blocking(move || reap_orphan_batch(&storage))
+                    .await
+                    .map_err(|error| format!("orphan reaper task failed: {error}"))??;
+            removed += batch_removed;
+            // Explicit runs can reach legacy orphans even when unattended
+            // archive reads are disabled. Yield the connection after each page.
+            if !mode.is_manual()
+                || !has_more
+                || removed >= MAINTENANCE_BATCH as usize
+                || app.state::<Arc<ClipIndexRunState>>().stopped_by_user()
+                || !may_run(app, mode)
+                || app
+                    .state::<Arc<SemanticRuntimeState>>()
+                    .foreground_waiting()
+            {
+                break;
+            }
+        }
+    }
+
     match mode {
         PassMode::Idle => {
-            // Both of these read the encrypted store, so a locked pass skips
-            // them and does nothing but drain what is already prepared. Run
-            // them once per quantum rather than once per image request.
+            // Repair reads the encrypted archive. Run it once per quantum
+            // during an unlocked pass.
             if run_maintenance && !locked {
-                reap_orphans(storage.clone()).await?;
                 let scope_storage = storage.clone();
                 let scope = tokio::task::spawn_blocking(move || repair_scope(&scope_storage))
                     .await
@@ -549,7 +571,6 @@ async fn run_pass(
             .await
         }
         PassMode::Manual => {
-            reap_orphans(storage.clone()).await?;
             let scope_storage = storage.clone();
             let scope = tokio::task::spawn_blocking(move || repair_scope(&scope_storage))
                 .await
@@ -645,9 +666,10 @@ async fn drain_until_done(
         .await?;
         total.indexed += outcome.indexed;
         total.failed += outcome.failed;
+        total.queue_progress = total.queue_progress.saturating_add(outcome.queue_progress);
         match outcome.stopped_because {
             // Nothing left to claim.
-            None if outcome.indexed == 0 && outcome.failed == 0 => return Ok(total),
+            None if outcome.queue_progress == 0 => return Ok(total),
             None => {}
             // A foreground query took the worker: wait for it and claim again,
             // rather than ending a run somebody started.
@@ -691,7 +713,10 @@ impl IndexPipeline for ClipPipeline {
     type Job = ClaimedJob;
     const KIND: DerivedIndexKind = DerivedIndexKind::ClipImage;
     const CHUNK_SIZE: usize = ENCODE_CHUNK;
-    async fn claim(storage: Arc<StorageState>, locked: bool) -> Result<Vec<ClaimedJob>, TaskError> {
+    async fn claim(
+        storage: Arc<StorageState>,
+        locked: bool,
+    ) -> Result<ClaimBatch<ClaimedJob>, TaskError> {
         claim_batch(storage, locked).await
     }
     async fn encode<'a>(
@@ -1028,14 +1053,14 @@ fn load_images(
 async fn claim_batch(
     storage: Arc<StorageState>,
     locked: bool,
-) -> Result<Vec<ClaimedJob>, TaskError> {
+) -> Result<ClaimBatch<ClaimedJob>, TaskError> {
     let execution = crate::background_policy::current_execution();
     let limit = if execution.is_some() {
         1
     } else {
         DRAIN_BATCH as u32
     };
-    tokio::task::spawn_blocking(move || -> Result<Vec<ClaimedJob>, TaskError> {
+    tokio::task::spawn_blocking(move || -> Result<ClaimBatch<ClaimedJob>, TaskError> {
         let generation = storage.db_generation();
         if let Some(lease) = &execution {
             lease.check()?;
@@ -1046,7 +1071,7 @@ async fn claim_batch(
             limit,
         )?;
         if jobs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ClaimBatch::new(Vec::new(), 0));
         }
         let hashes: Vec<String> = jobs
             .iter()
@@ -1062,25 +1087,61 @@ async fn claim_batch(
         };
 
         let mut claimed = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            if locked {
-                // No prepared pixels means nothing this pass can do with the
-                // subject. Leave it queued; an unlocked pass will decide.
-                let Some(screenshot_id) = prepared_screenshot_id(&job.spec.subject_key) else {
-                    continue;
-                };
-                // The capture-time answer holds only as long as the screenshot
-                // it was given for. If that row is gone, another screenshot may
-                // still share these pixels while carrying no text at all, and
-                // the corpus rule would exclude it — a call this pass cannot
-                // make. Drop the pixels and let an unlocked pass decide.
-                let still_live = live_ids
-                    .get(&job.spec.subject_key)
-                    .is_some_and(|ids| ids.contains(&screenshot_id));
-                if !still_live {
-                    forget_prepared(&job.spec.subject_key);
+        let mut transitions = 0u64;
+        let result = (|| -> Result<(), TaskError> {
+            for job in jobs {
+                if locked {
+                    // No prepared pixels means nothing this pass can do with the
+                    // subject. Leave it queued; an unlocked pass will decide.
+                    let Some(screenshot_id) = prepared_screenshot_id(&job.spec.subject_key) else {
+                        continue;
+                    };
+                    // The capture-time answer holds only as long as the screenshot
+                    // it was given for. If that row is gone, another screenshot may
+                    // still share these pixels while carrying no text at all, and
+                    // the corpus rule would exclude it — a call this pass cannot
+                    // make. Drop the pixels and let an unlocked pass decide.
+                    let still_live = live_ids
+                        .get(&job.spec.subject_key)
+                        .is_some_and(|ids| ids.contains(&screenshot_id));
+                    if !still_live {
+                        forget_prepared(&job.spec.subject_key);
+                        continue;
+                    }
+                    match storage.mark_derived_index_job_processing(&job.spec) {
+                        Ok(lease_token) => claimed.push(ClaimedJob {
+                            generation,
+                            image_hash: job.spec.subject_key.clone(),
+                            spec: job.spec,
+                            lease_token,
+                        }),
+                        Err(error) => tracing::debug!(
+                            "[CLIP:INDEX] could not claim {}: {error}",
+                            job.spec.subject_key
+                        ),
+                    }
                     continue;
                 }
+                let Some(_screenshot_id) = indexable.get(&job.spec.subject_key).copied() else {
+                    // Record a live subject's exclusion so it leaves the queue.
+                    // An inactive subject can only have an orphaned ledger row
+                    // left to remove; metadata errors must reach the scheduler.
+                    let recorded = storage.exclude_derived_index_subject(
+                        &job.spec,
+                        EMPTY_SOURCE_CODE,
+                        EMPTY_SOURCE_REASON,
+                    )?;
+                    transitions += u64::from(recorded);
+                    if !recorded {
+                        transitions += u64::from(storage.delete_derived_index_subject(
+                            DerivedIndexKind::ClipImage,
+                            &job.spec.subject_key,
+                        )?);
+                    }
+                    // The pixels are no longer owed an encode either way.
+                    forget_prepared(&job.spec.subject_key);
+                    continue;
+                };
                 match storage.mark_derived_index_job_processing(&job.spec) {
                     Ok(lease_token) => claimed.push(ClaimedJob {
                         generation,
@@ -1088,59 +1149,29 @@ async fn claim_batch(
                         spec: job.spec,
                         lease_token,
                     }),
-                    Err(error) => tracing::debug!(
+                    Err(error) if error.is_pause() => tracing::debug!(
                         "[CLIP:INDEX] could not claim {}: {error}",
                         job.spec.subject_key
                     ),
-                }
-                continue;
-            }
-            let Some(_screenshot_id) = indexable.get(&job.spec.subject_key).copied() else {
-                // Nothing to index. Record the exclusion, or the repair scan
-                // hands the subject straight back; if even that fails the
-                // screenshot itself is gone and the row goes with it.
-                let recorded = storage
-                    .exclude_derived_index_subject(
-                        &job.spec,
-                        EMPTY_SOURCE_CODE,
-                        EMPTY_SOURCE_REASON,
-                    )
-                    .unwrap_or(false);
-                if !recorded {
-                    let _ = storage.delete_derived_index_subject(
-                        DerivedIndexKind::ClipImage,
-                        &job.spec.subject_key,
-                    );
-                }
-                // The pixels are no longer owed an encode either way.
-                forget_prepared(&job.spec.subject_key);
-                continue;
-            };
-            match storage.mark_derived_index_job_processing(&job.spec) {
-                Ok(lease_token) => claimed.push(ClaimedJob {
-                    generation,
-                    image_hash: job.spec.subject_key.clone(),
-                    spec: job.spec,
-                    lease_token,
-                }),
-                Err(error) if error.is_pause() => tracing::debug!(
-                    "[CLIP:INDEX] could not claim {}: {error}",
-                    job.spec.subject_key
-                ),
-                Err(error) => {
-                    for job in &claimed {
-                        let _ = storage.requeue_derived_index_job(
-                            &job.spec,
-                            &job.lease_token,
-                            "claim_failed",
-                            "claim batch could not finish",
-                        );
+                    Err(error) => {
+                        return Err(error);
                     }
-                    return Err(error);
                 }
             }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for job in &claimed {
+                let _ = storage.requeue_derived_index_job(
+                    &job.spec,
+                    &job.lease_token,
+                    "claim_failed",
+                    "claim batch could not finish",
+                );
+            }
+            return Err(error);
         }
-        Ok(claimed)
+        Ok(ClaimBatch::new(claimed, transitions))
     })
     .await
     .map_err(|error| format!("claim task failed: {error}"))?
@@ -1208,26 +1239,12 @@ async fn commit_batch(
     .map_err(|error| format!("commit task failed: {error}"))?
 }
 
-async fn reap_orphans(storage: Arc<StorageState>) -> Result<(), TaskError> {
-    let removed = tokio::task::spawn_blocking(move || -> Result<usize, TaskError> {
-        let subjects = storage.list_orphaned_clip_image_subjects(MAINTENANCE_BATCH)?;
-        let mut removed = 0;
-        for subject in &subjects {
-            if storage
-                .delete_derived_index_subject(DerivedIndexKind::ClipImage, subject)
-                .is_ok()
-            {
-                removed += 1;
-            }
-        }
-        Ok(removed)
-    })
-    .await
-    .map_err(|error| format!("orphan reaper task failed: {error}"))??;
+pub(crate) fn reap_orphan_batch(storage: &StorageState) -> Result<(usize, bool), String> {
+    let (removed, has_more) = storage.reap_orphaned_clip_image_batch(MAINTENANCE_BATCH)?;
     if removed > 0 {
-        tracing::info!("[CLIP:INDEX] removed {removed} orphaned image vector(s)");
+        tracing::info!("[CLIP:INDEX] removed {removed} orphaned image subject(s)");
     }
-    Ok(())
+    Ok((removed, has_more))
 }
 
 /// Queue eligible images that have no ledger row, as far back as `scope` allows.

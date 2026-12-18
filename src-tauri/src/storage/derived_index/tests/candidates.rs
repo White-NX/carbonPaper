@@ -113,8 +113,7 @@ fn clip_orphan_scan_reclaims_a_row_the_delete_triggers_never_saw() {
     // `screenshots.image_hash` is UNIQUE and the capture path skips a hash
     // it already holds, so an image maps to exactly one screenshot. When
     // that screenshot is soft-deleted through the ordinary path the trigger
-    // removes the derived rows inside the deleting transaction and this
-    // scan finds nothing — which is what the middle assertion pins.
+    // removes the derived rows inside the deleting transaction.
     //
     // The scan exists for rows that arrived some other way: a database
     // written before those triggers, or a step-7 import that committed for a
@@ -136,11 +135,6 @@ fn clip_orphan_scan_reclaims_a_row_the_delete_triggers_never_saw() {
     storage
         .upsert_derived_index_job(&job(DerivedIndexKind::ClipImage, "only"))
         .unwrap();
-    assert!(storage
-        .list_orphaned_clip_image_subjects(10)
-        .unwrap()
-        .is_empty());
-
     {
         let guard = storage.db.lock().unwrap_or_else(|error| error.into_inner());
         let conn = guard.as_ref().unwrap();
@@ -162,9 +156,97 @@ fn clip_orphan_scan_reclaims_a_row_the_delete_triggers_never_saw() {
             .unwrap();
     }
     assert_eq!(
-        storage.list_orphaned_clip_image_subjects(10).unwrap(),
-        vec!["only".to_string()]
+        storage.reap_orphaned_clip_image_batch(10).unwrap(),
+        (1, false)
     );
+    let guard = storage.db.lock().unwrap();
+    let jobs: i64 = guard
+        .as_ref()
+        .unwrap()
+        .query_row("SELECT count(*) FROM derived_index_jobs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(jobs, 0);
+}
+
+#[test]
+fn clip_orphan_pages_pass_live_prefixes_and_retry_a_failed_page() {
+    let (_temp, storage) = test_storage();
+    let sql = |sql: &str| {
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    sql(
+        "INSERT INTO screenshots (image_path, image_hash) VALUES ('a','a'),('b','b'),('c','c');
+         INSERT INTO derived_index_jobs
+            (index_kind,subject_key,status,model_id,model_revision,embedding_version,source_fingerprint)
+         VALUES ('clip_image','a','completed','m','r',1,'f'),
+                ('clip_image','b','completed','m','r',1,'f'),
+                ('clip_image','j','completed','m','r',1,'f'),
+                ('clip_image','z','completed','m','r',1,'f');
+         INSERT INTO derived_embeddings
+            (index_kind,subject_key,dimensions,vector_f32,model_id,model_revision,embedding_version,source_fingerprint)
+         VALUES ('clip_image','c',1,X'0000803F','m','r',1,'f'),
+                ('clip_image','v',1,X'0000803F','m','r',1,'f'),
+                ('clip_image','z',1,X'0000803F','m','r',1,'f'),
+                ('semantic_text','z',1,X'0000803F','m','r',1,'f');
+         CREATE TRIGGER reject_orphan_delete BEFORE DELETE ON derived_embeddings
+         WHEN OLD.index_kind='clip_image' AND OLD.subject_key='v'
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    );
+
+    assert_eq!(
+        storage.reap_orphaned_clip_image_batch(1).unwrap(),
+        (0, true)
+    );
+    assert!(storage.reap_orphaned_clip_image_batch(1).is_err());
+    sql("DROP TRIGGER reject_orphan_delete;");
+    assert_eq!(
+        storage.reap_orphaned_clip_image_batch(1).unwrap(),
+        (1, true)
+    );
+    assert_eq!(
+        storage.reap_orphaned_clip_image_batch(1).unwrap(),
+        (2, true)
+    );
+    assert_eq!(
+        storage.reap_orphaned_clip_image_batch(1).unwrap(),
+        (0, false)
+    );
+
+    let guard = storage.db.lock().unwrap();
+    let conn = guard.as_ref().unwrap();
+    let remaining = |table: &str| -> String {
+        conn.query_row(
+            &format!(
+                "SELECT group_concat(subject_key, ',') FROM (
+                    SELECT subject_key FROM {table}
+                    WHERE index_kind = 'clip_image' ORDER BY subject_key
+                 )"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(remaining("derived_index_jobs"), "a,b");
+    assert_eq!(remaining("derived_embeddings"), "c");
+    let ann_epoch: i64 = conn
+        .query_row(
+            "SELECT change_epoch FROM derived_ann_changes
+             WHERE index_kind = 'clip_image' AND subject_key = 'z'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ann_epoch, 2);
 }
 
 #[test]
@@ -287,6 +369,96 @@ fn claimable_jobs_keep_global_order_and_limit_across_retry_and_pending_states() 
     };
     assert_eq!(subjects(2), ["2", "3"]);
     assert_eq!(subjects(100), ["2", "3", "1"]);
+}
+
+#[test]
+fn a_one_job_claim_does_not_sort_or_scan_a_large_ready_queue() {
+    use rusqlite::StatementStatus;
+
+    let (_temp, storage) = test_storage();
+    let guard = storage.db.lock().unwrap();
+    let conn = guard.as_ref().unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE n(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM n WHERE id<10000)
+         INSERT INTO derived_index_jobs
+            (index_kind,subject_key,status,model_id,model_revision,embedding_version,source_fingerprint,updated_at)
+         SELECT 'semantic_text',printf('%05d',id),'pending','m','r',1,'f','2026-01-01 00:00:00' FROM n;",
+    )
+    .unwrap();
+    let mut statement = conn.prepare(&claimable_jobs_sql()).unwrap();
+    let subjects = statement
+        .query_map(params!["semantic_text", 5, 1], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(subjects, ["00001"]);
+    assert_eq!(statement.get_status(StatementStatus::Sort), 0);
+    assert_eq!(statement.get_status(StatementStatus::FullscanStep), 0);
+    let steps = statement.get_status(StatementStatus::VmStep);
+    assert!(steps < 200, "a LIMIT 1 claim took {steps} VM steps");
+}
+
+#[test]
+fn the_ready_probe_respects_backoff_retry_budget_and_index_kind() {
+    let (_temp, storage) = test_storage();
+    {
+        let guard = storage.db.lock().unwrap();
+        guard.as_ref().unwrap().execute_batch(
+            "INSERT INTO derived_index_jobs
+                (index_kind,subject_key,status,model_id,model_revision,embedding_version,source_fingerprint,attempts,next_retry_at)
+             VALUES ('semantic_text','1','failed','m','r',1,'f',5,NULL),
+                    ('semantic_text','2','pending','m','r',1,'f',0,'9999-12-31 23:59:59'),
+                    ('semantic_text','3','waiting_for_auth','m','r',1,'f',0,'9999-12-31 23:59:59'),
+                    ('semantic_text','4','processing','m','r',1,'f',0,NULL),
+                    ('clip_image','other','pending','m','r',1,'f',0,NULL);",
+        ).unwrap();
+    }
+    let assert_ready = |expected| {
+        assert_eq!(
+            storage
+                .has_ready_derived_index_jobs(DerivedIndexKind::SemanticText, 5)
+                .unwrap(),
+            expected,
+        );
+        assert_eq!(
+            storage
+                .derived_index_backlog(DerivedIndexKind::SemanticText, 5)
+                .unwrap()
+                .ready
+                > 0,
+            expected,
+        );
+    };
+    assert_ready(false);
+    assert!(storage
+        .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, 5)
+        .unwrap());
+    {
+        let guard = storage.db.lock().unwrap();
+        guard.as_ref().unwrap().execute(
+            "UPDATE derived_index_jobs SET next_retry_at=NULL WHERE index_kind='semantic_text' AND subject_key='3'",
+            [],
+        ).unwrap();
+    }
+    assert_ready(true);
+    {
+        let guard = storage.db.lock().unwrap();
+        guard.as_ref().unwrap().execute_batch(
+            "UPDATE derived_index_jobs SET status='completed' WHERE index_kind='semantic_text' AND subject_key='3';
+             UPDATE derived_index_jobs SET attempts=4 WHERE index_kind='semantic_text' AND subject_key='1';",
+        ).unwrap();
+    }
+    assert_ready(true);
+    {
+        let guard = storage.db.lock().unwrap();
+        guard.as_ref().unwrap().execute(
+            "UPDATE derived_index_jobs SET next_retry_at='9999-12-31 23:59:59' WHERE index_kind='semantic_text' AND subject_key='1'",
+            [],
+        ).unwrap();
+    }
+    assert_ready(false);
 }
 
 #[test]

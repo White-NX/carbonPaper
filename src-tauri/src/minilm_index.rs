@@ -11,7 +11,7 @@ use crate::credential_manager::CredentialManagerState;
 pub use crate::index_pipeline::IndexRunSummary as SemanticIndexRunSummary;
 pub(crate) use crate::index_pipeline::MAX_ATTEMPTS;
 use crate::index_pipeline::{
-    self, may_run, scheduled_pass_mode, IndexPipeline, JobLease, PassMode, PassOutcome,
+    self, may_run, scheduled_pass_mode, ClaimBatch, IndexPipeline, JobLease, PassMode, PassOutcome,
     FOREGROUND_QUERY_STOP, MAINTENANCE_STARTED, STOPPED_BY_USER,
 };
 use crate::minilm_contract::{
@@ -287,12 +287,12 @@ async fn run_scheduled_request(
     .await?;
     crate::background_activity::index_progress(outcome.indexed);
     if let Some(reason) = outcome.refused.or(outcome.stopped_because) {
-        return Ok(ScheduledSliceResult::skipped(reason));
+        return Ok(ScheduledSliceResult::skipped(reason)
+            .with_processed(outcome.indexed)
+            .with_queue_progress(outcome.queue_progress));
     }
     let backlog = tokio::task::spawn_blocking(move || {
-        storage
-            .derived_index_backlog(DerivedIndexKind::SemanticText, MAX_ATTEMPTS)
-            .map(|backlog| backlog.ready)
+        storage.has_ready_derived_index_jobs(DerivedIndexKind::SemanticText, MAX_ATTEMPTS)
     })
     .await
     .map_err(|error| format!("semantic backlog task failed: {error}"))??;
@@ -307,7 +307,9 @@ async fn run_scheduled_request(
             );
         }
     }
-    Ok(ScheduledSliceResult::complete(backlog > 0).with_processed(outcome.indexed))
+    Ok(ScheduledSliceResult::complete(backlog)
+        .with_processed(outcome.indexed)
+        .with_queue_progress(outcome.queue_progress))
 }
 
 pub type SemanticIndexRunState = crate::index_progress::IndexRunState<false>;
@@ -520,6 +522,7 @@ async fn drain_until_done(
         let drained = pass.indexed + pass.failed;
         total.indexed += pass.indexed;
         total.failed += pass.failed;
+        total.queue_progress = total.queue_progress.saturating_add(pass.queue_progress);
         // A drain that stopped for a reason of its own has already released
         // what it did not do, and claiming a fresh batch would walk straight
         // back into the same stop. This mattered less while the subject budget
@@ -543,7 +546,7 @@ async fn drain_until_done(
             waited += crate::semantic_runtime::FOREGROUND_POLL_INTERVAL;
             continue;
         }
-        if drained == 0 {
+        if drained == 0 && pass.queue_progress == 0 {
             // Nothing claimable left: either the queue is empty or what remains
             // is backing off or out of retries.
             break;
@@ -685,7 +688,7 @@ impl IndexPipeline for MinilmPipeline {
     async fn claim(
         storage: Arc<StorageState>,
         _locked: bool,
-    ) -> Result<Vec<ClaimedJob>, TaskError> {
+    ) -> Result<ClaimBatch<ClaimedJob>, TaskError> {
         claim_batch(storage).await
     }
     async fn encode<'a>(
@@ -835,14 +838,14 @@ async fn encode_chunk(
 /// at capture time may have been overtaken by a re-OCR: its stored fingerprint
 /// would then describe text that no longer exists. Such a job is re-queued
 /// against the current source instead of being encoded against a stale one.
-async fn claim_batch(storage: Arc<StorageState>) -> Result<Vec<ClaimedJob>, TaskError> {
+async fn claim_batch(storage: Arc<StorageState>) -> Result<ClaimBatch<ClaimedJob>, TaskError> {
     let execution = crate::background_policy::current_execution();
     let limit = if execution.is_some() {
         1
     } else {
         DRAIN_BATCH as u32
     };
-    tokio::task::spawn_blocking(move || -> Result<Vec<ClaimedJob>, TaskError> {
+    tokio::task::spawn_blocking(move || -> Result<ClaimBatch<ClaimedJob>, TaskError> {
         let generation = storage.db_generation();
         if let Some(lease) = &execution {
             lease.check()?;
@@ -853,7 +856,7 @@ async fn claim_batch(storage: Arc<StorageState>) -> Result<Vec<ClaimedJob>, Task
             limit,
         )?;
         if jobs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ClaimBatch::new(Vec::new(), 0));
         }
         let mut ids = Vec::with_capacity(jobs.len());
         for job in &jobs {
@@ -872,66 +875,81 @@ async fn claim_batch(storage: Arc<StorageState>) -> Result<Vec<ClaimedJob>, Task
         let sources = minilm_sources(&storage, &ids)?;
 
         let mut claimed = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            if let Some(lease) = &execution {
-                lease.check()?;
-            }
-            let Ok(id) = job.spec.subject_key.parse::<i64>() else {
-                continue;
-            };
-            let Some(source) = sources.indexable.get(&id) else {
-                // Nothing to encode. Either the screenshot lost its text, and
-                // the exclusion has to be recorded or the repair scan will hand
-                // it straight back, or the screenshot itself is gone and the row
-                // goes with it.
-                let recorded = match sources.excluded.get(&id) {
-                    Some(spec) => storage
-                        .exclude_derived_index_subject(spec, EMPTY_SOURCE_CODE, EMPTY_SOURCE_REASON)
-                        .unwrap_or(false),
-                    None => false,
-                };
-                if !recorded {
-                    let _ = storage.delete_derived_index_subject(
+        let mut transitions = 0u64;
+        let result = (|| -> Result<(), TaskError> {
+            for job in jobs {
+                if let Some(lease) = &execution {
+                    lease.check()?;
+                }
+                let Ok(id) = job.spec.subject_key.parse::<i64>() else {
+                    transitions += u64::from(storage.delete_derived_index_subject(
                         DerivedIndexKind::SemanticText,
                         &job.spec.subject_key,
-                    );
-                }
-                continue;
-            };
-            if source.spec != job.spec {
-                // Re-queue against the current source. `ensure_derived_index_job`
-                // replaces the contract; the next pass claims the fresh row.
-                let _ = storage.ensure_derived_index_job(&source.spec);
-                continue;
-            }
-            match storage.mark_derived_index_job_processing(&job.spec) {
-                Ok(lease_token) => claimed.push(ClaimedJob {
-                    generation,
-                    source_revision: revisions.get(&id).copied().flatten(),
-                    spec: job.spec,
-                    text: source.text.clone(),
-                    id,
-                    lease_token,
-                }),
-                // Lost the race to another claimant, or the row moved on.
-                Err(error) if error.is_pause() => tracing::debug!(
-                    "[SEMANTIC:INDEX] could not claim {}: {error}",
-                    job.spec.subject_key
-                ),
-                Err(error) => {
-                    for job in &claimed {
-                        let _ = storage.requeue_derived_index_job(
-                            &job.spec,
-                            &job.lease_token,
-                            "claim_failed",
-                            "claim batch could not finish",
-                        );
+                    )?);
+                    continue;
+                };
+                let Some(source) = sources.indexable.get(&id) else {
+                    // Nothing to encode. Either the screenshot lost its text, and
+                    // the exclusion has to be recorded or the repair scan will hand
+                    // it straight back, or the screenshot itself is gone and the row
+                    // goes with it.
+                    let recorded = match sources.excluded.get(&id) {
+                        Some(spec) => storage.exclude_derived_index_subject(
+                            spec,
+                            EMPTY_SOURCE_CODE,
+                            EMPTY_SOURCE_REASON,
+                        )?,
+                        None => false,
+                    };
+                    transitions += u64::from(recorded);
+                    if !recorded {
+                        transitions += u64::from(storage.delete_derived_index_subject(
+                            DerivedIndexKind::SemanticText,
+                            &job.spec.subject_key,
+                        )?);
                     }
-                    return Err(error);
+                    continue;
+                };
+                if source.spec != job.spec {
+                    // Re-queue against the current source. `ensure_derived_index_job`
+                    // replaces the contract; the next pass claims the fresh row.
+                    storage.ensure_derived_index_job(&source.spec)?;
+                    transitions += 1;
+                    continue;
+                }
+                match storage.mark_derived_index_job_processing(&job.spec) {
+                    Ok(lease_token) => claimed.push(ClaimedJob {
+                        generation,
+                        source_revision: revisions.get(&id).copied().flatten(),
+                        spec: job.spec,
+                        text: source.text.clone(),
+                        id,
+                        lease_token,
+                    }),
+                    // Lost the race to another claimant, or the row moved on.
+                    Err(error) if error.is_pause() => tracing::debug!(
+                        "[SEMANTIC:INDEX] could not claim {}: {error}",
+                        job.spec.subject_key
+                    ),
+                    Err(error) => {
+                        return Err(error);
+                    }
                 }
             }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for job in &claimed {
+                let _ = storage.requeue_derived_index_job(
+                    &job.spec,
+                    &job.lease_token,
+                    "claim_failed",
+                    "claim batch could not finish",
+                );
+            }
+            return Err(error);
         }
-        Ok(claimed)
+        Ok(ClaimBatch::new(claimed, transitions))
     })
     .await
     .map_err(|error| format!("claim task failed: {error}"))?

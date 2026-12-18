@@ -1,7 +1,9 @@
 //! Deterministic, checksum-pinned extraction of the installed CLIP text graph.
 //! Original weights and vector-space provenance remain unchanged.
 use crate::ml_protocol::{MlError, MlErrorKind, MlSemanticModel};
-use crate::semantic_models::{expected_model_fingerprint, ResolvedSemanticModel};
+use crate::semantic_models::{
+    expected_model_fingerprint, read_model_cancellable, ResolvedSemanticModel,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -15,7 +17,16 @@ pub(crate) const CACHE_DIRECTORY: &str = ".derived-onnx";
 const CACHE_FILENAME: &str = "carbonpaper-clip-text-q4-r1.onnx";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+#[allow(dead_code)] // Desktop asset preparation also uses this entry point.
 pub fn prepare(resolved: &ResolvedSemanticModel) -> Result<PathBuf, MlError> {
+    prepare_cancellable(resolved, || Ok(()))
+}
+
+pub fn prepare_cancellable(
+    resolved: &ResolvedSemanticModel,
+    check: impl Fn() -> Result<(), MlError>,
+) -> Result<PathBuf, MlError> {
+    check()?;
     if resolved.descriptor.model != MlSemanticModel::ChineseClip {
         return Err(MlError::new(
             MlErrorKind::InvalidRequest,
@@ -30,36 +41,34 @@ pub fn prepare(resolved: &ResolvedSemanticModel) -> Result<PathBuf, MlError> {
     }
     let directory = resolved.base_dir.join(CACHE_DIRECTORY);
     let target = directory.join(CACHE_FILENAME);
-    if verify_file(&target, TEXT_MODEL_BYTES, TEXT_MODEL_SHA256) {
+    if verify_file_cancellable(&target, TEXT_MODEL_BYTES, TEXT_MODEL_SHA256, &check)? {
         return Ok(target);
     }
 
-    let source = fs::read(&resolved.model_path).map_err(|error| {
-        MlError::new(
-            MlErrorKind::ModelMissing,
-            format!("CLIP source read: {error}"),
-        )
-    })?;
-    if hex::encode(Sha256::digest(&source)) != resolved.model_fingerprint {
+    let source = read_model_cancellable(&resolved.model_path, &check)?;
+    if hash_bytes_cancellable(&source, &check)? != resolved.model_fingerprint {
         return Err(MlError::new(
             MlErrorKind::ModelMismatch,
             "CLIP source changed after verification",
         ));
     }
-    let derived = extract_output(&source, "text_embeds").map_err(|error| {
+    let extracted = extract_output_checked(&source, "text_embeds", &|| check().is_ok());
+    check()?;
+    let derived = extracted.map_err(|error| {
         MlError::new(
             MlErrorKind::ModelMismatch,
             format!("CLIP text graph: {error}"),
         )
     })?;
     if derived.len() as u64 != TEXT_MODEL_BYTES
-        || hex::encode(Sha256::digest(&derived)) != TEXT_MODEL_SHA256
+        || hash_bytes_cancellable(&derived, &check)? != TEXT_MODEL_SHA256
     {
         return Err(MlError::new(
             MlErrorKind::ModelMismatch,
             "CLIP text graph does not match its pinned recipe",
         ));
     }
+    check()?;
     install_cache(&directory, &target, &derived).map_err(|error| {
         MlError::new(MlErrorKind::Inference, format!("CLIP text cache: {error}"))
     })?;
@@ -67,22 +76,45 @@ pub fn prepare(resolved: &ResolvedSemanticModel) -> Result<PathBuf, MlError> {
 }
 
 fn verify_file(path: &Path, size: u64, expected: &str) -> bool {
+    verify_file_cancellable(path, size, expected, &|| Ok(())).unwrap_or(false)
+}
+
+fn verify_file_cancellable(
+    path: &Path,
+    size: u64,
+    expected: &str,
+    check: &impl Fn() -> Result<(), MlError>,
+) -> Result<bool, MlError> {
+    check()?;
     let Ok(mut file) = fs::File::open(path) else {
-        return false;
+        return Ok(false);
     };
     if !file.metadata().is_ok_and(|metadata| metadata.len() == size) {
-        return false;
+        return Ok(false);
     }
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        check()?;
         match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(size) => hash.update(&buffer[..size]),
-            Err(_) => return false,
+            Err(_) => return Ok(false),
         }
     }
-    hex::encode(hash.finalize()) == expected
+    Ok(hex::encode(hash.finalize()) == expected)
+}
+
+fn hash_bytes_cancellable(
+    bytes: &[u8],
+    check: &impl Fn() -> Result<(), MlError>,
+) -> Result<String, MlError> {
+    let mut hash = Sha256::new();
+    for chunk in bytes.chunks(1024 * 1024) {
+        check()?;
+        hash.update(chunk);
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn install_cache(directory: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -207,7 +239,19 @@ fn encode_field(number: u32, value: &[u8], target: &mut Vec<u8>) {
     target.extend_from_slice(value);
 }
 
+#[cfg(test)]
 pub(crate) fn extract_output(source: &[u8], output: &str) -> Result<Vec<u8>, &'static str> {
+    extract_output_checked(source, output, &|| true)
+}
+
+fn extract_output_checked(
+    source: &[u8],
+    output: &str,
+    check: &impl Fn() -> bool,
+) -> Result<Vec<u8>, &'static str> {
+    if !check() {
+        return Err("request cancelled");
+    }
     let model = fields(source)?;
     let graphs: Vec<_> = model.iter().filter(|field| field.number == 7).collect();
     if graphs.len() != 1 {
@@ -228,6 +272,9 @@ pub(crate) fn extract_output(source: &[u8], output: &str) -> Result<Vec<u8>, &'s
     let mut inputs = Vec::new();
     let mut producers = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
+        if !check() {
+            return Err("request cancelled");
+        }
         let parts = fields(node.value)?;
         let mut node_inputs = Vec::new();
         for field in parts.iter().filter(|field| matches!(field.number, 1 | 2)) {
@@ -244,6 +291,9 @@ pub(crate) fn extract_output(source: &[u8], output: &str) -> Result<Vec<u8>, &'s
     let mut selected = HashSet::new();
     let mut pending = vec![output];
     while let Some(tensor) = pending.pop() {
+        if !check() {
+            return Err("request cancelled");
+        }
         if tensor.is_empty() || !tensors.insert(tensor) {
             continue;
         }
@@ -276,6 +326,9 @@ pub(crate) fn extract_output(source: &[u8], output: &str) -> Result<Vec<u8>, &'s
     let mut reduced = Vec::new();
     let mut node_index = 0;
     for field in &graph {
+        if !check() {
+            return Err("request cancelled");
+        }
         let retain = match field.number {
             1 => {
                 let keep = selected.contains(&node_index);
@@ -294,6 +347,9 @@ pub(crate) fn extract_output(source: &[u8], output: &str) -> Result<Vec<u8>, &'s
     }
     let mut result = Vec::new();
     for field in model {
+        if !check() {
+            return Err("request cancelled");
+        }
         if field.number == 7 {
             encode_field(7, &reduced, &mut result);
         } else {

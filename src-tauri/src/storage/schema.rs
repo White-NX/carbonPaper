@@ -358,6 +358,12 @@ impl StorageState {
                 ON derived_embeddings(index_kind, model_id, model_revision, embedding_version);
             CREATE INDEX IF NOT EXISTS idx_derived_index_jobs_status
                 ON derived_index_jobs(index_kind, status, next_retry_at, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_derived_index_jobs_ready_order
+                ON derived_index_jobs(index_kind, updated_at, subject_key,
+                                      status, next_retry_at, attempts)
+                WHERE status IN ('pending', 'waiting_for_auth', 'failed');
+            CREATE INDEX IF NOT EXISTS idx_derived_index_jobs_processing
+                ON derived_index_jobs(status) WHERE status = 'processing';
 
             -- Count/existence/cache-shape reads must not visit vector BLOB
             -- pages or the completed job payloads for every historical row.
@@ -853,11 +859,16 @@ impl StorageState {
         // the ANN change table. They are not part of this accelerator's
         // corpus and would otherwise inflate tail diagnostics forever on an
         // upgraded developer database.
-        conn.execute(
-            "DELETE FROM derived_ann_changes WHERE index_kind <> 'clip_image'",
-            [],
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Failed to start legacy ANN cleanup: {e}"))?;
+        tx.execute_batch(
+            "DELETE FROM derived_ann_changes WHERE index_kind < 'clip_image';
+             DELETE FROM derived_ann_changes WHERE index_kind > 'clip_image';",
         )
         .map_err(|e| format!("Failed to clean legacy ANN changes: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit legacy ANN cleanup: {e}"))?;
 
         // If this is a fresh install (ocr_results is empty), mark HMAC v2 migration as done.
         // This prevents the lazy indexer from blocking on a fresh install.
@@ -873,6 +884,7 @@ impl StorageState {
         }
 
         self.ensure_schema(conn)?;
+        super::image_archive::initialize(conn)?;
         super::vector_blocks::initialize(conn)?;
         super::ocr_keys::initialize(conn)?;
         super::migration::dedup::migrate(conn)?;
@@ -1595,6 +1607,12 @@ impl StorageState {
             CREATE INDEX IF NOT EXISTS idx_screenshots_startup_pending
                 ON screenshots(status, is_deleted, id)
                 WHERE status = 'pending' AND is_deleted = 0;
+            CREATE INDEX IF NOT EXISTS idx_screenshots_live_page_icon
+                ON screenshots(page_icon_id) WHERE is_deleted = 0 AND page_icon_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_screenshots_live_process_icon
+                ON screenshots(process_icon_id) WHERE is_deleted = 0 AND process_icon_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_screenshots_live_link_set
+                ON screenshots(link_set_id) WHERE is_deleted = 0 AND link_set_id IS NOT NULL;
             "#,
         )
         .map_err(|e| format!("Failed to create soft-delete indexes: {}", e))?;
@@ -2413,7 +2431,8 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         storage.init_tables(&conn).unwrap();
         conn.execute(
-            "INSERT INTO derived_ann_changes (index_kind, subject_key, change_epoch) VALUES ('semantic_text', '1', 7)",
+            "INSERT INTO derived_ann_changes (index_kind, subject_key, change_epoch)
+             VALUES ('semantic_text', '1', 7), ('archived_text', '2', 6)",
             [],
         )
         .unwrap();
@@ -2426,9 +2445,9 @@ mod tests {
         storage.init_tables(&conn).unwrap();
         storage.init_tables(&conn).unwrap();
 
-        let semantic_changes: i64 = conn
+        let legacy_changes: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM derived_ann_changes WHERE index_kind = 'semantic_text'",
+                "SELECT COUNT(*) FROM derived_ann_changes WHERE index_kind <> 'clip_image'",
                 [],
                 |row| row.get(0),
             )
@@ -2440,7 +2459,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(semantic_changes, 0);
+        assert_eq!(legacy_changes, 0);
         assert_eq!(clip_changes, 1);
     }
 

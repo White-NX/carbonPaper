@@ -20,9 +20,18 @@ struct Publication<'a> {
 
 fn publish(conn: &mut Connection, edit: &Publication<'_>) -> Result<usize, String> {
     let tx = conn.transaction().map_err(|error| error.to_string())?;
+    tx.execute(
+        "INSERT INTO image_archive_gc(path,owner,thumbnail)
+        SELECT image_path,id,1 FROM screenshots WHERE id=?1 AND image_hash=?2 AND is_deleted=0
+        ON CONFLICT(path) DO UPDATE SET thumbnail=1",
+        params![edit.id, edit.expected_hash],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM image_archive_retry WHERE id=?1", [edit.id])
+        .map_err(|e| e.to_string())?;
     let updated = tx
         .execute(
-            "UPDATE screenshots SET image_path=?1, image_hash=?2, committed_at=CURRENT_TIMESTAMP
+            "UPDATE screenshots SET image_path=?1, image_hash=?2, archive_base=NULL, committed_at=CURRENT_TIMESTAMP
          WHERE id=?3 AND image_hash=?4 AND is_deleted=0 AND status='committed'",
             params![
                 edit.image_path,
@@ -35,6 +44,11 @@ fn publish(conn: &mut Connection, edit: &Publication<'_>) -> Result<usize, Strin
     if updated != 1 {
         return Err("The snapshot changed. Select it again before editing".into());
     }
+    tx.execute(
+        "DELETE FROM image_archive_gc WHERE path=?1",
+        [edit.image_path],
+    )
+    .map_err(|e| e.to_string())?;
 
     // Old OCR disappears from queries at the same commit. The existing delete
     // queue then unlinks its blind postings and retires its encrypted row keys.
@@ -128,6 +142,10 @@ impl StorageState {
         pixels: &RgbImage,
     ) -> Result<EditedScreenshotResponse, String> {
         let _activity = self.foreground_db_read()?;
+        let _writer = self
+            .image_archive_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (old_path, wrapped_key) = {
             let guard = self.get_connection_named("replace_edited_screenshot.lookup")?;
             if self.db_generation() != generation {
@@ -166,6 +184,15 @@ impl StorageState {
             .unwrap_or_else(|error| error.into_inner())
             .join(name);
         let relative_path = self.to_relative_image_path(&image_path);
+        {
+            let guard = self.get_connection_named("replace_edited_screenshot.reserve")?;
+            super::image_archive::retire(
+                guard.as_ref().ok_or("Database not initialized")?,
+                id,
+                &relative_path,
+                true,
+            )?;
+        }
         let mut remove_old_files = false;
         let result = (|| -> Result<(), String> {
             let encrypted =
@@ -187,6 +214,7 @@ impl StorageState {
             )
             .map_err(|error| error.to_string())?;
             write_new_file(&thumb_path, &encrypted_thumb)?;
+            self.detach_archive_children(id)?;
             let mut guard = self.get_connection_named("replace_edited_screenshot.publish")?;
             if self.db_generation() != generation {
                 return Err("Database changed while editing the snapshot".into());
@@ -239,7 +267,7 @@ impl StorageState {
             Ok(())
         })();
         if let Err(error) = result {
-            if let Err(cleanup) = self.remove_screenshot_files(&relative_path) {
+            if let Err(cleanup) = self.reap_archive_path(&relative_path) {
                 tracing::warn!("Failed to remove unpublished screenshot edit id={id}: {cleanup}");
             }
             return Err(error);
@@ -248,7 +276,7 @@ impl StorageState {
         // Keep the old files through the commit. A cleanup failure cannot turn
         // a completed save into a reported failure or remove the new image.
         if remove_old_files {
-            if let Err(error) = self.remove_screenshot_files(&old_path) {
+            if let Err(error) = self.reap_archive_path(&old_path) {
                 tracing::warn!("Failed to remove superseded screenshot files id={id}: {error}");
             }
         }

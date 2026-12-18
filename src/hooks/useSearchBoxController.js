@@ -83,6 +83,9 @@ function storageCompactionTaskLabel(run, percent, t) {
     waiting_for_maintenance: 'WaitingForMaintenance',
     retry_wait: 'RetryWait',
   }[run?.phase];
+  if (!state && Number.isSafeInteger(run?.optimized_images)) {
+    return t('search.task.screenshotOptimizationProgress', { optimized: run.optimized_images });
+  }
   return t(`search.task.storageCompaction${state || (percent === null ? 'RunningTitle' : 'SummaryPlaceholder')}`, {
     progress: percent === null ? '…' : Math.round(percent),
   });
@@ -351,7 +354,8 @@ export function useSearchBoxController({
     ? Math.max(0, Math.min(100, backgroundIndex.ann.percent)) : null;
   const annIndexTaskLabel = annTaskLabel(backgroundIndex.ann, annIndexPercent, t);
   const hasStorageCompactionTask = isIndexTaskPending(backgroundIndex.storage_compaction);
-  const storageCompactionPercent = Number.isFinite(backgroundIndex.storage_compaction?.percent)
+  const hasScreenshotOptimization = Number.isSafeInteger(backgroundIndex.storage_compaction?.optimized_images);
+  const storageCompactionPercent = !hasScreenshotOptimization && Number.isFinite(backgroundIndex.storage_compaction?.percent)
     ? Math.max(0, Math.min(100, backgroundIndex.storage_compaction.percent)) : null;
   const storageCompactionLabel = storageCompactionTaskLabel(
     backgroundIndex.storage_compaction, storageCompactionPercent, t,
@@ -529,6 +533,7 @@ export function useSearchBoxController({
     hasAnnIndexTask,
     annIndexTaskLabel,
     hasStorageCompactionTask,
+    hasScreenshotOptimization,
     storageCompactionLabel,
     showProgressBar,
     progressFillPercent,

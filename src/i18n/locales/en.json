@@ -1920,6 +1920,7 @@
       "modelDownloadRunningTitle": "Downloading Model Files",
       "modelDownloadRunningDesc": "Downloading required model files in background, progress: {{progress}}%.",
       "storageCompactionRunningTitle": "Optimizing database",
+      "screenshotOptimizationProgress": "Optimizing screenshot history ({{optimized}} optimized this session)",
       "storageCompactionSummaryPlaceholder": "Optimizing database · about {{progress}}%",
       "storageCompactionWaitingForUnlock": "Database optimization waiting for unlock",
       "storageCompactionWaitingForVerification": "Database optimization waiting for verification",

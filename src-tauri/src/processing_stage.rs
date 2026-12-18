@@ -31,6 +31,7 @@ const MAX_ATTEMPTS: i64 = 5;
 const ABANDON_PROTECTION_PENDING: &str = "abandon_protection_pending";
 
 pub(crate) mod recap;
+mod store;
 
 pub(crate) trait Broker: Send + Sync {
     fn call(&self, request: Request) -> protocol::Result<Response>;
@@ -254,36 +255,13 @@ impl ProcessingStaging {
         connection
             .busy_timeout(Duration::from_secs(3))
             .map_err(|e| e.to_string())?;
-        connection.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE;
-            PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA auto_vacuum=INCREMENTAL;
-            CREATE TABLE IF NOT EXISTS staged_inputs (
-                task_id TEXT PRIMARY KEY,dataset_id TEXT NOT NULL,screenshot_id INTEGER NOT NULL,
-                binding TEXT NOT NULL,payload BLOB,digest TEXT NOT NULL,expires INTEGER NOT NULL,
-                state TEXT NOT NULL,created INTEGER NOT NULL,UNIQUE(dataset_id,screenshot_id)
-            );
-            CREATE TABLE IF NOT EXISTS staged_work (
-                task_id TEXT NOT NULL REFERENCES staged_inputs(task_id) ON DELETE CASCADE,
-                consumer INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending',lease_id TEXT,
-                deadline INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,
-                next_attempt INTEGER NOT NULL DEFAULT 0,error_code TEXT,
-                PRIMARY KEY(task_id,consumer)
-            );
-            CREATE INDEX IF NOT EXISTS staged_work_ready ON staged_work(consumer,state,next_attempt);")
-            .map_err(|e|e.to_string())?;
-        recap::initialize(&connection, &dataset_id)?;
-        // A restored archive cannot attach inputs from the previous dataset.
         connection
-            .execute(
-                "DELETE FROM staged_inputs WHERE dataset_id!=?1",
-                [&dataset_id],
+            .execute_batch(
+                "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE;
+                PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA auto_vacuum=INCREMENTAL;",
             )
             .map_err(|e| e.to_string())?;
-        connection
-            .execute(
-                "UPDATE staged_work SET state='pending',lease_id=NULL WHERE state='processing'",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
+        store::initialize(&connection, &dataset_id)?;
         *self.store.lock().map_err(|_| "staging lock poisoned")? = Some(Store {
             connection,
             dataset_id,
@@ -668,32 +646,32 @@ impl ProcessingStaging {
     fn make_local_room(&self, incoming: u64) -> Result<(), String> {
         let capacity = self.status().limits.capacity_bytes;
         loop {
-            let usage = self.with_store(|s| {
-                s.connection
-                    .query_row(
-                        "SELECT COALESCE(SUM(length(payload)),0) FROM (SELECT payload FROM staged_inputs UNION ALL SELECT payload FROM recap_objects)",
-                        [],
-                        |r| r.get::<_, i64>(0).map(|v| v as u64),
-                    )
-                    .map_err(|e| e.to_string())
-            })?;
+            let usage = self.with_store(Store::payload_bytes)?;
             if usage.saturating_add(incoming) <= capacity {
                 return Ok(());
             }
             let _ = self.make_recap_room(incoming)?;
-            let after=self.with_store(|s|s.connection.query_row("SELECT COALESCE(SUM(length(payload)),0) FROM (SELECT payload FROM staged_inputs UNION ALL SELECT payload FROM recap_objects)",[],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string()))? as u64;
+            let after = self.with_store(Store::payload_bytes)?;
             if after.saturating_add(incoming) <= capacity {
                 return Ok(());
             }
-            let tasks=self.with_store(|s| {
-                let mut stmt=s.connection.prepare("SELECT task_id,length(payload) FROM staged_inputs WHERE payload IS NOT NULL ORDER BY created,task_id LIMIT 128").map_err(|e|e.to_string())?;
-                let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)? as u64))).map_err(|e|e.to_string())?;
-                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())
+            let tasks = self.with_store(|s| {
+                let mut stmt = s
+                    .connection
+                    .prepare(store::PAYLOAD_TASKS_SQL)
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                    })
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())
             })?;
             if tasks.is_empty() {
                 return Err(BrokerError::LimitExceeded.to_string());
             }
-            let mut remaining = usage.saturating_add(incoming);
+            let mut remaining = after.saturating_add(incoming);
             let mut revoke = Vec::new();
             for (id, bytes) in tasks {
                 if remaining <= capacity {
@@ -727,9 +705,18 @@ impl ProcessingStaging {
     }
 
     pub fn has_ready(&self, consumer: Consumer) -> bool {
-        self.supports(consumer) && self.with_store(|s|s.connection.query_row("SELECT EXISTS(SELECT 1 FROM staged_work w JOIN staged_inputs i USING(task_id)
-            WHERE w.consumer=?1 AND w.state='pending' AND w.next_attempt<=?2 AND i.state='active' AND i.payload IS NOT NULL)",
-            params![consumer.bit(),protocol::now_secs()],|r|r.get(0)).map_err(|e|e.to_string())).unwrap_or(false)
+        self.supports(consumer)
+            && self
+                .with_store(|s| {
+                    s.connection
+                        .query_row(
+                            store::HAS_READY_SQL,
+                            params![consumer.bit(), protocol::now_secs()],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap_or(false)
     }
 
     pub fn owns_screenshot(&self, id: i64, consumer: Consumer) -> bool {
@@ -751,12 +738,7 @@ impl ProcessingStaging {
         self.with_store(|s| {
             let mut stmt = s
                 .connection
-                .prepare(
-                    "SELECT i.screenshot_id FROM staged_work w JOIN staged_inputs i USING(task_id)
-                 WHERE w.consumer=?1 AND w.state='pending' AND w.next_attempt<=?2
-                   AND i.state='active' AND i.payload IS NOT NULL AND i.screenshot_id>?3
-                 ORDER BY i.screenshot_id LIMIT ?4",
-                )
+                .prepare(store::READY_SCREENSHOT_PAGE_SQL)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(
@@ -827,17 +809,31 @@ impl ProcessingStaging {
         // Drain deletion intent before any key request, including after a crash.
         storage.finish_staged_deletions()?;
         for _ in 0..8 {
-            let (row,dataset,generation)=self.with_store(|s| {
-            let row=s.connection.query_row("SELECT i.task_id,CASE WHEN length(i.binding)<=4096 THEN i.binding ELSE '' END,
-                CASE WHEN length(i.payload) BETWEEN 28 AND ?3 THEN i.payload ELSE NULL END,i.digest,i.screenshot_id
-                FROM staged_work w JOIN staged_inputs i USING(task_id)
-                WHERE w.consumer=?1 AND w.state='pending' AND w.next_attempt<=?2 AND i.state='active'
-                AND (?4 IS NULL OR i.screenshot_id=?4)
-                ORDER BY i.created,i.task_id LIMIT 1",params![consumer.bit(),protocol::now_secs(),protocol::MAX_INPUT_BYTES as i64+28,screenshot_id],
-                |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<Vec<u8>>>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?)))
-                .optional().map_err(|e|e.to_string())?;
-            Ok((row,s.dataset_id.clone(),s.generation))
-        })?;
+            let (row, dataset, generation) = self.with_store(|s| {
+                let row = s
+                    .connection
+                    .query_row(
+                        store::CLAIM_INPUT_SQL,
+                        params![
+                            consumer.bit(),
+                            protocol::now_secs(),
+                            protocol::MAX_INPUT_BYTES as i64 + 28,
+                            screenshot_id
+                        ],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Option<Vec<u8>>>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                Ok((row, s.dataset_id.clone(), s.generation))
+            })?;
             let Some((id, binding, encrypted, digest, screenshot_id)) = row else {
                 return Ok(None);
             };
@@ -1291,12 +1287,14 @@ impl ProcessingStaging {
                 let next=if state.finished_consumers&consumer.bit()!=0 { Some("completed") }
                     else if state.retired || state.abandoned_consumers&consumer.bit()!=0 { Some("waiting_for_auth") } else { None };
                 if let Some(next)=next {
-                    tx.execute("UPDATE staged_work SET state=?3,lease_id=NULL WHERE task_id=?1 AND consumer=?2 AND state!='completed'",
+                    tx.execute("UPDATE staged_work SET state=?3,lease_id=NULL WHERE task_id=?1 AND consumer=?2 AND state!='completed'
+                        AND (state!=?3 OR lease_id IS NOT NULL)",
                         params![id,consumer.bit(),next]).map_err(|e|e.to_string())?;
                 }
             }
-            tx.execute("UPDATE staged_inputs SET expires=MIN(expires,?2) WHERE task_id=?1",params![id,state.expires_at]).map_err(|e|e.to_string())?;
-            if state.retired { tx.execute("UPDATE staged_inputs SET state='retired',payload=NULL WHERE task_id=?1",[id]).map_err(|e|e.to_string())?; }
+            tx.execute("UPDATE staged_inputs SET expires=?2 WHERE task_id=?1 AND expires>?2",params![id,state.expires_at]).map_err(|e|e.to_string())?;
+            if state.retired { tx.execute("UPDATE staged_inputs SET state='retired',payload=NULL WHERE task_id=?1
+                AND (state!='retired' OR payload IS NOT NULL)",[id]).map_err(|e|e.to_string())?; }
             tx.commit().map_err(|e|e.to_string())
         })?;
         self.issued
@@ -1363,9 +1361,7 @@ impl ProcessingStaging {
         let preparing = self.with_store(|s| {
             let mut stmt = s
                 .connection
-                .prepare(
-                    "SELECT task_id,digest FROM staged_inputs WHERE state='preparing' LIMIT 32",
-                )
+                .prepare(store::PREPARING_INPUTS_SQL)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -1475,10 +1471,16 @@ impl ProcessingStaging {
                 }
             }
         }
-        let expired=self.with_store(|s| {
-            let mut stmt=s.connection.prepare("SELECT task_id FROM staged_inputs WHERE state='revoke_pending' OR (state!='retired' AND expires<=?1) ORDER BY expires,task_id LIMIT 128").map_err(|e|e.to_string())?;
-            let rows=stmt.query_map([protocol::now_secs()],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())
+        let expired = self.with_store(|s| {
+            let mut stmt = s
+                .connection
+                .prepare(store::EXPIRED_INPUTS_SQL)
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([protocol::now_secs()], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())
         })?;
         self.retire_tasks(&expired)?;
         let cursor = self
@@ -1486,10 +1488,18 @@ impl ProcessingStaging {
             .lock()
             .map_err(|_| "staging lock poisoned")?
             .clone();
-        let entries=self.with_store(|s| {
-            let mut stmt=s.connection.prepare("SELECT task_id,screenshot_id FROM staged_inputs WHERE state!='retired' AND task_id>?1 ORDER BY task_id LIMIT 64").map_err(|e|e.to_string())?;
-            let rows=stmt.query_map([cursor],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).map_err(|e|e.to_string())?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())
+        let entries = self.with_store(|s| {
+            let mut stmt = s
+                .connection
+                .prepare(store::LIVE_INPUTS_SQL)
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([cursor], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())
         })?;
         *self
             .scan_cursor
@@ -1738,14 +1748,20 @@ pub(crate) async fn run_model_slice(
                 if !deferred {
                     return Err(error);
                 }
-                break;
+                let reason = match error {
+                    TaskError::Paused(reason) => reason,
+                    _ => "background_paused",
+                };
+                return Ok(ScheduledSliceResult::skipped(reason).with_processed(processed));
             }
         }
     }
-    Ok(
-        ScheduledSliceResult::complete(storage.processing_stage.has_ready(consumer))
-            .with_processed(processed),
-    )
+    let has_more = storage.processing_stage.has_ready(consumer);
+    Ok(if has_more && processed == 0 {
+        ScheduledSliceResult::skipped("index_no_progress")
+    } else {
+        ScheduledSliceResult::complete(has_more).with_processed(processed)
+    })
 }
 
 async fn encode_staged(

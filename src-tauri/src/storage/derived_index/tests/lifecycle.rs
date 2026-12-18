@@ -362,6 +362,86 @@ fn regaining_text_reclaims_an_excluded_subject() {
 }
 
 #[test]
+fn excluding_a_matching_unfinished_job_removes_it_from_the_queue() {
+    for kind in [DerivedIndexKind::SemanticText, DerivedIndexKind::ClipImage] {
+        let (_temp, storage) = test_storage();
+        for (id, status) in [(40, "pending"), (41, "failed"), (42, "waiting_for_auth")] {
+            let spec = job(kind, &id.to_string());
+            ensure_active_subject(&storage, &spec);
+            storage.upsert_derived_index_job(&spec).unwrap();
+            {
+                let guard = storage.db.lock().unwrap();
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .execute(
+                        "UPDATE derived_index_jobs SET status=?3,attempts=2,
+                         next_retry_at='9999-12-31 23:59:59',lease_token='old-lease'
+                     WHERE index_kind=?1 AND subject_key=?2",
+                        params![kind.as_str(), spec.subject_key, status],
+                    )
+                    .unwrap();
+            }
+            assert!(storage
+                .exclude_derived_index_subject(&spec, "empty_source", "nothing to encode")
+                .unwrap());
+            let record = storage
+                .get_derived_index_job(kind, &spec.subject_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.status, DerivedIndexJobStatus::Discarded);
+            assert_eq!(record.attempts, 0);
+            assert_eq!(record.next_retry_at, None);
+            assert_eq!(record.error_code.as_deref(), Some("empty_source"));
+            let guard = storage.db.lock().unwrap();
+            let conn = guard.as_ref().unwrap();
+            let lease: Option<String> = conn.query_row(
+                "SELECT lease_token FROM derived_index_jobs WHERE index_kind=?1 AND subject_key=?2",
+                params![kind.as_str(), spec.subject_key],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(lease, None);
+        }
+        assert!(storage
+            .claimable_derived_index_jobs(kind, 5, 10)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn excluding_a_matching_processing_job_preserves_its_lease() {
+    for kind in [DerivedIndexKind::SemanticText, DerivedIndexKind::ClipImage] {
+        let (_temp, storage) = test_storage();
+        let spec = job(kind, "43");
+        let lease_token = queue_and_claim(&storage, &spec);
+        assert_eq!(
+            storage.exclude_derived_index_subject(&spec, "empty_source", "nothing to encode"),
+            Err(TaskError::Paused("derived_job_busy")),
+        );
+        assert_eq!(
+            storage
+                .get_derived_index_job(kind, &spec.subject_key)
+                .unwrap()
+                .unwrap()
+                .status,
+            DerivedIndexJobStatus::Processing,
+        );
+        storage
+            .commit_derived_embedding(&DerivedEmbeddingWrite {
+                job: spec.clone(),
+                lease_token,
+                vector: vec![1.0, 0.0],
+            })
+            .unwrap();
+        assert!(storage
+            .get_query_visible_embedding(kind, &spec.subject_key)
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
 fn an_exclusion_drops_a_vector_whose_source_is_gone_but_spares_a_matching_one() {
     let (_temp, storage) = test_storage();
     // A vector encoded from text that has since disappeared cannot stay

@@ -13,6 +13,7 @@ To participate this project, you will need these tools:
 1. Any kind of IDE.
 2. Node.js v22.18.0 or later
 3. Rust stable toolchain
+4. CMake and Ninja on Windows x64 to build the vendored libjxl library using MSVC
 
 Running this command before developing
 

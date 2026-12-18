@@ -17,8 +17,6 @@ pub const MIN_SAMPLES: usize = 20;
 pub const MIN_COLD_SAMPLES: usize = 3;
 pub const UNIT_P95_MS: f64 = 500.0;
 pub const COLD_P95_MS: f64 = 1000.0;
-// User policy: available - (predicted additional peak * 1.15) >= 0.8 GiB.
-pub const MEMORY_RESERVE_BYTES: u64 = (8 * 1024 * 1024 * 1024_u64).div_ceil(10);
 pub const SMALL_ANN_ROWS: u64 = 20_000;
 pub const SMALL_ANN_BYTES: u64 = 64 * 1024 * 1024;
 pub const IO_CHUNK_BYTES: usize = 256 * 1024;
@@ -309,8 +307,7 @@ pub struct ResourceSample {
 }
 
 pub fn memory_admits(available: u64, additional_peak: u64) -> bool {
-    let extra = (u128::from(additional_peak) * 115).div_ceil(100);
-    u128::from(available) >= extra + u128::from(MEMORY_RESERVE_BYTES)
+    crate::semantic_metrics::memory_admits(available, additional_peak)
 }
 
 #[derive(Debug, Default)]
@@ -642,6 +639,7 @@ pub struct PauseStatistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::semantic_metrics::MEMORY_RESERVE_BYTES;
     fn env() -> ExecutionEnvironment {
         ExecutionEnvironment {
             logical_cores: 4,

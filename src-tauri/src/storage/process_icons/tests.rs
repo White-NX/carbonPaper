@@ -47,7 +47,7 @@ fn icon(conn: &Connection, plain: &str) -> Result<i64, String> {
 
 #[test]
 fn shared_icons_round_trip_metadata_and_survive_orphan_cleanup() {
-    let (_temp, _storage, conn) = fixture();
+    let (_temp, storage, conn) = fixture();
     let original = r#"{"process_icon":"same icon","process_path":"app.exe","nested":{"value":7}}"#;
     for id in [1, 2] {
         let row = legacy(id, original);
@@ -55,7 +55,6 @@ fn shared_icons_round_trip_metadata_and_survive_orphan_cleanup() {
         let rewrite = prepare(row, &|_| Ok(vec![7; 32])).unwrap().unwrap();
         publish(&conn, vec![rewrite], id, &mut icon).unwrap();
     }
-    StorageState::cleanup_orphaned_dedup_entries(&conn).unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM page_icons", [], |r| r
             .get::<_, i64>(0))
@@ -82,23 +81,22 @@ fn shared_icons_round_trip_metadata_and_survive_orphan_cleanup() {
         )
         .unwrap();
     assert_eq!(raw.process_icon_ref_enc, Some(icon_enc));
-    conn.execute("DELETE FROM screenshots WHERE id=1", [])
-        .unwrap();
-    StorageState::cleanup_orphaned_dedup_entries(&conn).unwrap();
-    assert_eq!(
-        conn.query_row("SELECT count(*) FROM page_icons", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    conn.execute("DELETE FROM screenshots", []).unwrap();
-    StorageState::cleanup_orphaned_dedup_entries(&conn).unwrap();
-    assert_eq!(
-        conn.query_row("SELECT count(*) FROM page_icons", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
+    *storage.db.lock().unwrap() = Some(conn);
+    let count_icons = || {
+        storage
+            .get_connection_named("count_fixture_icons")
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT count(*) FROM page_icons", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(storage.finalize_screenshot_delete_batch(&[1]).unwrap(), 1);
+    assert_eq!(count_icons(), 1);
+    assert_eq!(storage.finalize_screenshot_delete_batch(&[2]).unwrap(), 1);
+    assert_eq!(count_icons(), 0);
 }
 
 #[test]

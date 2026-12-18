@@ -4,8 +4,10 @@ type RecapObjectRow = (String, String, Option<Vec<u8>>, Option<String>, i64);
 type StoredRecapObject = (RecapBinding, String, Option<Vec<u8>>, Option<String>, i64);
 
 pub(super) const EXPIRE_RECAP_SQL: &str = "UPDATE recap_objects SET state='retired',key_blob=NULL
-    WHERE owner=?1 AND state!='retired'
-    AND (expires<=?2 OR (state='prepared' AND prepared_until<=?2))";
+    WHERE owner=?1 AND state!='retired' AND expires<=?2";
+pub(super) const EXPIRE_PREPARED_RECAP_SQL: &str =
+    "UPDATE recap_objects SET state='retired',key_blob=NULL
+    WHERE owner=?1 AND state='prepared' AND prepared_until<=?2";
 pub(super) const PRUNE_RECAP_SQL: &str = "DELETE FROM recap_objects
     WHERE owner=?1 AND state='retired' AND created<?2";
 const EXACT_SOURCE_REVOCATIONS: i64 = 4096;
@@ -19,8 +21,6 @@ impl Ledger {
             key_blob BLOB,digest TEXT,created INTEGER NOT NULL,expires INTEGER NOT NULL,
             prepared_until INTEGER NOT NULL,bytes INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS recap_objects_slot ON recap_objects(owner,dataset,slot,state);
-            CREATE INDEX IF NOT EXISTS recap_objects_live
-                ON recap_objects(owner,state,expires,prepared_until,bytes,created) WHERE state!='retired';
             CREATE INDEX IF NOT EXISTS recap_objects_retired_created
                 ON recap_objects(owner,created) WHERE state='retired';
             CREATE TABLE IF NOT EXISTS recap_sources (
@@ -341,6 +341,7 @@ impl Ledger {
 
     pub(super) fn reap_recap(conn: &Connection, sid: &str, now: i64) -> Result<()> {
         db(conn.execute(EXPIRE_RECAP_SQL, params![sid, now]))?;
+        db(conn.execute(EXPIRE_PREPARED_RECAP_SQL, params![sid, now]))?;
         db(conn.execute(PRUNE_RECAP_SQL, params![sid, now - 60 * DAY_SECS]))?;
         Ok(())
     }

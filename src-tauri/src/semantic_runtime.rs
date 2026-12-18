@@ -4,7 +4,7 @@
 //! shares the OCR queue, process, watchdog, or failure domain.
 
 use crate::background_policy::{
-    self, CostSample, ExecutionLease, ExecutionProfile, CPU_RATE_PERCENT,
+    self, CostKey, CostSample, ExecutionLease, ExecutionProfile, CPU_RATE_PERCENT,
 };
 use crate::background_resources::{process_usage, set_cpu_rate};
 use crate::background_scheduler::BackgroundSchedulerState;
@@ -38,6 +38,23 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_GRACE: Duration = Duration::from_millis(500);
+const EXTERNAL_HANDOFF_BUDGET: Duration = Duration::from_millis(500);
+const COLD_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestPhase {
+    Prepare,
+    Inference,
+}
+
+impl RequestPhase {
+    fn unit_budget(self) -> Duration {
+        Duration::from_millis(match self {
+            Self::Prepare => background_policy::COLD_P95_MS as u64,
+            Self::Inference => background_policy::UNIT_P95_MS as u64,
+        })
+    }
+}
 /// Deadline for releasing the resident model. Short on purpose: the worker only
 /// has to drop a session, and a background pass that has already finished its
 /// work must not sit waiting on the cleanup.
@@ -290,6 +307,14 @@ impl RequestWatch {
     }
 
     fn check(&self, runtime: &SemanticRuntimeState) -> Result<(), TaskError> {
+        self.check_with_external_handoff(runtime, false)
+    }
+
+    fn check_with_external_handoff(
+        &self,
+        runtime: &SemanticRuntimeState,
+        finish_short_unit: bool,
+    ) -> Result<(), TaskError> {
         if self
             .capture_power
             .as_ref()
@@ -301,7 +326,7 @@ impl RequestWatch {
             if runtime.foreground_waiting() {
                 lease.revoke("foreground_request");
             }
-            if runtime.external_background_waiting() {
+            if !finish_short_unit && runtime.external_background_waiting() {
                 lease.revoke("external_background_request");
             }
             lease.check()?;
@@ -333,6 +358,7 @@ struct SemanticRuntimeInner {
     last_elapsed_ms: Option<f64>,
     directml_disabled_for_session: bool,
     last_used: Instant,
+    cold_retry_after: Vec<(MlProvider, MlSemanticSession, Instant)>,
 }
 
 pub struct SemanticRuntimeState {
@@ -377,6 +403,7 @@ impl SemanticRuntimeState {
                 last_elapsed_ms: None,
                 directml_disabled_for_session: false,
                 last_used: Instant::now(),
+                cold_retry_after: Vec::new(),
             }),
             lifecycle_lock: Mutex::new(()),
             request_gate: tokio::sync::Mutex::new(()),
@@ -745,7 +772,7 @@ impl SemanticRuntimeState {
         self: &Arc<Self>,
         app: &AppHandle,
         provider: MlProvider,
-        mut request: MlRequest,
+        request: MlRequest,
         body: Arc<Vec<u8>>,
         deadline: Instant,
     ) -> Result<MlResponse, TaskError> {
@@ -768,6 +795,21 @@ impl SemanticRuntimeState {
                 ),
             )
         });
+        if let Some(session) = request_session(&request) {
+            let resident = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resident_sessions
+                .contains(&session);
+            if !resident {
+                self.check_cold_retry(provider, session, &watch)?;
+                self.check_initial_model_memory(
+                    session,
+                    crate::semantic_metrics::available_memory_bytes(),
+                )?;
+            }
+        }
         if let (Some(scheduler), Some(key)) = (&scheduler, &cost_key) {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let cold = !request_session(&request)
@@ -816,7 +858,93 @@ impl SemanticRuntimeState {
                 ));
             }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mut preparation = None;
+        if let Some(session) = request_session {
+            let resident = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resident_sessions
+                .contains(&session);
+            if !resident {
+                self.check_cold_retry(provider, session, &watch)?;
+                let cold_key = cost_key.as_ref().map(CostKey::cold);
+                let prepare = MlRequest::PrepareSemantic {
+                    request_id: self.next_request_id.fetch_add(1, Ordering::Relaxed),
+                    timeout_ms: duration_ms(deadline.saturating_duration_since(Instant::now())),
+                    session,
+                    allow_recent_eviction: watch
+                        .lease
+                        .as_ref()
+                        .is_none_or(|lease| lease.profile == ExecutionProfile::Manual),
+                };
+                let response = self
+                    .exchange_request(
+                        app,
+                        process.clone(),
+                        prepare,
+                        Arc::new(Vec::new()),
+                        &watch,
+                        cold_key.as_ref(),
+                        RequestPhase::Prepare,
+                    )
+                    .await?;
+                if let MlResponse::SemanticPrepared { timings, .. } = response {
+                    preparation = Some(timings);
+                }
+                self.clear_cold_retry(provider, session);
+                // A waiting higher-priority request may take the now-warm
+                // worker before this task starts its inference quantum.
+                watch.check(self)?;
+                if let Some(lease) = &watch.lease {
+                    if lease.profile == ExecutionProfile::Background {
+                        lease.limit_unit(Some(RequestPhase::Inference.unit_budget()));
+                    }
+                }
+                if let (Some(scheduler), Some(key)) = (&scheduler, &cost_key) {
+                    scheduler.admit_operation(key, false, false)?;
+                }
+            }
+        }
+        let mut response = self
+            .exchange_request(
+                app,
+                process,
+                request,
+                body,
+                &watch,
+                cost_key.as_ref(),
+                RequestPhase::Inference,
+            )
+            .await?;
+        if let Some(preparation) = preparation {
+            add_preparation_timings(&mut response, &preparation);
+        }
+        Ok(response)
+    }
+
+    async fn exchange_request(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        process: Arc<SemanticMlChild>,
+        mut request: MlRequest,
+        body: Arc<Vec<u8>>,
+        watch: &RequestWatch,
+        cost_key: Option<&CostKey>,
+        phase: RequestPhase,
+    ) -> Result<MlResponse, TaskError> {
+        watch.check(self)?;
+        if let Some(lease) = &watch.lease {
+            if lease.profile == ExecutionProfile::Background {
+                lease.limit_unit(Some(phase.unit_budget()));
+            }
+        }
+        let request_id = request.request_id();
+        let provider = process.provider;
+        let request_model = request_model(&request);
+        let request_session = request_session(&request);
+        let scheduler = app.try_state::<Arc<BackgroundSchedulerState>>();
+        let remaining = watch.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TaskError::worker(
                 MlErrorKind::Timeout,
@@ -848,13 +976,17 @@ impl SemanticRuntimeState {
                     if let Some(usage) = process.usage() { peak_private = peak_private.max(usage.peak_since(usage_before)); }
                     if cancellation.is_none() {
                         let overrun = watch.lease.as_ref().is_some_and(|lease| lease.profile == ExecutionProfile::Background)
-                            && started.elapsed() > Duration::from_millis(1500);
-                        let error = watch.check(self).err().or_else(|| overrun.then(|| {
-                            if let (Some(scheduler), Some(key)) = (&scheduler, &cost_key) { scheduler.revoke_cost(key); }
+                            && started.elapsed() > phase.unit_budget() + Duration::from_millis(500);
+                        let finish_short_unit = phase == RequestPhase::Inference && started.elapsed() < EXTERNAL_HANDOFF_BUDGET;
+                        let error = watch.check_with_external_handoff(self, finish_short_unit).err().or_else(|| overrun.then(|| {
+                            if let (Some(scheduler), Some(key)) = (&scheduler, cost_key) { scheduler.revoke_cost(key); }
                             if let Some(lease) = &watch.lease { lease.revoke("cost_overrun"); }
                             TaskError::Paused("cost_overrun")
                         }));
                         if let Some(error) = error {
+                            if matches!(error, TaskError::Paused("cost_overrun")) {
+                                if let (Some(scheduler), Some(key)) = (&scheduler, cost_key) { scheduler.revoke_cost(key); }
+                            }
                             cancellation = Some((Instant::now(), error));
                             let target = process.clone();
                             tokio::task::spawn_blocking(move || { let _ = target.cancel(request_id); });
@@ -863,6 +995,12 @@ impl SemanticRuntimeState {
                     if cancellation.as_ref().is_some_and(|(at, _)| at.elapsed() >= CANCEL_GRACE) {
                         process.kill();
                         self.clear_cancelled_process(&process);
+                        if phase == RequestPhase::Prepare {
+                            if let Some(session) = request_session {
+                                self.defer_cold_retry(provider, session);
+                            }
+                        }
+                        tracing::info!(request_id, phase = if phase == RequestPhase::Prepare { "cold_load" } else { "inference" }, "[ML:SEMANTIC] Cancel grace expired; worker stopped");
                         // Drain the exact request's reader before releasing the
                         // slot. Late cancellation never owns a later request.
                         let _ = (&mut task).await;
@@ -887,7 +1025,7 @@ impl SemanticRuntimeState {
         if let Some((_, error)) = cancellation {
             return Err(error);
         }
-        watch.check(self)?;
+        watch.check_with_external_handoff(self, phase == RequestPhase::Inference)?;
         if let (Some(scheduler), Some(key), Some(lease), Ok(response)) =
             (&scheduler, cost_key, &watch.lease, &response)
         {
@@ -901,18 +1039,16 @@ impl SemanticRuntimeState {
                         .saturating_sub(usage_before.map_or(0, |u| u.private_bytes)),
                     cpu_rate_percent: CPU_RATE_PERCENT,
                 };
-                if timings.model_load_ms > 0.0 {
-                    scheduler.record_cost(
-                        key.cold(),
-                        CostSample {
-                            elapsed_ms: timings.model_load_ms,
-                            cpu_ms: timings.model_load_cpu_ms,
-                            ..sample.clone()
-                        },
-                        lease.profile,
-                    );
-                }
-                scheduler.record_cost(key, sample, lease.profile);
+                let sample = if phase == RequestPhase::Prepare {
+                    CostSample {
+                        elapsed_ms: timings.request_total_ms.max(0.001),
+                        cpu_ms: timings.cpu_ms,
+                        ..sample
+                    }
+                } else {
+                    sample
+                };
+                scheduler.record_cost(key.clone(), sample, lease.profile);
             }
         }
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -923,8 +1059,8 @@ impl SemanticRuntimeState {
                 message,
                 ..
             }) if response_id == request_id => {
-                let error = TaskError::from(MlError::from_response(&kind, message.clone()));
-                if kind != "cancelled" {
+                let error = semantic_worker_error(&kind, message.clone());
+                if !error.is_pause() {
                     self.record_failure(&kind, &message, elapsed_ms);
                 }
                 Err(error)
@@ -932,7 +1068,9 @@ impl SemanticRuntimeState {
             Ok(response)
                 if response_matches_request(expected, request_id, request_model, &response) =>
             {
-                self.record_success(elapsed_ms);
+                if phase == RequestPhase::Inference {
+                    self.record_success(elapsed_ms);
+                }
                 Ok(response)
             }
             Ok(response) => {
@@ -953,6 +1091,75 @@ impl SemanticRuntimeState {
                 Err(error)
             }
         }
+    }
+
+    fn check_cold_retry(
+        &self,
+        provider: MlProvider,
+        session: MlSemanticSession,
+        watch: &RequestWatch,
+    ) -> Result<(), TaskError> {
+        if watch
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.profile != ExecutionProfile::Manual)
+        {
+            let now = Instant::now();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.cold_retry_after.retain(|(_, _, until)| *until > now);
+            if inner
+                .cold_retry_after
+                .iter()
+                .any(|(p, s, _)| *p == provider && *s == session)
+            {
+                return Err(TaskError::Paused("waiting_for_resident_model"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_initial_model_memory(
+        &self,
+        session: MlSemanticSession,
+        available: Option<u64>,
+    ) -> Result<(), TaskError> {
+        // An existing worker can selectively free cold sessions before loading.
+        // With no resident models, avoid even spawning a worker that lacks
+        // cold-start headroom; unknown telemetry also defers automatic work.
+        if self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident_sessions
+            .is_empty()
+            && !available.is_some_and(|bytes| {
+                crate::semantic_metrics::memory_admits(
+                    bytes,
+                    crate::semantic_models::estimated_cold_peak(session),
+                )
+            })
+        {
+            return Err(TaskError::Paused("waiting_for_memory"));
+        }
+        Ok(())
+    }
+
+    fn defer_cold_retry(&self, provider: MlProvider, session: MlSemanticSession) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .cold_retry_after
+            .retain(|(p, s, until)| (*p != provider || *s != session) && *until > Instant::now());
+        inner
+            .cold_retry_after
+            .push((provider, session, Instant::now() + COLD_RETRY_DELAY));
+    }
+
+    fn clear_cold_retry(&self, provider: MlProvider, session: MlSemanticSession) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cold_retry_after
+            .retain(|(p, s, _)| *p != provider || *s != session);
     }
 
     pub fn status(&self) -> SemanticRuntimeStatus {
@@ -1318,13 +1525,22 @@ impl SemanticRuntimeState {
             MlResponse::EmbeddingComplete { model, .. }
             | MlResponse::TokenizationComplete { model, .. }
             | MlResponse::RerankComplete { model, .. } => Some(*model),
+            MlResponse::SemanticPrepared { session, .. } => Some(session.model()),
             MlResponse::SemanticStatus { loaded_model, .. } => *loaded_model,
-            MlResponse::Error { .. } => inner
-                .loaded_model
-                .filter(|model| sessions.iter().any(|session| session.model() == *model)),
+            MlResponse::Error { .. } => requested
+                .filter(|session| sessions.contains(session))
+                .map(MlSemanticSession::model)
+                .or_else(|| {
+                    inner
+                        .loaded_model
+                        .filter(|model| sessions.iter().any(|session| session.model() == *model))
+                }),
             _ => None,
         };
         inner.resident_sessions = sessions;
+        if requested.is_some_and(|session| inner.resident_sessions.contains(&session)) {
+            inner.last_used = Instant::now();
+        }
     }
 
     fn clear_residency(&self, process: &Arc<SemanticMlChild>) {
@@ -1364,36 +1580,51 @@ impl SemanticRuntimeState {
     }
 
     pub async fn reclaim_idle_model(self: &Arc<Self>, app: AppHandle, memory_pressure: bool) {
-        let idle = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_used
-            .elapsed()
-            >= Duration::from_secs(300);
-        if (idle || memory_pressure)
-            && !self.foreground_waiting()
-            && !self.external_background_waiting()
-        {
-            // Never wait behind an active request just to reclaim its model.
-            if let Ok(_guard) = self.request_gate.try_lock() {
-                let process = {
-                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if inner.process.is_none() || inner.resident_sessions.is_empty() {
-                        return;
-                    }
-                    let process = inner.process.take();
-                    inner.loaded_model = None;
-                    inner.resident_sessions.clear();
-                    inner.state = "stopped".into();
-                    process
-                };
-                if let Some(process) = process {
-                    let _ = tokio::task::spawn_blocking(move || process.kill()).await;
-                }
-            }
+        if self.foreground_waiting() || self.external_background_waiting() {
+            return;
         }
-        let _ = app;
+        let process = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let large_idle = inner
+                .resident_sessions
+                .contains(&MlSemanticSession::BgeRerankerV2M3)
+                && inner.last_used.elapsed() >= Duration::from_secs(300);
+            if inner.resident_sessions.is_empty() || (!memory_pressure && !large_idle) {
+                return;
+            }
+            inner.process.clone()
+        };
+        let Some(process) = process else {
+            return;
+        };
+        // Reclamation never queues behind active inference. The worker drops
+        // least-recently-used sessions against fresh RAM readings and reports
+        // exactly what remains; ordinary idle periods keep common models.
+        let Ok(_guard) = self.request_gate.try_lock() else {
+            return;
+        };
+        let watch = RequestWatch::new(Instant::now() + CANCEL_GRACE);
+        let request = MlRequest::ReclaimSemantic {
+            request_id: self.next_request_id.fetch_add(1, Ordering::Relaxed),
+        };
+        let result = tokio::time::timeout(
+            CANCEL_GRACE,
+            self.exchange_request(
+                &app,
+                process.clone(),
+                request,
+                Arc::new(Vec::new()),
+                &watch,
+                None,
+                RequestPhase::Inference,
+            ),
+        )
+        .await;
+        if result.is_err() {
+            process.kill();
+            self.clear_cancelled_process(&process);
+            tracing::info!("[ML:SEMANTIC] Memory reclamation timed out; worker stopped");
+        }
     }
 
     fn record_failure(&self, kind: &str, message: &str, elapsed_ms: f64) {
@@ -1597,8 +1828,18 @@ fn request_model(request: &MlRequest) -> Option<MlSemanticModel> {
         | MlRequest::EmbedImage { model, .. }
         | MlRequest::InspectTokenization { model, .. }
         | MlRequest::Rerank { model, .. } => Some(*model),
+        MlRequest::PrepareSemantic { session, .. } => Some(session.model()),
         MlRequest::Unload { .. } => None,
         _ => None,
+    }
+}
+
+fn semantic_worker_error(kind: &str, message: String) -> TaskError {
+    let error = MlError::from_response(kind, message);
+    if error.kind == MlErrorKind::MemoryPressure {
+        TaskError::Paused("waiting_for_memory")
+    } else {
+        TaskError::from(error)
     }
 }
 
@@ -1611,6 +1852,7 @@ fn request_session(request: &MlRequest) -> Option<MlSemanticSession> {
         MlRequest::EmbedText { model, .. }
         | MlRequest::InspectTokenization { model, .. }
         | MlRequest::Rerank { model, .. } => Some(MlSemanticSession::for_text(*model)),
+        MlRequest::PrepareSemantic { session, .. } => Some(*session),
         _ => None,
     }
 }
@@ -1621,6 +1863,9 @@ fn response_residency(
 ) -> Option<Vec<MlSemanticSession>> {
     match response {
         MlResponse::EmbeddingComplete {
+            resident_sessions, ..
+        }
+        | MlResponse::SemanticPrepared {
             resident_sessions, ..
         }
         | MlResponse::TokenizationComplete {
@@ -1679,14 +1924,28 @@ fn request_work_size(request: &MlRequest) -> Option<(&'static str, u64, usize)> 
 fn semantic_timings(response: &MlResponse) -> Option<&MlSemanticTimings> {
     match response {
         MlResponse::EmbeddingComplete { timings, .. }
+        | MlResponse::SemanticPrepared { timings, .. }
         | MlResponse::RerankComplete { timings, .. } => Some(timings),
         _ => None,
     }
 }
 
+fn add_preparation_timings(response: &mut MlResponse, preparation: &MlSemanticTimings) {
+    let timings = match response {
+        MlResponse::EmbeddingComplete { timings, .. }
+        | MlResponse::RerankComplete { timings, .. } => timings,
+        _ => return,
+    };
+    timings.model_load_ms += preparation.model_load_ms;
+    timings.model_load_cpu_ms += preparation.model_load_cpu_ms;
+    timings.cpu_ms += preparation.cpu_ms;
+    timings.request_total_ms += preparation.request_total_ms;
+}
+
 fn set_request_timeout(request: &mut MlRequest, timeout: Duration) {
     match request {
         MlRequest::Ocr { timeout_ms, .. }
+        | MlRequest::PrepareSemantic { timeout_ms, .. }
         | MlRequest::EmbedText { timeout_ms, .. }
         | MlRequest::EmbedImage { timeout_ms, .. }
         | MlRequest::Rerank { timeout_ms, .. } => *timeout_ms = duration_ms(timeout),
@@ -1694,6 +1953,7 @@ fn set_request_timeout(request: &mut MlRequest, timeout: Duration) {
         | MlRequest::Ping { .. }
         | MlRequest::InspectTokenization { .. }
         | MlRequest::SemanticStatus { .. }
+        | MlRequest::ReclaimSemantic { .. }
         | MlRequest::Unload { .. }
         | MlRequest::Shutdown { .. } => {}
     }
@@ -1706,6 +1966,7 @@ enum ExpectedResponse {
     Embedding,
     Tokenization,
     Rerank,
+    Prepared(MlSemanticSession),
     Status,
     Unloaded,
     ShuttingDown,
@@ -1720,6 +1981,8 @@ fn expected_response(request: &MlRequest) -> ExpectedResponse {
         MlRequest::InspectTokenization { .. } => ExpectedResponse::Tokenization,
         MlRequest::Rerank { .. } => ExpectedResponse::Rerank,
         MlRequest::SemanticStatus { .. } => ExpectedResponse::Status,
+        MlRequest::ReclaimSemantic { .. } => ExpectedResponse::Status,
+        MlRequest::PrepareSemantic { session, .. } => ExpectedResponse::Prepared(*session),
         MlRequest::Unload { .. } => ExpectedResponse::Unloaded,
         MlRequest::Shutdown { .. } => ExpectedResponse::ShuttingDown,
     }
@@ -1737,6 +2000,12 @@ fn response_matches_request(
         return false;
     }
     match (expected, response) {
+        (
+            ExpectedResponse::Prepared(session),
+            MlResponse::SemanticPrepared {
+                session: actual, ..
+            },
+        ) => session == *actual,
         (ExpectedResponse::Pong, MlResponse::Pong { .. })
         | (ExpectedResponse::Ocr, MlResponse::OcrComplete { .. })
         | (ExpectedResponse::Status, MlResponse::SemanticStatus { .. })
@@ -1790,6 +2059,7 @@ fn response_request_id(response: &MlResponse) -> Option<u64> {
         | MlResponse::TokenizationComplete { request_id, .. }
         | MlResponse::RerankComplete { request_id, .. }
         | MlResponse::SemanticStatus { request_id, .. }
+        | MlResponse::SemanticPrepared { request_id, .. }
         | MlResponse::Unloaded { request_id }
         | MlResponse::Error { request_id, .. }
         | MlResponse::ShuttingDown { request_id } => Some(*request_id),

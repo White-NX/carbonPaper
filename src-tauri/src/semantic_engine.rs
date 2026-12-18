@@ -4,7 +4,8 @@ use crate::ml_protocol::{MlError, MlErrorKind};
 use crate::ml_protocol::{MlImageInput, MlProvider, MlSemanticModel, MlSemanticSession};
 use crate::semantic_cancellation::RequestControl;
 use crate::semantic_models::{
-    resolve_semantic_model, ResolvedSemanticModel, SemanticPooling, SUPPORTED_SEMANTIC_MODELS,
+    estimated_cold_peak, read_model_cancellable, resolve_semantic_model_cancellable,
+    ResolvedSemanticModel, SemanticPooling, SUPPORTED_SEMANTIC_MODELS,
 };
 use crate::semantic_session_cache::SessionCache;
 use image::RgbImage;
@@ -126,8 +127,39 @@ impl SemanticEngine {
         self.sessions.clear();
     }
 
+    pub fn reclaim_sessions(&mut self) {
+        self.sessions.reclaim(
+            Instant::now(),
+            None,
+            crate::semantic_metrics::available_memory_bytes,
+        );
+    }
+
+    pub fn prepare_session(
+        &mut self,
+        kind: MlSemanticSession,
+        allow_recent_eviction: bool,
+    ) -> Result<SemanticInference<()>, MlError> {
+        let (model_load_ms, model_load_cpu_ms) =
+            self.ensure_loaded_with_policy(kind, allow_recent_eviction)?;
+        self.check_request()?;
+        Ok(SemanticInference {
+            value: (),
+            model_load_ms,
+            model_load_cpu_ms,
+            preprocess_ms: 0.0,
+            inference_ms: 0.0,
+        })
+    }
+
     pub fn begin_request(&mut self, control: Arc<RequestControl>) {
         self.request_control = Some(control);
+    }
+
+    pub fn end_request(&mut self) {
+        // Loaded tokenizers have no input-dependent cache. Release the previous
+        // request's cancellation/run-options state while retaining weights.
+        self.request_control = None;
     }
     fn check_request(&self) -> Result<(), MlError> {
         self.request_control.as_ref().map_or(Ok(()), |c| c.check())
@@ -304,6 +336,14 @@ impl SemanticEngine {
     }
 
     fn ensure_loaded(&mut self, kind: MlSemanticSession) -> Result<(f64, f64), MlError> {
+        self.ensure_loaded_with_policy(kind, true)
+    }
+
+    fn ensure_loaded_with_policy(
+        &mut self,
+        kind: MlSemanticSession,
+        allow_recent_eviction: bool,
+    ) -> Result<(f64, f64), MlError> {
         self.check_request()?;
         let model = kind.model();
         if !provider_supports_model(self.provider, model) {
@@ -315,20 +355,38 @@ impl SemanticEngine {
                 ),
             ));
         }
-        if self.sessions.prepare(
-            kind,
+        self.sessions.reclaim(
             Instant::now(),
-            crate::semantic_metrics::memory_pressure(),
-        ) {
+            Some(kind),
+            crate::semantic_metrics::available_memory_bytes,
+        );
+        if self.sessions.contains(kind) && self.sessions.prepare(kind, Instant::now(), false) {
             return Ok((0.0, 0.0));
         }
+        if !self.sessions.make_room_for_load(
+            Instant::now(),
+            estimated_cold_peak(kind),
+            allow_recent_eviction,
+            crate::semantic_metrics::available_memory_bytes,
+        ) {
+            return Err(MlError::new(
+                MlErrorKind::MemoryPressure,
+                "waiting_for_memory",
+            ));
+        }
+        self.sessions.prepare(kind, Instant::now(), false);
         let started = Instant::now();
         let cpu_started = crate::semantic_metrics::cpu_ms();
-        let mut resolved =
-            resolve_semantic_model(model, &self.models_root, &self.onnx_models_root)?;
+        let mut resolved = resolve_semantic_model_cancellable(
+            model,
+            &self.models_root,
+            &self.onnx_models_root,
+            || self.check_request(),
+        )?;
         self.check_request()?;
         if kind == MlSemanticSession::ChineseClipText {
-            resolved.model_path = crate::clip_text_model::prepare(&resolved)?;
+            resolved.model_path =
+                crate::clip_text_model::prepare_cancellable(&resolved, || self.check_request())?;
             self.check_request()?;
         }
         let tokenizer = load_tokenizer(&resolved)?;
@@ -343,8 +401,8 @@ impl SemanticEngine {
             &resolved,
             self.provider,
             self.dml_device_id,
+            || self.check_request(),
         )?;
-        self.check_request()?;
         validate_session_layout(&session, &resolved, kind)?;
         self.sessions.insert(
             kind,
@@ -356,6 +414,10 @@ impl SemanticEngine {
             },
             Instant::now(),
         );
+        // A valid session survives cancellation during ORT initialization.
+        // The originating request still rejects every task result, while its
+        // terminal response reports the session that the worker actually has.
+        self.check_request()?;
         Ok((
             elapsed_ms(started),
             crate::semantic_metrics::cpu_ms() - cpu_started,
@@ -385,6 +447,16 @@ fn load_tokenizer(resolved: &ResolvedSemanticModel) -> Result<Tokenizer, MlError
             ),
         )
     })?;
+    // Long-lived model sessions must not retain input strings in BPE/Unigram
+    // caches. Configure this once at load time, not by cloning models per run.
+    if matches!(
+        tokenizer.get_model(),
+        tokenizers::models::ModelWrapper::BPE(_) | tokenizers::models::ModelWrapper::Unigram(_)
+    ) {
+        let mut model = tokenizer.get_model().clone();
+        model.resize_cache(0);
+        tokenizer.with_model(model);
+    }
     tokenizer.with_padding(None);
     tokenizer.with_truncation(None).map_err(|error| {
         MlError::new(
@@ -576,7 +648,9 @@ fn load_session(
     resolved: &ResolvedSemanticModel,
     provider: MlProvider,
     dml_device_id: i32,
+    check: impl Fn() -> Result<(), MlError>,
 ) -> Result<Session, MlError> {
+    check()?;
     let default_optimization = if resolved.descriptor.model == MlSemanticModel::BgeRerankerV2M3 {
         GraphOptimizationLevel::All
     } else {
@@ -680,6 +754,7 @@ fn load_session(
         .unwrap_or_else(|_| "buffer".to_string())
         .to_ascii_lowercase();
     if load_mode == "path" {
+        check()?;
         builder
             .commit_from_file(&resolved.model_path)
             .map_err(|error| {
@@ -689,12 +764,8 @@ fn load_session(
                 )
             })
     } else {
-        let bytes = fs::read(&resolved.model_path).map_err(|error| {
-            MlError::new(
-                MlErrorKind::ModelMissing,
-                format!("failed to read {}: {error}", resolved.model_path.display()),
-            )
-        })?;
+        let bytes = read_model_cancellable(&resolved.model_path, &check)?;
+        check()?;
         builder.commit_from_memory(&bytes).map_err(|error| {
             MlError::new(
                 MlErrorKind::Inference,

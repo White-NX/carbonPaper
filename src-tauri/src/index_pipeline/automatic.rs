@@ -94,6 +94,7 @@ async fn run_quantum(runner: &mut impl QuantumRunner) -> TaskResult<ScheduledSli
     let mut batches = 0u32;
     let mut has_more = true;
     let mut processed = 0u64;
+    let mut queue_progress = 0u64;
     let mut run_maintenance = !runner.is_background();
     loop {
         if let Some(reason) = runner.stop_reason(batches > 0) {
@@ -105,30 +106,44 @@ async fn run_quantum(runner: &mut impl QuantumRunner) -> TaskResult<ScheduledSli
                 kind.as_str(), batches, runner.elapsed().as_millis(), reason.as_str(),
             );
             runner.finish().await;
-            return Ok(ScheduledSliceResult::complete(has_more).with_processed(processed));
+            return Ok(ScheduledSliceResult::complete(has_more)
+                .with_processed(processed)
+                .with_queue_progress(queue_progress));
         }
 
         // Check between requests so a changed feature setting parks the task
         // even after earlier progress. CLIP remains enabled by scheduler policy.
         if !runner.feature_enabled() {
-            return Ok(ScheduledSliceResult::skipped("disabled").with_processed(processed));
+            return Ok(ScheduledSliceResult::skipped("disabled")
+                .with_processed(processed)
+                .with_queue_progress(queue_progress));
         }
         let result = runner.run_request(run_maintenance, batches > 0).await?;
         run_maintenance = false;
         processed = processed.saturating_add(result.processed);
+        queue_progress = queue_progress.saturating_add(result.queue_progress);
         if let Some(reason) = result.skipped_reason {
             // A refused request does not complete the queue or run completion
             // work. Earlier commits remain valid and the task stays retryable.
             return Ok(if batches == 0 {
-                initial_skip(&reason).with_processed(processed)
+                initial_skip(&reason)
             } else {
-                ScheduledSliceResult::complete(has_more).with_processed(processed)
-            });
+                ScheduledSliceResult::skipped(reason)
+            }
+            .with_processed(processed)
+            .with_queue_progress(queue_progress));
+        }
+        if result.has_more && result.queue_progress == 0 {
+            return Ok(ScheduledSliceResult::skipped("index_no_progress")
+                .with_processed(processed)
+                .with_queue_progress(queue_progress));
         }
         batches = batches.saturating_add(1);
         has_more = result.has_more;
         if runner.is_background() {
-            return Ok(ScheduledSliceResult::complete(has_more).with_processed(processed));
+            return Ok(ScheduledSliceResult::complete(has_more)
+                .with_processed(processed)
+                .with_queue_progress(queue_progress));
         }
         if !has_more {
             tracing::info!(
@@ -138,7 +153,9 @@ async fn run_quantum(runner: &mut impl QuantumRunner) -> TaskResult<ScheduledSli
                 runner.elapsed().as_millis(),
             );
             runner.finish().await;
-            return Ok(ScheduledSliceResult::complete(false).with_processed(processed));
+            return Ok(ScheduledSliceResult::complete(false)
+                .with_processed(processed)
+                .with_queue_progress(queue_progress));
         }
     }
 }

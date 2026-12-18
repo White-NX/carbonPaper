@@ -563,7 +563,17 @@ pub async fn run_scheduled_slice(
         state.emit_progress(app);
     }
     let processed = result?.max(pending_before.saturating_sub(pending.max(0) as u64));
-    Ok(ScheduledSliceResult::complete(pending > 0).with_processed(processed))
+    Ok(scheduled_batch_result(manual, pending, processed))
+}
+
+fn scheduled_batch_result(manual: bool, pending: i64, processed: u64) -> ScheduledSliceResult {
+    if !manual && pending > 0 && processed == 0 {
+        // A successful empty automatic batch must not wake itself repeatedly
+        // while the same pending screenshots or dependencies remain.
+        ScheduledSliceResult::skipped("smart_cluster_no_progress")
+    } else {
+        ScheduledSliceResult::complete(pending > 0).with_processed(processed)
+    }
 }
 
 /// Whether a pass may run at all.
@@ -1813,6 +1823,30 @@ pub fn status_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_scoring_defers_a_stalled_backlog_without_changing_manual_results() {
+        let stalled = scheduled_batch_result(false, 5_000, 0);
+        assert!(stalled.has_more);
+        assert_eq!(
+            stalled.skipped_reason.as_deref(),
+            Some("smart_cluster_no_progress")
+        );
+        assert_eq!(stalled.processed, 0);
+
+        let progressing = scheduled_batch_result(false, 4_999, 1);
+        assert!(progressing.has_more);
+        assert!(progressing.skipped_reason.is_none());
+        assert_eq!(progressing.processed, 1);
+
+        let completed = scheduled_batch_result(false, 0, 0);
+        assert!(!completed.has_more);
+        assert!(completed.skipped_reason.is_none());
+
+        let manual = scheduled_batch_result(true, 5_000, 0);
+        assert!(manual.has_more);
+        assert!(manual.skipped_reason.is_none());
+    }
     use crate::storage::smart_cluster::CachedAnchorVector;
 
     fn scheduler_task(

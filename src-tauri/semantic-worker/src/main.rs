@@ -124,6 +124,7 @@ fn run() -> Result<(), String> {
         engine.begin_request(control.clone());
         if let Err(error) = control.check() {
             write_semantic_error(&mut writer, request_id, error, &engine)?;
+            engine.end_request();
             registry.finish(request_id);
             continue;
         }
@@ -136,7 +137,11 @@ fn run() -> Result<(), String> {
                 write_response(&mut writer, &MlResponse::ShuttingDown { request_id })?;
                 break;
             }
-            MlRequest::SemanticStatus { request_id } => {
+            MlRequest::SemanticStatus { request_id }
+            | MlRequest::ReclaimSemantic { request_id } => {
+                if matches!(request, MlRequest::ReclaimSemantic { .. }) {
+                    engine.reclaim_sessions();
+                }
                 let loaded = engine.loaded_model();
                 write_response(
                     &mut writer,
@@ -155,6 +160,34 @@ fn run() -> Result<(), String> {
                 engine.unload();
                 write_response(&mut writer, &MlResponse::Unloaded { request_id })?;
             }
+            MlRequest::PrepareSemantic {
+                request_id,
+                session,
+                allow_recent_eviction,
+                ..
+            } => match engine.prepare_session(session, allow_recent_eviction) {
+                Ok(result) => {
+                    if let Err(error) = control.check() {
+                        write_semantic_error(&mut writer, request_id, error, &engine)?;
+                    } else {
+                        write_response(
+                            &mut writer,
+                            &MlResponse::SemanticPrepared {
+                                request_id,
+                                session,
+                                timings: timings(&result, request_started, cpu_started),
+                                resident_sessions: engine.resident_sessions(),
+                            },
+                        )?;
+                    }
+                }
+                Err(error) => write_semantic_error(
+                    &mut writer,
+                    request_id,
+                    engine.request_error(error),
+                    &engine,
+                )?,
+            },
             MlRequest::InspectTokenization {
                 request_id,
                 model,
@@ -190,6 +223,7 @@ fn run() -> Result<(), String> {
                 Ok(result) => {
                     if let Err(error) = control.check() {
                         write_semantic_error(&mut writer, request_id, error, &engine)?;
+                        engine.end_request();
                         registry.finish(request_id);
                         continue;
                     }
@@ -222,6 +256,7 @@ fn run() -> Result<(), String> {
                 Ok(result) => {
                     if let Err(error) = control.check() {
                         write_semantic_error(&mut writer, request_id, error, &engine)?;
+                        engine.end_request();
                         registry.finish(request_id);
                         continue;
                     }
@@ -255,6 +290,7 @@ fn run() -> Result<(), String> {
                 Ok(result) => {
                     if let Err(error) = control.check() {
                         write_semantic_error(&mut writer, request_id, error, &engine)?;
+                        engine.end_request();
                         registry.finish(request_id);
                         continue;
                     }
@@ -287,6 +323,7 @@ fn run() -> Result<(), String> {
                 &engine,
             )?,
         }
+        engine.end_request();
         registry.finish(request_id);
     }
     engine.unload();

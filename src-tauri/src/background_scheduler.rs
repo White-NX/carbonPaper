@@ -298,6 +298,10 @@ pub struct ScheduledSliceResult {
     pub has_more: bool,
     pub processed: u64,
     pub skipped_reason: Option<String>,
+    /// Exclusions and requeues advance the business queue without encoding a
+    /// vector. This internal accounting does not change the command response.
+    #[serde(skip)]
+    pub(crate) queue_progress: u64,
 }
 
 impl ScheduledSliceResult {
@@ -307,11 +311,18 @@ impl ScheduledSliceResult {
             has_more,
             processed: 0,
             skipped_reason: None,
+            queue_progress: 0,
         }
     }
 
     pub(crate) fn with_processed(mut self, processed: u64) -> Self {
         self.processed = processed;
+        self.queue_progress = self.queue_progress.max(processed);
+        self
+    }
+
+    pub(crate) fn with_queue_progress(mut self, progress: u64) -> Self {
+        self.queue_progress = self.queue_progress.max(progress);
         self
     }
 
@@ -321,6 +332,7 @@ impl ScheduledSliceResult {
             has_more: true,
             processed: 0,
             skipped_reason: Some(reason.into()),
+            queue_progress: 0,
         }
     }
 }
@@ -794,13 +806,11 @@ async fn refresh_backlog(app: &AppHandle) {
     let count_storage = storage.clone();
     let counts = tokio::task::spawn_blocking(move || {
         let semantic = count_storage
-            .derived_index_backlog(DerivedIndexKind::SemanticText, 5)
-            .map(|backlog| backlog.ready)
-            .unwrap_or(0);
+            .has_ready_derived_index_jobs(DerivedIndexKind::SemanticText, 5)
+            .unwrap_or(false);
         let clip = count_storage
-            .derived_index_backlog(DerivedIndexKind::ClipImage, 5)
-            .map(|backlog| backlog.ready)
-            .unwrap_or(0);
+            .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, 5)
+            .unwrap_or(false);
         let smart = count_storage
             .count_smart_cluster_pending()
             .unwrap_or(0)
@@ -849,10 +859,10 @@ async fn refresh_backlog(app: &AppHandle) {
     // Pending ledger rows resume when the feature is enabled again.
     let semantic_consumers =
         crate::registry_config::get_bool("smart_cluster_enabled").unwrap_or(false);
-    if semantic > 0 && semantic_consumers {
+    if semantic && semantic_consumers {
         let _ = storage.enqueue_background_task_if_changed(TASK_SEMANTIC_INDEX, false, now_ms());
     }
-    if clip > 0 {
+    if clip {
         let _ = storage.enqueue_background_task_if_changed(TASK_CLIP_INDEX, false, now_ms());
     }
     // A disabled smart cluster feature must not enqueue scoring work, even when

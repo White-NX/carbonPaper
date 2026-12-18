@@ -18,6 +18,7 @@ mod ml_protocol;
 #[allow(dead_code)]
 #[path = "../ocr_layout.rs"]
 mod ocr_layout;
+#[allow(dead_code)] // Shared module; OCR uses CPU timing only.
 #[path = "../semantic_metrics.rs"]
 mod semantic_metrics;
 

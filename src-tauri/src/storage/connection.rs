@@ -173,6 +173,13 @@ pub(crate) struct ActivityGate {
     inner: Arc<ActivityGateInner>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForegroundReads {
+    Idle,
+    Recent,
+    Active,
+}
+
 impl ActivityGate {
     /// Reject new independent queries at the same admission lock used by
     /// maintenance. Existing readers retain their permits and drain normally.
@@ -278,16 +285,22 @@ impl ActivityGate {
         })
     }
 
-    pub(super) fn has_recent_foreground_activity(&self, within: Duration) -> bool {
+    pub(super) fn foreground_reads(&self, within: Duration) -> ForegroundReads {
         let state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        state.foreground_readers > 0
-            || state
-                .last_foreground_read_at
-                .is_some_and(|at| at.elapsed() < within)
+        if state.foreground_readers > 0 {
+            ForegroundReads::Active
+        } else if state
+            .last_foreground_read_at
+            .is_some_and(|at| at.elapsed() < within)
+        {
+            ForegroundReads::Recent
+        } else {
+            ForegroundReads::Idle
+        }
     }
 }
 
@@ -1062,16 +1075,29 @@ mod tests {
     fn background_readers_keep_maintenance_fencing_without_foreground_throttling() {
         let gate = ActivityGate::default();
         let background = gate.background_read("classification_cache_refresh");
-        assert!(!gate.has_recent_foreground_activity(Duration::from_secs(2)));
+        assert_eq!(
+            gate.foreground_reads(Duration::from_secs(2)),
+            ForegroundReads::Idle
+        );
         assert!(gate.try_write("maintenance").is_none());
         drop(background);
-        assert!(!gate.has_recent_foreground_activity(Duration::from_secs(2)));
+        assert_eq!(
+            gate.foreground_reads(Duration::from_secs(2)),
+            ForegroundReads::Idle
+        );
         drop(gate.try_write("maintenance_after_background").unwrap());
         let foreground = gate.read("image_query");
-        assert!(gate.has_recent_foreground_activity(Duration::from_secs(2)));
+        assert_eq!(
+            gate.foreground_reads(Duration::from_secs(2)),
+            ForegroundReads::Active
+        );
         assert!(gate.try_write("maintenance").is_none());
         drop(foreground);
-        assert!(gate.has_recent_foreground_activity(Duration::from_secs(2)));
+        assert_eq!(
+            gate.foreground_reads(Duration::from_secs(2)),
+            ForegroundReads::Recent
+        );
+        assert_eq!(gate.foreground_reads(Duration::ZERO), ForegroundReads::Idle);
     }
 
     #[test]

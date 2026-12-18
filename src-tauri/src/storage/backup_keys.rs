@@ -860,6 +860,8 @@ fn normalize_images(
     cancelled: &AtomicBool,
     missing_screenshots: &[database_snapshot::MissingScreenshot],
 ) -> Result<(), String> {
+    let bases = super::image_archive::backup_edges(conn)?;
+    let mut present = std::collections::HashSet::new();
     let mut declared_missing = HashMap::new();
     for missing in missing_screenshots {
         if relative_image_path(&missing.image_path)? != missing.image_path
@@ -942,10 +944,17 @@ fn normalize_images(
             return Err("Invalid screenshot content key".into());
         }
         let destination = if relative.contains(".enc") {
-            let _plaintext = Zeroizing::new(
+            let plaintext = Zeroizing::new(
                 decrypt_with_master_key(&key, &data)
                     .map_err(|_| "Screenshot authentication failed")?,
             );
+            if deleted == 0 {
+                super::image_archive::check_backup_record(
+                    &relative,
+                    &plaintext,
+                    bases.get(&rowid).copied(),
+                )?;
+            }
             relative.clone()
         } else {
             let encrypted = encrypt_with_master_key(&key, &data).map_err(|e| e.to_string())?;
@@ -966,6 +975,15 @@ fn normalize_images(
         )
         .map_err(|e| e.to_string())?;
         referenced.insert(destination.to_ascii_lowercase(), (rowid, wrapping));
+        if !bases.is_empty() {
+            present.insert(rowid);
+        }
+    }
+    if bases
+        .iter()
+        .any(|(child, base)| present.contains(child) && !present.contains(base))
+    {
+        return Err("Backup contains a screenshot delta without its base".into());
     }
     if !declared_missing.is_empty() {
         return Err("Missing screenshot inventory does not match the database and files".into());
@@ -991,6 +1009,11 @@ fn normalize_images(
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
+        if super::image_archive::logical(&relative) != relative
+            && !referenced.contains_key(&relative.to_ascii_lowercase())
+        {
+            return Err("Unreferenced screenshot archive file in backup".into());
+        }
         if relative.contains(".enc") {
             continue;
         }

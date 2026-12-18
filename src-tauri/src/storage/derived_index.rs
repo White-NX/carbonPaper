@@ -15,6 +15,9 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod orphans;
+pub(super) use orphans::ClipOrphanReconciliation;
+
 const MAX_SUBJECT_KEY_BYTES: usize = 1024;
 pub(super) const MAX_METADATA_BYTES: usize = 4096;
 const MAX_VECTOR_DIMENSIONS: usize = 65_536;
@@ -1261,22 +1264,7 @@ impl StorageState {
         let guard = self.get_connection_named("claimable_derived_index_jobs")?;
         let conn = guard.as_ref().ok_or("Database not initialized")?;
         let mut statement = conn
-            .prepare(&format!(
-                r#"
-                SELECT {JOB_ROW_COLUMNS}
-                FROM (
-                    SELECT {JOB_ROW_COLUMNS} FROM derived_index_jobs
-                    WHERE index_kind = ?1 AND status IN ('pending', 'waiting_for_auth')
-                      AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)
-                    UNION ALL
-                    SELECT {JOB_ROW_COLUMNS} FROM derived_index_jobs
-                    WHERE index_kind = ?1 AND status = 'failed' AND attempts < ?2
-                      AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)
-                )
-                ORDER BY updated_at, subject_key
-                LIMIT ?3
-                "#
-            ))
+            .prepare(&claimable_jobs_sql())
             .map_err(|error| format!("Failed to prepare claimable job query: {error}"))?;
         let rows = statement
             .query_map(
@@ -1290,6 +1278,30 @@ impl StorageState {
             job_record_from_row(index_kind, row)
         })
         .collect()
+    }
+
+    /// Scheduling only needs availability, not a count of every pending row.
+    /// The ordered partial index covers retry checks without reading job
+    /// payloads while looking for an eligible subject.
+    pub(crate) fn has_ready_derived_index_jobs(
+        &self,
+        index_kind: DerivedIndexKind,
+        max_attempts: u32,
+    ) -> Result<bool, String> {
+        let guard = self.get_connection_named("has_ready_derived_index_jobs")?;
+        let conn = guard.as_ref().ok_or("Database not initialized")?;
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS (
+                    SELECT 1 FROM derived_index_jobs
+                        INDEXED BY idx_derived_index_jobs_ready_order
+                    WHERE {READY_JOB_PREDICATE}
+                 )"
+            ),
+            params![index_kind.as_str(), max_attempts],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to inspect ready derived index jobs: {error}"))
     }
 
     /// Ledger depth, for the read path's backend diagnostic.
@@ -1532,43 +1544,6 @@ impl StorageState {
         .map_err(|error| format!("Failed to size the CLIP backfill: {error}"))
     }
 
-    /// CLIP subjects with no live screenshot behind them.
-    ///
-    /// Deliberately not an age query. The delete triggers already remove a row
-    /// when its screenshot goes, so this is the safety net for rows written
-    /// before those triggers existed — including every row the M2.5 step-7
-    /// migration imported for a screenshot deleted between the snapshot and the
-    /// commit.
-    pub fn list_orphaned_clip_image_subjects(&self, limit: u32) -> Result<Vec<String>, String> {
-        let limit = limit.clamp(1, 10_000);
-        let guard = self.get_connection_named("list_orphaned_clip_image_subjects")?;
-        let conn = guard.as_ref().ok_or("Database not initialized")?;
-        let mut statement = conn
-            .prepare(
-                r#"
-                SELECT t.subject_key
-                FROM (
-                    SELECT subject_key FROM derived_index_jobs
-                    WHERE index_kind = 'clip_image'
-                    UNION
-                    SELECT subject_key FROM derived_embeddings
-                    WHERE index_kind = 'clip_image'
-                ) t
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM screenshots s
-                     WHERE s.image_hash = t.subject_key AND s.is_deleted = 0
-                )
-                LIMIT ?1
-                "#,
-            )
-            .map_err(|error| format!("Failed to prepare orphaned CLIP subject query: {error}"))?;
-        let rows = statement
-            .query_map(params![limit], |row| row.get::<_, String>(0))
-            .map_err(|error| format!("Failed to query orphaned CLIP subjects: {error}"))?;
-        rows.collect::<rusqlite::Result<Vec<String>>>()
-            .map_err(|error| format!("Failed to read orphaned CLIP subject row: {error}"))
-    }
-
     /// Records that a subject has nothing to index, so the repair scan stops
     /// selecting it.
     ///
@@ -1596,7 +1571,7 @@ impl StorageState {
         spec: &DerivedIndexJobSpec,
         error_code: &str,
         error: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, TaskError> {
         validate_job_spec(spec)?;
         validate_required_text("error_code", error_code, MAX_METADATA_BYTES)?;
         validate_required_text("error", error, MAX_METADATA_BYTES)?;
@@ -1609,14 +1584,15 @@ impl StorageState {
         if !derived_subject_is_active(&tx, spec.index_kind, &spec.subject_key)? {
             return Ok(false);
         }
-        // A row that already describes this exact empty source is left alone.
+        // A terminal row describing this exact empty source is left alone.
+        // Pending rows must still leave the claimable queue.
         // The M2.4 migration deliberately copies a legacy Chroma vector for a
         // screenshot whose current SQLite text is empty — it cannot be
         // recomputed from nothing — and stamps it with this same fingerprint.
-        let contract_matches: Option<bool> = tx
+        let existing: Option<(String, bool)> = tx
             .query_row(
                 r#"
-                SELECT model_id = ?3 AND model_revision = ?4
+                SELECT status, model_id = ?3 AND model_revision = ?4
                        AND embedding_version = ?5 AND source_fingerprint = ?6
                 FROM derived_index_jobs
                 WHERE index_kind = ?1 AND subject_key = ?2
@@ -1629,12 +1605,17 @@ impl StorageState {
                     spec.embedding_version,
                     spec.source_fingerprint,
                 ],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|error| format!("Failed to inspect derived index job: {error}"))?;
-        if contract_matches == Some(true) {
-            return Ok(true);
+        if let Some((status, true)) = existing {
+            if matches!(status.as_str(), "completed" | "discarded") {
+                return Ok(true);
+            }
+            if status == "processing" {
+                return Err(TaskError::Paused("derived_job_busy"));
+            }
         }
         // Any vector still held describes a source that no longer exists, so it
         // must not stay query-visible.
@@ -1696,25 +1677,14 @@ impl StorageState {
         let tx = conn
             .transaction()
             .map_err(|error| format!("Failed to start derived deletion transaction: {error}"))?;
-        let vectors = tx
-            .execute(
-                "DELETE FROM derived_embeddings WHERE index_kind = ?1 AND subject_key = ?2",
-                params![index_kind.as_str(), subject_key],
-            )
-            .map_err(|error| format!("Failed to delete derived embedding: {error}"))?;
-        let jobs = tx
-            .execute(
-                "DELETE FROM derived_index_jobs WHERE index_kind = ?1 AND subject_key = ?2",
-                params![index_kind.as_str(), subject_key],
-            )
-            .map_err(|error| format!("Failed to delete derived index job: {error}"))?;
+        let removed = delete_derived_subject_rows(&tx, index_kind, subject_key)?;
         tx.commit()
             .map_err(|error| format!("Failed to commit derived deletion: {error}"))?;
         if let Some(epoch_before) = epoch_before {
             let epoch_after = read_derived_data_epoch(conn, index_kind)?;
             self.note_semantic_cache_removal(index_kind, subject_key, epoch_before, epoch_after);
         }
-        Ok(vectors > 0 || jobs > 0)
+        Ok(removed)
     }
 
     /// Invalidates rows that do not match the selected model contract. Stale
@@ -1792,6 +1762,22 @@ const JOB_ROW_COLUMNS: &str = "subject_key, status, error_code, error, attempts,
      next_retry_at, model_id, model_revision, embedding_version, source_fingerprint, \
      updated_at";
 
+const READY_JOB_PREDICATE: &str = "index_kind = ?1 \
+     AND status IN ('pending', 'waiting_for_auth', 'failed') \
+     AND (status != 'failed' OR attempts < ?2) \
+     AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)";
+
+fn claimable_jobs_sql() -> String {
+    // The first ordered entries must not require sorting every pending job
+    // before an automatic pass can claim its one subject.
+    format!(
+        "SELECT {JOB_ROW_COLUMNS}
+         FROM derived_index_jobs INDEXED BY idx_derived_index_jobs_ready_order
+         WHERE {READY_JOB_PREDICATE}
+         ORDER BY updated_at, subject_key LIMIT ?3"
+    )
+}
+
 /// One definition of "a worker could still pick this up", with `?2` bound to
 /// the retry budget. `waiting_for_auth` counts because the session it stalled
 /// on may have been unlocked since.
@@ -1863,6 +1849,22 @@ fn job_record_from_row(
         next_retry_at,
         updated_at,
     })
+}
+
+fn delete_derived_subject_rows(
+    conn: &rusqlite::Connection,
+    index_kind: DerivedIndexKind,
+    subject_key: &str,
+) -> Result<bool, String> {
+    let vectors = conn
+        .prepare_cached("DELETE FROM derived_embeddings WHERE index_kind = ?1 AND subject_key = ?2")
+        .and_then(|mut stmt| stmt.execute(params![index_kind.as_str(), subject_key]))
+        .map_err(|error| format!("Failed to delete derived embedding: {error}"))?;
+    let jobs = conn
+        .prepare_cached("DELETE FROM derived_index_jobs WHERE index_kind = ?1 AND subject_key = ?2")
+        .and_then(|mut stmt| stmt.execute(params![index_kind.as_str(), subject_key]))
+        .map_err(|error| format!("Failed to delete derived index job: {error}"))?;
+    Ok(vectors > 0 || jobs > 0)
 }
 
 pub(super) fn derived_subject_is_active(

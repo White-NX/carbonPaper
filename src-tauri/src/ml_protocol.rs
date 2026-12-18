@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const ML_PROTOCOL_VERSION: u32 = 4;
+pub const ML_PROTOCOL_VERSION: u32 = 5;
 pub const MAX_ML_HEADER_BYTES: usize = 1024 * 1024;
 pub const MAX_ML_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SEMANTIC_BATCH: usize = 32;
@@ -24,6 +24,7 @@ pub enum MlErrorKind {
     LimitExceeded,
     Timeout,
     Cancelled,
+    MemoryPressure,
     ModelMissing,
     ModelMismatch,
     ProviderUnavailable,
@@ -41,6 +42,7 @@ impl MlErrorKind {
             Self::LimitExceeded => "limit_exceeded",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
+            Self::MemoryPressure => "memory_pressure",
             Self::ModelMissing => "model_missing",
             Self::ModelMismatch => "model_mismatch",
             Self::ProviderUnavailable => "provider_unavailable",
@@ -97,6 +99,7 @@ impl MlError {
             "limit_exceeded" => MlErrorKind::LimitExceeded,
             "timeout" => MlErrorKind::Timeout,
             "cancelled" => MlErrorKind::Cancelled,
+            "memory_pressure" => MlErrorKind::MemoryPressure,
             "model_missing" => MlErrorKind::ModelMissing,
             "model_mismatch" => MlErrorKind::ModelMismatch,
             "provider_unavailable" => MlErrorKind::ProviderUnavailable,
@@ -158,6 +161,16 @@ pub enum MlSemanticSession {
 }
 
 impl MlSemanticSession {
+    pub fn estimated_resident_bytes(self) -> u64 {
+        let mib = match self {
+            Self::ChineseClipText => 160,
+            Self::ChineseClipImage => 240,
+            Self::MinilmL12 => 400,
+            Self::BgeSmallZh => 64,
+            Self::BgeRerankerV2M3 => 1024,
+        };
+        mib * 1024 * 1024
+    }
     pub fn for_text(model: MlSemanticModel) -> Self {
         match model {
             MlSemanticModel::ChineseClip => Self::ChineseClipText,
@@ -234,6 +247,18 @@ pub enum MlRequest {
     SemanticStatus {
         request_id: u64,
     },
+    /// Prepare one executable branch without consuming an inference quantum.
+    PrepareSemantic {
+        request_id: u64,
+        timeout_ms: u64,
+        session: MlSemanticSession,
+        #[serde(default)]
+        allow_recent_eviction: bool,
+    },
+    /// Release cold sessions under the worker's fresh memory measurements.
+    ReclaimSemantic {
+        request_id: u64,
+    },
     Unload {
         request_id: u64,
     },
@@ -253,6 +278,8 @@ impl MlRequest {
             | Self::InspectTokenization { request_id, .. }
             | Self::Rerank { request_id, .. }
             | Self::SemanticStatus { request_id }
+            | Self::PrepareSemantic { request_id, .. }
+            | Self::ReclaimSemantic { request_id }
             | Self::Unload { request_id }
             | Self::Shutdown { request_id } => *request_id,
         }
@@ -363,6 +390,12 @@ pub enum MlResponse {
         #[serde(default)]
         resident_sessions: Vec<MlSemanticSession>,
     },
+    SemanticPrepared {
+        request_id: u64,
+        session: MlSemanticSession,
+        timings: MlSemanticTimings,
+        resident_sessions: Vec<MlSemanticSession>,
+    },
     Unloaded {
         request_id: u64,
     },
@@ -414,6 +447,10 @@ pub fn read_request<R: Read>(reader: &mut R) -> Result<(MlRequest, Vec<u8>), MlE
         } => {
             validate_timeout(*timeout_ms)?;
             validate_text_batch(texts)?;
+            0
+        }
+        MlRequest::PrepareSemantic { timeout_ms, .. } => {
+            validate_timeout(*timeout_ms)?;
             0
         }
         MlRequest::InspectTokenization {
@@ -477,6 +514,10 @@ pub fn write_request<W: Write>(
         } => {
             validate_timeout(*timeout_ms)?;
             validate_text_batch(texts)?;
+            0
+        }
+        MlRequest::PrepareSemantic { timeout_ms, .. } => {
+            validate_timeout(*timeout_ms)?;
             0
         }
         MlRequest::InspectTokenization {
@@ -971,6 +1012,46 @@ mod tests {
                 .unwrap_err()
                 .kind
                 == MlErrorKind::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn preparation_frames_have_no_task_payload_and_enforce_the_timeout_contract() {
+        let mut request = MlRequest::PrepareSemantic {
+            request_id: 41,
+            timeout_ms: 10_000,
+            session: MlSemanticSession::ChineseClipImage,
+            allow_recent_eviction: false,
+        };
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, &request, &[]).unwrap();
+        let (decoded, body) = read_request(&mut std::io::Cursor::new(bytes)).unwrap();
+        assert!(matches!(
+            decoded,
+            MlRequest::PrepareSemantic {
+                request_id: 41,
+                session: MlSemanticSession::ChineseClipImage,
+                ..
+            }
+        ));
+        assert!(body.is_empty());
+        assert!(write_request(&mut Vec::new(), &request, &[1]).is_err());
+        if let MlRequest::PrepareSemantic { timeout_ms, .. } = &mut request {
+            *timeout_ms = MAX_ML_TIMEOUT_MS + 1;
+        }
+        assert_eq!(
+            write_request(&mut Vec::new(), &request, &[])
+                .unwrap_err()
+                .kind,
+            MlErrorKind::InvalidRequest
+        );
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(
+            read_request(&mut std::io::Cursor::new(wire))
+                .unwrap_err()
+                .kind,
+            MlErrorKind::InvalidRequest
         );
     }
 }

@@ -2,7 +2,7 @@
 //! This function exposes only a format number; it grants no access to content.
 use rusqlite::{functions::FunctionFlags, Connection, OptionalExtension};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 const KEY: &str = "storage_layout_version";
 
 pub(super) fn register_and_check(conn: &Connection) -> rusqlite::Result<()> {

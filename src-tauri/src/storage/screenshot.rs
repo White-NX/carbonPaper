@@ -7,7 +7,8 @@ use crate::credential_manager::{
 use chrono::{DateTime, Utc};
 use rand::RngCore;
 use roaring::RoaringBitmap;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -18,6 +19,9 @@ use super::{
     OcrResultInput, QueueScreenshotCandidate, SaveScreenshotRequest, SaveScreenshotResponse,
     SoftDeleteResult, SoftDeleteScreenshotsResult, StorageState,
 };
+
+mod dedup;
+pub(super) use dedup::DedupReconciliation;
 
 const MAX_OCR_POSTPROCESS_ATTEMPTS: i64 = 5;
 
@@ -2634,7 +2638,7 @@ impl StorageState {
                     "SELECT id, image_path
                      FROM screenshots
                      WHERE is_deleted = 0
-                     ORDER BY created_at ASC
+                     ORDER BY created_at ASC, id ASC
                      LIMIT ?1",
                 )
                 .map_err(|e| format!("Failed to prepare reclaim candidate query: {}", e))?;
@@ -2718,7 +2722,7 @@ impl StorageState {
                     "SELECT id, image_path
                      FROM screenshots
                      WHERE is_deleted = 0 AND created_at < ?1
-                     ORDER BY created_at ASC
+                     ORDER BY created_at ASC, id ASC
                      LIMIT ?2",
                 )
                 .map_err(|e| format!("Failed to prepare retention candidate query: {}", e))?;
@@ -2859,8 +2863,8 @@ impl StorageState {
             });
         }
 
-        let mut removals: std::collections::HashMap<String, RoaringBitmap> =
-            std::collections::HashMap::new();
+        let mut removals: std::collections::BTreeMap<String, RoaringBitmap> =
+            std::collections::BTreeMap::new();
         let mut delete_ids: Vec<i64> = Vec::with_capacity(rows.len());
         let mut retry_failures: Vec<OcrDeleteCleanupFailure> = Vec::new();
         let mut fallback_failures: Vec<OcrDeleteCleanupFailure> = Vec::new();
@@ -2978,9 +2982,18 @@ impl StorageState {
 
         let mut guard = self.get_connection_named("process_ocr_delete_queue_batch_write")?;
         let conn = guard.as_mut().unwrap();
-
+        let _cache_budget = if removals.is_empty() {
+            None
+        } else {
+            Some(
+                super::migration::bitmap_index::PostingsCacheBudget::new(conn)
+                    .map_err(|error| format!("Failed to configure OCR cleanup cache: {error}"))?,
+            )
+        };
+        // The cache budget borrows this mutex-owned connection through commit.
+        // unchecked_transaction still rejects nested transactions.
         let tx = conn
-            .transaction()
+            .unchecked_transaction()
             .map_err(|e| format!("Failed to start OCR cleanup transaction: {}", e))?;
 
         if !removals.is_empty() {
@@ -3086,18 +3099,20 @@ impl StorageState {
                  FROM delete_queue_screenshots q
                  LEFT JOIN screenshots s ON s.id = q.id
                  WHERE s.id IS NULL
-                    OR NOT EXISTS (
+                 OR (s.is_deleted=1 AND NOT EXISTS(SELECT 1 FROM image_archive_retry r WHERE r.id=q.id AND r.retry_at>unixepoch()) AND NOT EXISTS (
                         SELECT 1 FROM ocr_results o WHERE o.screenshot_id = q.id
-                    )
+                    ) AND (?2 OR NOT EXISTS(SELECT 1 FROM screenshots c
+                       WHERE c.archive_base=q.id AND c.archive_base>0 AND c.is_deleted=0)))
                  ORDER BY q.id ASC
                  LIMIT ?1",
             )
             .map_err(|e| format!("Failed to prepare screenshot queue read: {}", e))?;
 
         let rows: Vec<(i64, Option<String>, Option<String>)> = stmt
-            .query_map([safe_batch_size], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
+            .query_map(
+                params![safe_batch_size, self.is_silent_read_authorized()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .map_err(|e| format!("Failed to read screenshot queue rows: {}", e))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Failed to decode screenshot queue row: {}", e))?;
@@ -3148,29 +3163,45 @@ impl StorageState {
         for chunk in ids.chunks(500) {
             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
 
-            let sql_delete_screenshots =
-                format!("DELETE FROM screenshots WHERE id IN ({})", placeholders);
-            let params_screenshots: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-            let deleted = tx
-                .execute(&sql_delete_screenshots, params_screenshots.as_slice())
-                .map_err(|e| format!("Failed to hard-delete screenshots: {}", e))?;
-            deleted_screenshots += deleted;
-
-            let sql_delete_queue = format!(
-                "DELETE FROM delete_queue_screenshots WHERE id IN ({})",
-                placeholders
+            let sql_delete_screenshots = format!(
+                "DELETE FROM screenshots WHERE id IN ({placeholders})
+                 RETURNING page_icon_id, process_icon_id, link_set_id"
             );
-            let params_queue: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-            tx.execute(&sql_delete_queue, params_queue.as_slice())
+            let mut icons = HashSet::new();
+            let mut links = HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare_cached(&sql_delete_screenshots)
+                    .map_err(|e| format!("Failed to prepare screenshot deletion: {e}"))?;
+                let rows = stmt
+                    .query_map(params_from_iter(chunk), |row| {
+                        Ok((
+                            row.get::<_, Option<i64>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("Failed to hard-delete screenshots: {e}"))?;
+                for row in rows {
+                    let (page_icon, process_icon, link_set) = row
+                        .map_err(|e| format!("Failed to read deleted screenshot reference: {e}"))?;
+                    icons.extend(page_icon);
+                    icons.extend(process_icon);
+                    links.extend(link_set);
+                    deleted_screenshots += 1;
+                }
+            }
+
+            dedup::prune_deleted_references(&tx, &icons, &links)?;
+
+            let sql_delete_queue =
+                format!("DELETE FROM delete_queue_screenshots WHERE id IN ({placeholders})");
+            tx.execute(&sql_delete_queue, params_from_iter(chunk))
                 .map_err(|e| format!("Failed to clear screenshot queue rows: {}", e))?;
         }
 
         tx.commit()
             .map_err(|e| format!("Failed to commit screenshot cleanup: {}", e))?;
-
-        let _ = Self::cleanup_orphaned_dedup_entries(conn);
 
         Ok(deleted_screenshots)
     }
@@ -3387,18 +3418,6 @@ impl StorageState {
             .map_err(|e| format!("Failed to get link_set id: {}", e))?;
 
         Ok(id)
-    }
-
-    /// Clean up orphaned page_icons and link_sets entries after screenshot deletion.
-    pub(super) fn cleanup_orphaned_dedup_entries(conn: &Connection) -> Result<(), String> {
-        conn.execute_batch(
-              "DELETE FROM page_icons WHERE id NOT IN (
-                    SELECT page_icon_id FROM screenshots WHERE is_deleted = 0 AND page_icon_id IS NOT NULL
-                    UNION SELECT process_icon_id FROM screenshots WHERE is_deleted = 0 AND process_icon_id IS NOT NULL);
-               DELETE FROM link_sets WHERE id NOT IN (SELECT DISTINCT link_set_id FROM screenshots WHERE is_deleted = 0 AND link_set_id IS NOT NULL);"
-        )
-        .map_err(|e| format!("Failed to cleanup orphaned dedup entries: {}", e))?;
-        Ok(())
     }
 }
 

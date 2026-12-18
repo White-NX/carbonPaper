@@ -72,7 +72,7 @@ pub(crate) struct CaptureMetadata {
     pub document_identity: String,
 }
 
-pub(super) fn initialize(conn: &Connection, dataset: &str) -> Result<(), String> {
+pub(super) fn initialize(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS recap_objects (
         object_id TEXT PRIMARY KEY,dataset_id TEXT NOT NULL,slot TEXT NOT NULL,
@@ -81,8 +81,6 @@ pub(super) fn initialize(conn: &Connection, dataset: &str) -> Result<(), String>
         CREATE INDEX IF NOT EXISTS recap_objects_slot ON recap_objects(slot,state,created);",
     )
     .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM recap_objects WHERE dataset_id!=?1", [dataset])
-        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -241,11 +239,17 @@ impl ProcessingStaging {
     pub(super) fn make_recap_room(&self, incoming: u64) -> Result<bool, String> {
         let capacity = self.status().limits.capacity_bytes;
         loop {
-            let (used,oldest)=self.with_store(|s| {
-                let used:i64=s.connection.query_row("SELECT COALESCE(SUM(length(payload)),0) FROM (
-                    SELECT payload FROM staged_inputs UNION ALL SELECT payload FROM recap_objects)",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-                let oldest=s.connection.query_row("SELECT object_id FROM recap_objects WHERE slot!='config' ORDER BY created,object_id LIMIT 1",[],|r|r.get::<_,String>(0)).optional().map_err(|e|e.to_string())?;
-                Ok((used as u64,oldest))
+            let (used, oldest) = self.with_store(|s| {
+                let used = s.payload_bytes()?;
+                let oldest = if used.saturating_add(incoming) > capacity {
+                    s.connection
+                        .query_row(store::RECAP_EVICT_SQL, [], |r| r.get::<_, String>(0))
+                        .optional()
+                        .map_err(|e| e.to_string())?
+                } else {
+                    None
+                };
+                Ok((used, oldest))
             })?;
             if used.saturating_add(incoming) <= capacity {
                 return Ok(true);
@@ -401,10 +405,22 @@ impl ProcessingStaging {
             .capture_lock
             .lock()
             .map_err(|_| "staging lock poisoned")?;
-        let rows=self.with_store(|s| {
-            let mut stmt=s.connection.prepare("SELECT object_id,digest,slot FROM recap_objects WHERE state='preparing' ORDER BY created LIMIT 32").map_err(|e|e.to_string())?;
-            let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(|e|e.to_string())?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())
+        let rows = self.with_store(|s| {
+            let mut stmt = s
+                .connection
+                .prepare(store::RECAP_PREPARING_SQL)
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())
         })?;
         for (id, digest, slot) in rows {
             match self.activate_recap(&id, &digest, &slot) {

@@ -1,34 +1,45 @@
 //! Shared pacing for online rewrites. A permit is acquired before database or
 //! maintenance locks; its next delay is paid only after those locks are released.
-use super::connection::ActivityGate;
+use super::connection::{ActivityGate, ForegroundReads};
 use rusqlite::{ffi, types::ValueRef, Connection};
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const IDLE_BYTES_PER_SECOND: u64 = 16 * 1024 * 1024;
-const FOREGROUND_BYTES_PER_SECOND: u64 = 4 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
 const FOREGROUND_WINDOW: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy)]
-struct IoAccounting {
-    bytes: u64,
-    complete: bool,
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct RewriteIo {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub active_time: Duration,
+    incomplete: bool,
 }
 
 thread_local! {
     // A synchronous rewrite permit cannot leave its owning thread. Database
     // guards on other threads never add foreground/capture I/O to this batch.
-    static REWRITE_IO: Cell<Option<IoAccounting>> = const { Cell::new(None) };
+    static REWRITE_IO: Cell<Option<RewriteIo>> = const { Cell::new(None) };
 }
 
-fn update_io(update: impl FnOnce(&mut IoAccounting)) {
+fn update_io(update: impl FnOnce(&mut RewriteIo)) {
     REWRITE_IO.with(|slot| {
         if let Some(mut accounting) = slot.get() {
             update(&mut accounting);
             slot.set(Some(accounting));
         }
+    });
+}
+
+/// Wall time within file/SQLite operations that did I/O. This includes cached
+/// transfers and SQLCipher page processing, and excludes waits for the DB mutex.
+pub(super) fn charge_io(read_bytes: u64, write_bytes: u64, active_time: Duration) {
+    update_io(|io| {
+        io.read_bytes = io.read_bytes.saturating_add(read_bytes);
+        io.write_bytes = io.write_bytes.saturating_add(write_bytes);
+        io.active_time += active_time;
     });
 }
 
@@ -73,12 +84,12 @@ impl ConnectionIoSample {
             })
         });
         if sample.is_none() {
-            update_io(|accounting| accounting.complete = false);
+            update_io(|io| io.incomplete = true);
         }
         sample
     }
 
-    pub(super) fn finish(self, conn: Option<&Connection>) {
+    pub(super) fn finish(self, conn: Option<&Connection>, held: Duration) {
         let after = conn.and_then(|conn| {
             // A database replacement must never mix counters from two files.
             // SAFETY: the guard still owns the currently live connection.
@@ -87,22 +98,19 @@ impl ConnectionIoSample {
             }
             page_counters(conn)
         });
-        update_io(|accounting| {
-            if let Some(after) = after {
-                let reads = u64::from(after[0].wrapping_sub(self.before[0]));
-                let writes = u64::from(after[1].wrapping_sub(self.before[1]));
-                // Cache misses are logical page reads, including OS cache hits.
-                // Reserve three transfers per write for journal/WAL and later
-                // checkpoint traffic. This is a conservative page-I/O estimate,
-                // not a physical-disk counter or a filesystem throughput cap.
-                let bytes = reads
-                    .saturating_add(writes.saturating_mul(3))
-                    .saturating_mul(self.page_bytes);
-                accounting.bytes = accounting.bytes.saturating_add(bytes);
-            } else {
-                accounting.complete = false;
+        if let Some(after) = after {
+            let reads = u64::from(after[0].wrapping_sub(self.before[0]));
+            let writes = u64::from(after[1].wrapping_sub(self.before[1]));
+            // Cache misses are logical page reads, including OS cache hits.
+            // Reserve three transfers per write for journal/WAL and later
+            // checkpoint traffic. This is a conservative page-I/O estimate,
+            // not a physical-disk counter or a filesystem throughput cap.
+            if reads != 0 || writes != 0 {
+                charge_io(reads * self.page_bytes, writes * 3 * self.page_bytes, held);
             }
-        });
+        } else {
+            update_io(|io| io.incomplete = true);
+        }
     }
 }
 
@@ -128,14 +136,29 @@ fn page_counters(conn: &Connection) -> Option<[u32; 2]> {
 
 #[derive(Default)]
 struct BudgetState {
-    next_batch: Option<Instant>,
+    finished: Option<Instant>,
+    idle_rest: Duration,
+    recent_rest: Duration,
+    active_rest: Duration,
 }
 
 impl BudgetState {
-    fn charge(&mut self, now: Instant, elapsed: Duration, usage: RewriteUsage, foreground: bool) {
-        // Every completed batch schedules a finite wait, without accumulated
-        // idle credit or a foreground gate that could indefinitely stop progress.
-        self.next_batch = Some(now + batch_delay(elapsed, usage, foreground));
+    fn charge(&mut self, now: Instant, elapsed: Duration, usage: RewriteUsage) {
+        self.finished = Some(now);
+        self.idle_rest = batch_delay(elapsed, usage, ForegroundReads::Idle);
+        self.recent_rest = batch_delay(elapsed, usage, ForegroundReads::Recent);
+        self.active_rest = batch_delay(elapsed, usage, ForegroundReads::Active);
+    }
+
+    fn remaining(&self, now: Instant, reads: ForegroundReads) -> Duration {
+        let rest = match reads {
+            ForegroundReads::Active => self.active_rest,
+            ForegroundReads::Recent => self.recent_rest,
+            ForegroundReads::Idle => self.idle_rest,
+        };
+        self.finished.map_or(Duration::ZERO, |finished| {
+            rest.saturating_sub(now.saturating_duration_since(finished))
+        })
     }
 }
 
@@ -145,17 +168,18 @@ pub(super) struct RewriteBudget {
 }
 
 impl RewriteBudget {
-    pub(super) fn acquire<'a>(&'a self, activity: &'a ActivityGate) -> Option<RewritePermit<'a>> {
+    pub(super) fn acquire(&self, activity: &ActivityGate) -> Option<RewritePermit<'_>> {
+        let queued = Instant::now();
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let queue_wait = queued.elapsed();
         loop {
             if crate::IS_QUITTING.load(Ordering::Relaxed)
                 || crate::IS_UPDATING.load(Ordering::Relaxed)
             {
                 return None;
             }
-            let delay = state.next_batch.map_or(Duration::ZERO, |next| {
-                next.saturating_duration_since(Instant::now())
-            });
+            let delay =
+                state.remaining(Instant::now(), activity.foreground_reads(FOREGROUND_WINDOW));
             if delay.is_zero() {
                 break;
             }
@@ -163,14 +187,11 @@ impl RewriteBudget {
         }
         REWRITE_IO.with(|slot| {
             debug_assert!(slot.get().is_none(), "rewrite permits cannot be nested");
-            slot.set(Some(IoAccounting {
-                bytes: 0,
-                complete: true,
-            }));
+            slot.set(Some(RewriteIo::default()));
         });
         Some(RewritePermit {
             state,
-            activity,
+            queue_wait,
             started: Instant::now(),
             cpu_before: thread_cpu_time(),
         })
@@ -179,7 +200,7 @@ impl RewriteBudget {
 
 #[derive(Clone, Copy)]
 pub(super) struct RewriteUsage {
-    pub(super) io_bytes: Option<u64>,
+    pub(super) io: RewriteIo,
     pub(super) cpu_time: Option<Duration>,
 }
 
@@ -187,7 +208,7 @@ pub(super) struct RewriteUsage {
 /// database or maintenance lock. MutexGuard also keeps accounting on one thread.
 pub(super) struct RewritePermit<'a> {
     state: MutexGuard<'a, BudgetState>,
-    activity: &'a ActivityGate,
+    pub(super) queue_wait: Duration,
     started: Instant,
     cpu_before: Option<Duration>,
 }
@@ -195,10 +216,9 @@ pub(super) struct RewritePermit<'a> {
 impl RewritePermit<'_> {
     pub(super) fn usage(&self) -> RewriteUsage {
         RewriteUsage {
-            io_bytes: REWRITE_IO.with(|slot| {
-                slot.get()
-                    .and_then(|accounting| accounting.complete.then_some(accounting.bytes))
-            }),
+            io: REWRITE_IO
+                .with(Cell::get)
+                .expect("live rewrite permit owns I/O accounting"),
             cpu_time: self
                 .cpu_before
                 .zip(thread_cpu_time())
@@ -211,36 +231,36 @@ impl Drop for RewritePermit<'_> {
     fn drop(&mut self) {
         let usage = self.usage();
         REWRITE_IO.with(|slot| slot.set(None));
-        self.state.charge(
-            Instant::now(),
-            self.started.elapsed(),
-            usage,
-            self.activity
-                .has_recent_foreground_activity(FOREGROUND_WINDOW),
-        );
+        self.state
+            .charge(Instant::now(), self.started.elapsed(), usage);
     }
 }
 
-fn batch_delay(elapsed: Duration, usage: RewriteUsage, foreground: bool) -> Duration {
-    let (bytes_per_second, cpu_interval_multiplier, minimum_rest) = if foreground {
-        (FOREGROUND_BYTES_PER_SECOND, 4, Duration::from_millis(25))
-    } else {
-        (IDLE_BYTES_PER_SECOND, 2, Duration::from_millis(10))
+fn batch_delay(elapsed: Duration, usage: RewriteUsage, reads: ForegroundReads) -> Duration {
+    // Share one core and measured I/O service time in quarters. A completed
+    // query leaves headroom for the next one without reserving the active
+    // reader's entire share. Writes also reserve journal/checkpoint bandwidth.
+    let (duty_quarters, read_rate, write_rate, minimum_rest_ms) = match reads {
+        ForegroundReads::Active => (1, 16 * MIB, 4 * MIB, 10),
+        ForegroundReads::Recent => (2, 32 * MIB, 8 * MIB, 5),
+        ForegroundReads::Idle => (3, 64 * MIB, 16 * MIB, 2),
     };
-    // Target 50%/25% of one CPU core. Lock and CNG waits already provide rest;
-    // only CPU work or owned page I/O can require an additional delay. Missing
-    // counters conservatively fall back to wall time for that resource.
-    let fallback_interval = elapsed.saturating_mul(cpu_interval_multiplier);
-    let cpu_interval = usage.cpu_time.map_or(fallback_interval, |cpu| {
-        cpu.saturating_mul(cpu_interval_multiplier)
+    let duty_interval = |active: Duration| active.saturating_mul(4) / duty_quarters;
+    let cpu = duty_interval(usage.cpu_time.unwrap_or(elapsed));
+    let io = duty_interval(if usage.io.incomplete {
+        elapsed
+    } else {
+        usage.io.active_time
     });
-    let io_interval = usage.io_bytes.map_or(fallback_interval, |bytes| {
-        Duration::from_secs_f64(bytes as f64 / bytes_per_second as f64)
-    });
-    cpu_interval
-        .max(io_interval)
+    // Fast OS-cache hits still transfer bytes and churn the file/page working
+    // set. A byte budget keeps them bounded even when service time is tiny.
+    let reads = Duration::from_secs_f64(usage.io.read_bytes as f64 / read_rate as f64);
+    let writes = Duration::from_secs_f64(usage.io.write_bytes as f64 / write_rate as f64);
+    cpu.max(io)
+        .max(reads)
+        .max(writes)
         .saturating_sub(elapsed)
-        .max(minimum_rest)
+        .max(Duration::from_millis(minimum_rest_ms))
 }
 
 fn thread_cpu_time() -> Option<Duration> {
@@ -326,7 +346,11 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(permit.usage().io_bytes, Some(0));
+        let io_bytes = || {
+            let io = permit.usage().io;
+            io.read_bytes + io.write_bytes
+        };
+        assert_eq!(io_bytes(), 0);
         {
             let guard = storage.get_connection_named("rewrite_reader").unwrap();
             // Blob length can be answered from cached record headers. Force a
@@ -344,7 +368,8 @@ mod tests {
                 .unwrap();
             assert_eq!(bytes, 64 * 4096);
         }
-        let owned_bytes = permit.usage().io_bytes.unwrap();
+        let owned_bytes = io_bytes();
+        assert!(permit.usage().io.active_time > Duration::ZERO);
         assert!(
             owned_bytes > 0,
             "bounded SQLite cache must report owned page reads"
@@ -365,7 +390,7 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(permit.usage().io_bytes, Some(owned_bytes));
+        assert_eq!(io_bytes(), owned_bytes);
         {
             let guard = storage.get_connection_named("rewrite_writer").unwrap();
             guard
@@ -377,42 +402,53 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(permit.usage().io_bytes.unwrap() > owned_bytes);
+        assert!(io_bytes() > owned_bytes);
     }
 
     #[test]
     fn waiting_for_locks_or_cng_does_not_generate_more_cpu_debt() {
         let busy = RewriteUsage {
-            cpu_time: Some(Duration::from_millis(100)),
-            io_bytes: Some(0),
+            cpu_time: Some(Duration::from_millis(90)),
+            io: RewriteIo::default(),
         };
         assert_eq!(
-            batch_delay(Duration::from_millis(100), busy, false),
-            Duration::from_millis(100)
+            batch_delay(Duration::from_millis(100), busy, ForegroundReads::Idle),
+            Duration::from_millis(20)
         );
         assert_eq!(
-            batch_delay(Duration::from_millis(100), busy, true),
-            Duration::from_millis(300)
+            batch_delay(Duration::from_millis(100), busy, ForegroundReads::Active),
+            Duration::from_millis(260)
         );
         assert_eq!(
-            batch_delay(Duration::from_secs(1), busy, false),
+            batch_delay(Duration::from_secs(1), busy, ForegroundReads::Idle),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            batch_delay(Duration::from_secs(1), busy, ForegroundReads::Active),
             Duration::from_millis(10)
-        );
-        assert_eq!(
-            batch_delay(Duration::from_secs(1), busy, true),
-            Duration::from_millis(25)
         );
 
         let unavailable = RewriteUsage {
             cpu_time: None,
-            io_bytes: None,
+            io: RewriteIo {
+                incomplete: true,
+                ..Default::default()
+            },
         };
         assert_eq!(
-            batch_delay(Duration::from_millis(200), unavailable, false),
-            Duration::from_millis(200)
+            batch_delay(
+                Duration::from_millis(210),
+                unavailable,
+                ForegroundReads::Idle
+            ),
+            Duration::from_millis(70)
         );
         assert_eq!(
-            batch_delay(Duration::from_millis(200), unavailable, true),
+            batch_delay(
+                Duration::from_millis(200),
+                unavailable,
+                ForegroundReads::Active
+            ),
             Duration::from_millis(600)
         );
     }
@@ -422,22 +458,90 @@ mod tests {
         let now = Instant::now();
         let elapsed = Duration::from_millis(100);
         let usage = RewriteUsage {
-            io_bytes: Some(16 * 1024 * 1024),
+            io: RewriteIo {
+                write_bytes: 16 * 1024 * 1024,
+                ..Default::default()
+            },
             cpu_time: Some(Duration::ZERO),
         };
         let mut state = BudgetState::default();
-        state.charge(now, elapsed, usage, false);
-        assert_eq!(state.next_batch.unwrap() - now, Duration::from_millis(900));
-        let after_idle = now + Duration::from_secs(3600);
-        state.charge(after_idle, elapsed, usage, false);
+        state.charge(now, elapsed, usage);
         assert_eq!(
-            state.next_batch.unwrap() - after_idle,
+            state.remaining(now, ForegroundReads::Idle),
             Duration::from_millis(900)
         );
-        state.charge(after_idle, elapsed, usage, true);
         assert_eq!(
-            state.next_batch.unwrap() - after_idle,
+            state.remaining(now, ForegroundReads::Active),
             Duration::from_millis(3900)
+        );
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            state.remaining(later, ForegroundReads::Recent),
+            Duration::from_millis(900)
+        );
+        assert_eq!(
+            state.remaining(later, ForegroundReads::Idle),
+            Duration::ZERO
+        );
+        assert_eq!(
+            state.remaining(later, ForegroundReads::Active),
+            Duration::from_millis(2900)
+        );
+        let after_idle = now + Duration::from_secs(3600);
+        assert_eq!(
+            state.remaining(after_idle, ForegroundReads::Active),
+            Duration::ZERO
+        );
+        state.charge(after_idle, elapsed, usage);
+        assert_eq!(
+            state.remaining(after_idle, ForegroundReads::Idle),
+            Duration::from_millis(900)
+        );
+    }
+
+    #[test]
+    fn large_cached_reads_pay_a_byte_budget_and_slow_storage_still_pays_service_time() {
+        let delay = |service_ms, elapsed_ms, foreground| {
+            batch_delay(
+                Duration::from_millis(elapsed_ms),
+                RewriteUsage {
+                    io: RewriteIo {
+                        read_bytes: 176 * 1024 * 1024,
+                        active_time: Duration::from_millis(service_ms),
+                        ..Default::default()
+                    },
+                    cpu_time: Some(Duration::ZERO),
+                },
+                foreground,
+            )
+        };
+        assert_eq!(
+            delay(6, 20, ForegroundReads::Idle),
+            Duration::from_millis(2730)
+        );
+        assert_eq!(
+            delay(6, 20, ForegroundReads::Active),
+            Duration::from_millis(10980)
+        );
+        assert_eq!(
+            delay(300, 300, ForegroundReads::Idle),
+            Duration::from_millis(2450)
+        );
+        assert_eq!(
+            delay(300, 300, ForegroundReads::Recent),
+            Duration::from_millis(5200)
+        );
+        assert_eq!(
+            delay(300, 300, ForegroundReads::Active),
+            Duration::from_millis(10700)
+        );
+        assert_eq!(
+            delay(6000, 6000, ForegroundReads::Idle),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            delay(6000, 6000, ForegroundReads::Active),
+            Duration::from_secs(18)
         );
     }
 }
