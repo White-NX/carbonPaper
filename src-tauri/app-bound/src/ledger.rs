@@ -6,18 +6,29 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
+mod accounting;
 mod agent_access;
 mod recap;
 mod storage_keys;
 
-const USAGE_SQL: &str = "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM (
-    SELECT bytes FROM tasks WHERE owner=?1 AND state!='retired'
-    UNION ALL SELECT bytes FROM recap_objects WHERE owner=?1 AND state!='retired')";
+const USAGE_SQL: &str = "SELECT active_tasks,active_bytes FROM broker_usage WHERE owner=?1";
 const EXPIRE_TASKS_SQL: &str = "UPDATE tasks SET state='retired',key_blob=NULL
-    WHERE owner=?1 AND state!='retired'
-    AND (expires<=?2 OR (state='prepared' AND prepared_until<=?2))";
+    WHERE owner=?1 AND state!='retired' AND expires<=?2";
+const EXPIRE_PREPARED_TASKS_SQL: &str = "UPDATE tasks SET state='retired',key_blob=NULL
+    WHERE owner=?1 AND state='prepared' AND prepared_until<=?2";
 const PRUNE_TASKS_SQL: &str = "DELETE FROM tasks
     WHERE owner=?1 AND state='retired' AND expires<?2";
+const OLDEST_OBJECT_SQL: &str = "SELECT id,is_recap FROM (
+    SELECT id,created,0 AS is_recap FROM (
+        SELECT id,created FROM tasks INDEXED BY broker_tasks_fifo
+        WHERE owner=?1 AND state!='retired' ORDER BY created,id LIMIT 1
+    )
+    UNION ALL SELECT id,created,1 AS is_recap FROM (
+        SELECT id,created FROM recap_objects INDEXED BY recap_objects_fifo
+        WHERE owner=?1 AND state!='retired' AND slot!='config'
+        ORDER BY created,id LIMIT 1
+    )
+) ORDER BY created,id LIMIT 1";
 
 #[derive(Debug, Clone)]
 pub struct Principal {
@@ -83,8 +94,6 @@ impl Ledger {
                 bytes INTEGER NOT NULL, UNIQUE(owner, dataset, screenshot_id)
             );
             CREATE INDEX IF NOT EXISTS broker_tasks_owner ON tasks(owner, state, created);
-            CREATE INDEX IF NOT EXISTS broker_tasks_live
-                ON tasks(owner,state,expires,prepared_until,bytes,created) WHERE state!='retired';
             CREATE INDEX IF NOT EXISTS broker_tasks_retired_expiry
                 ON tasks(owner,expires) WHERE state='retired';
             CREATE TABLE IF NOT EXISTS leases (
@@ -115,6 +124,7 @@ impl Ledger {
         Self::init_recap(&conn)?;
         Self::init_storage_keys(&conn)?;
         Self::init_agent_access(&conn)?;
+        accounting::initialize(&conn)?;
         Ok(Self { conn })
     }
 
@@ -808,6 +818,7 @@ impl Ledger {
     fn reap(conn: &Connection, sid: &str, now: i64, limits: Limits) -> Result<()> {
         Self::reap_recap(conn, sid, now)?;
         db(conn.execute(EXPIRE_TASKS_SQL, params![sid, now]))?;
+        db(conn.execute(EXPIRE_PREPARED_TASKS_SQL, params![sid, now]))?;
         Self::make_room(conn, sid, 0, limits.capacity_bytes)?;
         // Unknown IDs fail closed too, so old tombstones can be reclaimed once
         // no valid input grant could survive. Keys are never reconstructed.
@@ -887,10 +898,9 @@ impl Ledger {
             {
                 return Ok(());
             }
-            let oldest: Option<(String, bool)> = db(conn.query_row("SELECT id,is_recap FROM (
-                SELECT id,created,0 AS is_recap FROM tasks WHERE owner=?1 AND state!='retired'
-                UNION ALL SELECT id,created,1 AS is_recap FROM recap_objects WHERE owner=?1 AND state!='retired' AND slot!='config'
-                ) ORDER BY created,id LIMIT 1", [sid], |r| Ok((r.get(0)?,r.get(1)?))).optional())?;
+            let oldest: Option<(String, bool)> = db(conn
+                .query_row(OLDEST_OBJECT_SQL, [sid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional())?;
             let Some((id, is_recap)) = oldest else {
                 return Err(BrokerError::LimitExceeded);
             };
@@ -913,6 +923,10 @@ impl Ledger {
 #[cfg(test)]
 #[path = "ledger/recap_tests.rs"]
 mod recap_tests;
+
+#[cfg(test)]
+#[path = "ledger/maintenance_tests.rs"]
+mod maintenance_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1008,10 +1022,18 @@ mod tests {
         assert!(acquire(&mut ledger, &who, &task.task.task_id, Consumer::Clip, 103).is_ok());
 
         for (sql, indexes) in [
-            (USAGE_SQL, &["broker_tasks_live", "recap_objects_live"][..]),
+            (USAGE_SQL, &["sqlite_autoindex_broker_usage_1"][..]),
             (EXPIRE_TASKS_SQL, &["broker_tasks_live"][..]),
+            (
+                EXPIRE_PREPARED_TASKS_SQL,
+                &["broker_tasks_prepare_expiry"][..],
+            ),
             (PRUNE_TASKS_SQL, &["broker_tasks_retired_expiry"][..]),
             (recap::EXPIRE_RECAP_SQL, &["recap_objects_live"][..]),
+            (
+                recap::EXPIRE_PREPARED_RECAP_SQL,
+                &["recap_objects_prepare_expiry"][..],
+            ),
             (
                 recap::PRUNE_RECAP_SQL,
                 &["recap_objects_retired_created"][..],

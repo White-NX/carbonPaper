@@ -1,5 +1,155 @@
 use super::*;
 
+#[test]
+fn insufficient_cold_start_memory_defers_before_a_worker_is_created_and_is_not_a_model_failure() {
+    let state = SemanticRuntimeState::new();
+    let session = MlSemanticSession::MinilmL12;
+    assert!(matches!(
+        state.check_initial_model_memory(
+            session,
+            Some(crate::semantic_metrics::MEMORY_RESERVE_BYTES)
+        ),
+        Err(TaskError::Paused("waiting_for_memory"))
+    ));
+    assert!(state.inner.lock().unwrap().process.is_none());
+    assert!(state
+        .check_initial_model_memory(session, Some(u64::MAX))
+        .is_ok());
+    assert!(matches!(
+        semantic_worker_error("memory_pressure", "ignored diagnostic".into()),
+        TaskError::Paused("waiting_for_memory")
+    ));
+    assert_eq!(
+        semantic_worker_error("inference", "waiting_for_memory".into()).worker_kind(),
+        Some(MlErrorKind::Inference)
+    );
+}
+
+#[tokio::test]
+async fn a_short_warm_unit_hands_off_external_work_at_its_boundary_and_keeps_foreground_preemption()
+{
+    let state = Arc::new(SemanticRuntimeState::new());
+    let lease = ExecutionLease::new("clip_index", ExecutionProfile::Idle, 100);
+    let watch = background_policy::EXECUTION
+        .scope(lease.clone(), async {
+            RequestWatch::new(Instant::now() + Duration::from_secs(5))
+        })
+        .await;
+    let external = state.external_background_lease();
+    assert!(watch.check_with_external_handoff(&state, true).is_ok());
+    assert_eq!(lease.reason(), None);
+    assert!(matches!(
+        watch.check(&state),
+        Err(TaskError::Paused("external_background_request"))
+    ));
+    drop(external);
+
+    let lease = ExecutionLease::new("clip_index", ExecutionProfile::Idle, 100);
+    let watch = background_policy::EXECUTION
+        .scope(lease, async {
+            RequestWatch::new(Instant::now() + Duration::from_secs(5))
+        })
+        .await;
+    let _foreground = state.foreground_lease();
+    assert!(matches!(
+        watch.check_with_external_handoff(&state, true),
+        Err(TaskError::Paused("foreground_request"))
+    ));
+}
+
+#[tokio::test]
+async fn interrupted_cold_loads_back_off_automatic_retries_without_delaying_manual_search() {
+    let state = SemanticRuntimeState::new();
+    let session = MlSemanticSession::MinilmL12;
+    state.defer_cold_retry(MlProvider::Cpu, session);
+    let lease = ExecutionLease::new("semantic_index", ExecutionProfile::Idle, 100);
+    let automatic = background_policy::EXECUTION
+        .scope(lease, async {
+            RequestWatch::new(Instant::now() + Duration::from_secs(5))
+        })
+        .await;
+    assert!(matches!(
+        state.check_cold_retry(MlProvider::Cpu, session, &automatic),
+        Err(TaskError::Paused("waiting_for_resident_model"))
+    ));
+    let manual = RequestWatch::new(Instant::now() + Duration::from_secs(5));
+    assert!(state
+        .check_cold_retry(MlProvider::Cpu, session, &manual)
+        .is_ok());
+    state.clear_cold_retry(MlProvider::Cpu, session);
+    assert!(state
+        .check_cold_retry(MlProvider::Cpu, session, &automatic)
+        .is_ok());
+}
+
+#[test]
+fn prepared_responses_match_the_exact_branch_and_preserve_combined_timings() {
+    let request = MlRequest::PrepareSemantic {
+        request_id: 71,
+        timeout_ms: 10_000,
+        session: MlSemanticSession::ChineseClipImage,
+        allow_recent_eviction: false,
+    };
+    let preparation = MlSemanticTimings {
+        model_load_ms: 900.0,
+        preprocess_ms: 0.0,
+        inference_ms: 0.0,
+        request_total_ms: 910.0,
+        cpu_ms: 400.0,
+        model_load_cpu_ms: 390.0,
+    };
+    let response = MlResponse::SemanticPrepared {
+        request_id: 71,
+        session: MlSemanticSession::ChineseClipText,
+        timings: preparation.clone(),
+        resident_sessions: vec![MlSemanticSession::ChineseClipText],
+    };
+    assert!(!response_matches_request(
+        expected_response(&request),
+        71,
+        request_model(&request),
+        &response
+    ));
+    let response = MlResponse::SemanticPrepared {
+        request_id: 71,
+        session: MlSemanticSession::ChineseClipImage,
+        timings: preparation.clone(),
+        resident_sessions: vec![MlSemanticSession::ChineseClipImage],
+    };
+    assert!(response_matches_request(
+        expected_response(&request),
+        71,
+        request_model(&request),
+        &response
+    ));
+    assert_eq!(
+        response_residency(&response, request_session(&request)),
+        Some(vec![MlSemanticSession::ChineseClipImage])
+    );
+    let mut result = MlResponse::EmbeddingComplete {
+        request_id: 72,
+        model: MlSemanticModel::ChineseClip,
+        dimensions: 1,
+        vectors: vec![vec![1.0]],
+        resident_sessions: vec![MlSemanticSession::ChineseClipImage],
+        timings: MlSemanticTimings {
+            model_load_ms: 0.0,
+            preprocess_ms: 10.0,
+            inference_ms: 50.0,
+            request_total_ms: 65.0,
+            cpu_ms: 20.0,
+            model_load_cpu_ms: 0.0,
+        },
+    };
+    add_preparation_timings(&mut result, &preparation);
+    let total = semantic_timings(&result).unwrap();
+    assert_eq!(
+        (total.model_load_ms, total.request_total_ms, total.cpu_ms),
+        (900.0, 975.0, 420.0)
+    );
+    assert_eq!((total.preprocess_ms, total.inference_ms), (10.0, 50.0));
+}
+
 #[tokio::test]
 async fn capture_power_policy_reaches_startup_watches_without_leaking_to_manual_requests() {
     let power = Arc::new(crate::power::PowerState::new());

@@ -74,7 +74,9 @@ mod rerank;
 mod resource_utils;
 mod reverse_ipc;
 mod reverse_ipc_protocol;
-#[allow(dead_code)]
+#[allow(dead_code)] // Shared memory reserve; the worker also uses CPU timing.
+mod semantic_metrics;
+#[allow(dead_code)] // Shared model descriptors; inference fields are used by the worker.
 mod semantic_models;
 mod semantic_query;
 #[allow(dead_code)]

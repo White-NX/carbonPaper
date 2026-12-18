@@ -4,8 +4,8 @@
 //! when its pinned files, tensor names, preprocessing, pooling, and fingerprints match the
 //! committed M2 oracle.
 
-use crate::ml_protocol::MlSemanticModel;
 use crate::ml_protocol::{MlError, MlErrorKind};
+use crate::ml_protocol::{MlSemanticModel, MlSemanticSession};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
@@ -234,6 +234,30 @@ pub fn resolve_semantic_model(
     models_root: &Path,
     onnx_models_root: &Path,
 ) -> Result<ResolvedSemanticModel, MlError> {
+    resolve_semantic_model_cancellable(model, models_root, onnx_models_root, || Ok(()))
+}
+
+/// Before the first measured load, reserve the retained session plus two
+/// model/tokenizer buffers and runtime bookkeeping. Inference already-resident
+/// sessions does not need this cold-start headroom.
+pub fn estimated_cold_peak(session: MlSemanticSession) -> u64 {
+    let files = descriptor(session.model())
+        .files
+        .iter()
+        .fold(0_u64, |total, file| total.saturating_add(file.size));
+    session
+        .estimated_resident_bytes()
+        .saturating_add(files.saturating_mul(2))
+        .saturating_add(64 * 1024 * 1024)
+}
+
+pub fn resolve_semantic_model_cancellable(
+    model: MlSemanticModel,
+    models_root: &Path,
+    onnx_models_root: &Path,
+    check: impl Fn() -> Result<(), MlError>,
+) -> Result<ResolvedSemanticModel, MlError> {
+    check()?;
     let descriptor = descriptor(model);
     let append_subdir = |root: &Path| match descriptor.subdir {
         Some(subdir) => root.join(subdir),
@@ -265,7 +289,7 @@ pub fn resolve_semantic_model(
             )
         })?;
 
-    let model_fingerprint = verify_model_files(descriptor, &base_dir)?;
+    let model_fingerprint = verify_model_files(descriptor, &base_dir, &check)?;
     Ok(ResolvedSemanticModel {
         descriptor,
         model_path: base_dir.join(descriptor.model_file),
@@ -281,9 +305,11 @@ pub fn resolve_semantic_model(
 fn verify_model_files(
     descriptor: &SemanticModelDescriptor,
     base_dir: &Path,
+    check: &impl Fn() -> Result<(), MlError>,
 ) -> Result<String, MlError> {
     let mut model_fingerprint = None;
     for spec in descriptor.files {
+        check()?;
         let path = base_dir.join(spec.relative_path);
         let metadata = path.metadata().map_err(|error| {
             MlError::new(
@@ -302,8 +328,7 @@ fn verify_model_files(
                 ),
             ));
         }
-        let actual =
-            sha256_file(&path).map_err(|error| MlError::new(MlErrorKind::Inference, error))?;
+        let actual = sha256_file(&path, check)?;
         if !actual.eq_ignore_ascii_case(spec.sha256) {
             return Err(MlError::new(
                 MlErrorKind::ModelMismatch,
@@ -330,15 +355,31 @@ fn verify_model_files(
     })
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path)
-        .map_err(|error| format!("failed to open {} for hashing: {error}", path.display()))?;
+fn sha256_file(path: &Path, check: &impl Fn() -> Result<(), MlError>) -> Result<String, MlError> {
+    let mut file = File::open(path).map_err(|error| {
+        MlError::new(
+            MlErrorKind::Inference,
+            format!("failed to open {} for hashing: {error}", path.display()),
+        )
+    })?;
+    sha256_reader(&mut file, path, check)
+}
+
+fn sha256_reader(
+    file: &mut impl Read,
+    path: &Path,
+    check: &impl Fn() -> Result<(), MlError>,
+) -> Result<String, MlError> {
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 1024 * 1024];
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("failed to hash {}: {error}", path.display()))?;
+        check()?;
+        let read = file.read(&mut buffer).map_err(|error| {
+            MlError::new(
+                MlErrorKind::Inference,
+                format!("failed to hash {}: {error}", path.display()),
+            )
+        })?;
         if read == 0 {
             break;
         }
@@ -347,9 +388,130 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex::encode(digest.finalize()))
 }
 
+/// Bounded reads avoid an extra model-sized buffer and allow cancellation
+/// between one-MiB chunks. Model pin verification remains separate and intact.
+pub(crate) fn read_model_cancellable(
+    path: &Path,
+    check: impl Fn() -> Result<(), MlError>,
+) -> Result<Vec<u8>, MlError> {
+    check()?;
+    let read_error = |error: std::io::Error| {
+        MlError::new(
+            MlErrorKind::Inference,
+            format!("failed to read {}: {error}", path.display()),
+        )
+    };
+    let mut file = File::open(path).map_err(read_error)?;
+    let size = usize::try_from(file.metadata().map_err(read_error)?.len())
+        .map_err(|_| MlError::new(MlErrorKind::LimitExceeded, "model file is too large"))?;
+    read_model_reader(&mut file, path, size, &check)
+}
+
+fn read_model_reader(
+    file: &mut impl Read,
+    path: &Path,
+    size: usize,
+    check: &impl Fn() -> Result<(), MlError>,
+) -> Result<Vec<u8>, MlError> {
+    check()?;
+    let read_error = |error: std::io::Error| {
+        MlError::new(
+            MlErrorKind::Inference,
+            format!("failed to read {}: {error}", path.display()),
+        )
+    };
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|error| {
+        MlError::new(
+            MlErrorKind::LimitExceeded,
+            format!("model allocation failed: {error}"),
+        )
+    })?;
+    while bytes.len() < size {
+        check()?;
+        let remaining = (size - bytes.len()).min(1024 * 1024) as u64;
+        let read = (&mut *file)
+            .take(remaining)
+            .read_to_end(&mut bytes)
+            .map_err(read_error)?;
+        if read == 0 {
+            break;
+        }
+    }
+    check()?;
+    let mut tail = [0u8; 1];
+    if bytes.len() != size || file.read(&mut tail).map_err(read_error)? != 0 {
+        return Err(MlError::new(
+            MlErrorKind::ModelMismatch,
+            "model file changed during reading",
+        ));
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CountedModel<'a> {
+        source: std::io::Cursor<Vec<u8>>,
+        read_bytes: &'a std::cell::Cell<usize>,
+    }
+
+    impl Read for CountedModel<'_> {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.source.read(output)?;
+            self.read_bytes.set(self.read_bytes.get() + read);
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn revoked_model_reads_and_hashing_stop_after_one_chunk() {
+        const CHUNK: usize = 1024 * 1024;
+        for hashing in [true, false] {
+            let count = std::cell::Cell::new(0);
+            let mut model = CountedModel {
+                source: std::io::Cursor::new(vec![7; CHUNK * 3]),
+                read_bytes: &count,
+            };
+            let check = || {
+                if count.get() >= CHUNK {
+                    Err(MlError::new(MlErrorKind::Cancelled, "revoked"))
+                } else {
+                    Ok(())
+                }
+            };
+            let error = if hashing {
+                sha256_reader(&mut model, Path::new("synthetic-model"), &check).unwrap_err()
+            } else {
+                read_model_reader(&mut model, Path::new("synthetic-model"), CHUNK * 3, &check)
+                    .unwrap_err()
+            };
+            assert_eq!(error.kind, MlErrorKind::Cancelled);
+            assert_eq!(
+                count.get(),
+                CHUNK,
+                "cancelled load must not read the rest of the weights"
+            );
+        }
+    }
+
+    #[test]
+    fn model_reads_reject_growth_and_preserve_the_full_pinned_digest() {
+        let mut bytes = std::io::Cursor::new(b"pinned model bytes".to_vec());
+        assert_eq!(
+            sha256_reader(&mut bytes, Path::new("synthetic-model"), &|| Ok(())).unwrap(),
+            hex::encode(Sha256::digest(b"pinned model bytes"))
+        );
+        bytes.set_position(0);
+        assert_eq!(
+            read_model_reader(&mut bytes, Path::new("synthetic-model"), 3, &|| Ok(()))
+                .unwrap_err()
+                .kind,
+            MlErrorKind::ModelMismatch
+        );
+    }
 
     #[test]
     fn descriptors_match_committed_oracle_contracts() {

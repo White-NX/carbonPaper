@@ -183,6 +183,94 @@ pub(crate) struct ArchiveReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cache_misses(conn: &Connection) -> i32 {
+        let (mut current, mut highwater) = (0, 0);
+        // SAFETY: the test exclusively owns this live connection and both
+        // output pointers remain valid throughout the diagnostic call.
+        let code = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                conn.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+                &mut current,
+                &mut highwater,
+                0,
+            )
+        };
+        assert_eq!(code, rusqlite::ffi::SQLITE_OK);
+        current
+    }
+
+    #[test]
+    fn ocr_batches_preserve_scope_order_and_duplicate_id_semantics() {
+        let (_dir, repo, binding) = crate::reader_tests::fixture();
+        let conn = crate::test_source::connection(&binding);
+        conn.execute_batch(
+            "INSERT INTO screenshots(id,image_hash,is_deleted) VALUES
+                (1,'first',0),(2,'deleted',1),(3,'last',0);
+             INSERT INTO ocr_keys(id,screenshot_id,scope_tag) VALUES(1,1,X'010203');
+             INSERT INTO ocr_results(id,screenshot_id,text_hash,text_enc,ocr_key_id,ocr_block_slot,is_deleted) VALUES
+                (1,1,'indexed',X'01',1,0,0),(2,1,'indexed',X'02',NULL,NULL,0),
+                (3,2,'indexed',X'03',NULL,NULL,0),(4,1,'indexed',X'04',NULL,NULL,1),
+                (5,99,'indexed',X'05',NULL,NULL,0),(6,3,'indexed',X'06',NULL,NULL,0);",
+        )
+        .unwrap();
+        drop(conn);
+        let source = repo.source().unwrap();
+        let rows = source.ocr_ids(&[6, 2, 1, 1, 3, 4, 5, 999]).unwrap();
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2, 6]);
+        let key = rows[0].key.as_ref().unwrap();
+        assert_eq!(key.id, 1);
+        assert_eq!(key.scope_tag, [1, 2, 3]);
+        assert_eq!(rows[0].slot, Some(0));
+        let rows = source.ocr_for_screenshots(&[3, 1, 1, 2, 99]).unwrap();
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2, 6]);
+        assert!(source.ocr_ids(&[]).unwrap().is_empty());
+        assert!(source.ocr_for_screenshots(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ocr_batches_read_requested_rows_without_scanning_live_history() {
+        let (_dir, repo, binding) = crate::reader_tests::fixture();
+        let conn = crate::test_source::connection(&binding);
+        conn.execute_batch(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<2048)
+             INSERT INTO screenshots(id,image_hash) SELECT n,printf('image-%d',n) FROM ids;
+             WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<65536)
+             INSERT INTO ocr_results(id,screenshot_id,text_hash,text_enc)
+                SELECT n,1+(n-1)/32,'indexed',zeroblob(128) FROM ids;
+             CREATE INDEX idx_screenshots_deleted_created_at ON screenshots(is_deleted,id);
+             CREATE INDEX idx_ocr_deleted_screenshot ON ocr_results(is_deleted,screenshot_id);
+             CREATE INDEX idx_screenshot_id ON ocr_results(screenshot_id);",
+        )
+        .unwrap();
+        drop(conn);
+        for analyzed in [false, true] {
+            if analyzed {
+                crate::test_source::connection(&binding)
+                    .execute_batch("ANALYZE;")
+                    .unwrap();
+            }
+            // Each request opens a cold SQLite cache; filesystem-cached reads
+            // still count, reproducing the high logical I/O on large archives.
+            for by_screenshot in [false, true] {
+                let source = repo.source().unwrap();
+                let before = cache_misses(&source.conn);
+                let rows = if by_screenshot {
+                    source.ocr_for_screenshots(&[2048]).unwrap()
+                } else {
+                    source.ocr_ids(&[65536, 1, 32768]).unwrap()
+                };
+                assert_eq!(rows.len(), if by_screenshot { 32 } else { 3 });
+                let reads = cache_misses(&source.conn) - before;
+                assert!(
+                    reads < 64,
+                    "batch read {reads} pages of history (analyzed={analyzed}, by_screenshot={by_screenshot})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn source_connection_cannot_write_the_archive() {
         let directory = tempfile::tempdir().unwrap();
@@ -249,7 +337,7 @@ impl ArchiveReader {
     }
 
     pub fn ocr_for_screenshots(&self, ids: &[i64]) -> Result<Vec<RawOcr>, String> {
-        self.ocr_query("o.screenshot_id IN (SELECT value FROM json_each(?1))", ids)
+        self.ocr_query("o.screenshot_id", ids)
     }
 
     pub fn ocr_owners(&self, ids: &[i64]) -> Result<Vec<(i64, i64)>, String> {
@@ -264,18 +352,23 @@ impl ArchiveReader {
     }
 
     pub fn ocr_ids(&self, ids: &[i64]) -> Result<Vec<RawOcr>, String> {
-        self.ocr_query("o.id IN (SELECT value FROM json_each(?1))", ids)
+        self.ocr_query("o.id", ids)
     }
 
-    fn ocr_query(&self, predicate: &str, ids: &[i64]) -> Result<Vec<RawOcr>, String> {
+    fn ocr_query(&self, column: &str, ids: &[i64]) -> Result<Vec<RawOcr>, String> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        // An IN filter can make SQLite scan every live OCR row instead of
+        // fetching this batch. Keep the requested IDs on the outer side, with
+        // the same duplicate-ID semantics as IN, before reading any payload.
         let sql = format!(
-            "SELECT {OCR_COLUMNS} FROM ocr_results o
-            JOIN screenshots s ON s.id=o.screenshot_id
+            "WITH requested AS MATERIALIZED (SELECT DISTINCT value FROM json_each(?1))
+            SELECT {OCR_COLUMNS} FROM requested r
+            CROSS JOIN ocr_results o ON {column}=r.value
+            CROSS JOIN screenshots s ON s.id=o.screenshot_id
             LEFT JOIN ocr_keys k ON k.id=o.ocr_key_id AND k.screenshot_id=o.screenshot_id
-            WHERE o.is_deleted=0 AND s.is_deleted=0 AND {predicate} ORDER BY o.id"
+            WHERE o.is_deleted=0 AND s.is_deleted=0 ORDER BY o.id"
         );
         let mut statement = storage(self.conn.prepare_cached(&sql))?;
         let rows = storage(statement.query_map(
