@@ -504,12 +504,6 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
     if persistent.is_none() {
         ann.require_rebuild(lifecycle);
     }
-    if !manual && !ann.rebuild_required() && !ann.has_generation() {
-        // A valid on-disk generation needs a reader, not another full build.
-        drop(_build);
-        ensure_reader_loaded(app);
-        return Ok(ScheduledSliceResult::skipped("ann_reader_loading"));
-    }
     let mut state = match storage.ann_build_checkpoint() {
         Err(TaskError::InvalidCheckpoint(_)) => None,
         result => result?,
@@ -559,6 +553,13 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
         }
         if policy::is_background() {
             return Ok(wait_for_idle());
+        }
+        // Only a real rebuild needs to validate an evicted reader here.
+        // Ordinary queries retain their own on-demand load and recovery path.
+        if !manual && !ann.rebuild_required() && !ann.has_generation() {
+            drop(_build);
+            ensure_reader_loaded(app);
+            return Ok(ScheduledSliceResult::skipped("ann_reader_loading"));
         }
         let (epoch, rows, key_bytes, dimensions, model, revision, version) =
             storage.derived_index_snapshot_for_ann(DerivedIndexKind::ClipImage)?;

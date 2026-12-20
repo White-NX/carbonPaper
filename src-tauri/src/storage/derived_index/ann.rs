@@ -552,6 +552,18 @@ impl StorageState {
         Ok(())
     }
 
+    pub(crate) fn ann_epoch_can_reach(&self, covered: u64, minimum: u64) -> Result<bool, String> {
+        let guard = self.get_connection_named("ann_epoch_can_reach")?;
+        let current = read_derived_data_epoch(
+            guard.as_ref().ok_or("Database not initialized")?,
+            DerivedIndexKind::ClipImage,
+        )?;
+        Ok(u64::try_from(current)
+            .map_err(|_| "Invalid CLIP epoch")?
+            .checked_sub(covered)
+            .is_none_or(|delta| delta >= minimum))
+    }
+
     pub fn derived_ann_tail_count(
         &self,
         index_kind: DerivedIndexKind,
