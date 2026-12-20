@@ -315,6 +315,12 @@ pub(super) fn ingest(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let _ingest = storage.processing_stage.lock_recap_ingest()?;
+    // A successful broker read can advance the durable service clock. Avoid
+    // acquiring the config key on idle ticks, but keep the normal checks for
+    // every actual ingest, including the cleanup of malformed inputs.
+    if !storage.processing_stage.recap_claim_due()? {
+        return Ok(());
+    }
     if !storage
         .processing_stage
         .get_recap::<RecapConfig>(&storage, "config")?

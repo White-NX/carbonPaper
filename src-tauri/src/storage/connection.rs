@@ -62,9 +62,10 @@ impl Drop for QueryDeadline<'_> {
     }
 }
 
-/// Keep SQLite's normal automatic checkpoint policy explicit across the
-/// bundled primary and independent connections.
-pub(crate) const WAL_AUTOCHECKPOINT_PAGES: i64 = 1_000;
+/// Let adjacent captures share a checkpoint for hot index and queue pages.
+/// At 4 KiB per page this targets 8 MiB. Larger checkpoints increase the
+/// time a committing writer can hold the shared database lock.
+pub(crate) const WAL_AUTOCHECKPOINT_PAGES: i64 = 2_048;
 
 /// Bound the amount of reusable WAL capacity retained after a checkpoint.
 /// This limits the physical sidecar without forcing a truncate on every small

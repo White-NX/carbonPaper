@@ -85,6 +85,21 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), String> {
 }
 
 impl ProcessingStaging {
+    pub(crate) fn recap_claim_due(&self) -> Result<bool, String> {
+        self.with_store(|s| {
+            s.connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM staged_work w INDEXED BY staged_work_due
+                 CROSS JOIN staged_inputs i INDEXED BY staged_inputs_live_ready USING(task_id)
+                 WHERE w.consumer=?1 AND w.state='pending' AND w.next_attempt<=?2
+                   AND i.state!='retired' AND i.state='active')",
+                    params![Consumer::Recap.bit(), protocol::now_secs()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+        })
+    }
+
     pub(crate) fn lock_recap_ingest(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
         self.recap_ingest_lock
             .lock()
@@ -378,8 +393,9 @@ impl ProcessingStaging {
             self.with_store(|s| {
                 s.connection
                     .execute("DELETE FROM recap_objects", [])
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                journal::trim_after_revocation(&s.connection);
+                Ok(())
             })?;
         }
         Ok(())
@@ -400,8 +416,9 @@ impl ProcessingStaging {
                         "DELETE FROM recap_objects WHERE slot LIKE ?1",
                         [format!("day:{date}:%")],
                     )
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                journal::trim_after_revocation(&s.connection);
+                Ok(())
             })?;
         }
         Ok(())

@@ -219,6 +219,90 @@ fn promotion_boundaries_duplicates_and_cross_shard_removal_preserve_sets() {
 }
 
 #[test]
+fn medium_ocr_terms_split_only_on_a_nearby_repeat() {
+    let conn = fixture();
+    let mut ids: RoaringBitmap = (0..2500).map(|n| n * 37).collect();
+    assert!((HOT_PROMOTION_BYTES..APPEND_PROMOTION_BYTES).contains(&ids.serialized_size()));
+    write(&conn, "medium", &ids);
+    let start = SHARD_MASK + 1;
+    for (id, split) in [(start, false), (start + 1024, false), (start + 1056, true)] {
+        let tx = conn.unchecked_transaction().unwrap();
+        BlindIndex::open(&tx)
+            .unwrap()
+            .add(
+                "medium",
+                &RoaringBitmap::from_iter([id]),
+                &mut MutationStats::default(),
+            )
+            .unwrap();
+        tx.commit().unwrap();
+        ids.insert(id);
+        assert_posting(&conn, "medium", &ids, split);
+    }
+}
+
+#[test]
+fn appending_to_a_hot_ocr_posting_only_rewrites_the_new_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("postings.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA key=\"x'{}'\"; PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;",
+        hex::encode([7u8; 32])
+    ))
+    .unwrap();
+    legacy(&conn);
+    ensure_schema(&conn).unwrap();
+    // A medium historical term stays inline on import and on duplicate input.
+    // Its next additions are in a different ID range.
+    let mut ids: RoaringBitmap = (0..20_000).map(|n| n * 37).collect();
+    let full_size = ids.serialized_size();
+    assert!(full_size < PROMOTION_BYTES);
+    write(&conn, "hot", &ids);
+    let append = |id: u32, stats: &mut MutationStats| {
+        let tx = conn.unchecked_transaction().unwrap();
+        BlindIndex::open(&tx)
+            .unwrap()
+            .add("hot", &RoaringBitmap::from_iter([id]), stats)
+            .unwrap();
+        tx.commit().unwrap();
+    };
+    append(37, &mut MutationStats::default());
+    assert_posting(&conn, "hot", &ids, false);
+    let next = SHARD_MASK + 1;
+    let mut spent = MutationStats {
+        promoted_early: APPEND_PROMOTION_BUDGET,
+        ..Default::default()
+    };
+    append(next, &mut spent);
+    ids.insert(next);
+    assert_posting(&conn, "hot", &ids, false);
+    append(next + 1, &mut MutationStats::default());
+    ids.insert(next + 1);
+    assert_posting(&conn, "hot", &ids, true);
+
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let mut stats = MutationStats::default();
+    append(next + 2, &mut stats);
+    ids.insert(next + 2);
+    assert_posting(&conn, "hot", &ids, true);
+    assert_eq!(stats.fragments_written, 1);
+    assert!(stats.bytes_read + stats.bytes_written < 1024);
+    let wal = std::fs::metadata(tmp.path().join("postings.db-wal"))
+        .unwrap()
+        .len();
+    assert!(wal > 0 && wal < full_size as u64, "WAL grew by {wal} bytes");
+    drop(conn);
+    let reopened = Connection::open(&path).unwrap();
+    reopened
+        .execute_batch(&format!("PRAGMA key=\"x'{}'\";", hex::encode([7u8; 32])))
+        .unwrap();
+    assert_posting(&reopened, "hot", &ids, true);
+}
+
+#[test]
 fn schema_errors_roll_back_and_namespace_conflicts_are_rejected() {
     let conn = Connection::open_in_memory().unwrap();
     legacy(&conn);

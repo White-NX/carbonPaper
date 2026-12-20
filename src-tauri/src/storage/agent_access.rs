@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -31,12 +31,84 @@ use zeroize::Zeroizing;
 
 const QUICK_RESTORE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXPORTER_BASE_INTERVAL: Duration = Duration::from_secs(2);
+const EXPORTER_IDLE_INTERVAL: Duration = Duration::from_secs(30);
+const INDEX_TOKEN_BUDGET: usize = 64;
 const EXPORTER_MAX_BACKOFF: Duration = Duration::from_secs(8);
 const EXPORTER_CATCHUP_YIELD: Duration = Duration::from_millis(25);
 const MAX_SYNC_CATCHUP_PASSES: usize = 8;
 
+#[derive(Default)]
+struct OcrIndexBatch {
+    row_digests: Vec<(i64, String)>,
+    tokens: BTreeMap<String, roaring::RoaringBitmap>,
+}
+
+struct OcrIndexRow {
+    id: u32,
+    digest: String,
+    hashes: Vec<String>,
+}
+
+// Plan just the current page of 32 rows, outside the database lock. One
+// posting update can cover several non-adjacent lines of code or subtitles.
+// Never split a row: its marker and all its terms must commit together.
+fn ocr_batch_plan(rows: &[OcrIndexRow]) -> Vec<Vec<usize>> {
+    let plan = |reuse: bool| {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut terms: Vec<HashSet<&str>> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let mut best = None;
+            if row.hashes.len() <= INDEX_TOKEN_BUDGET {
+                for (j, known) in terms.iter().enumerate().rev() {
+                    if known.len() <= INDEX_TOKEN_BUDGET {
+                        let shared = row
+                            .hashes
+                            .iter()
+                            .filter(|h| known.contains(h.as_str()))
+                            .count();
+                        if known.len() + row.hashes.len() - shared <= INDEX_TOKEN_BUDGET
+                            && best.is_none_or(|(_, score)| shared > score)
+                        {
+                            best = Some((j, shared));
+                        }
+                    }
+                    if !reuse {
+                        break;
+                    }
+                }
+            }
+            let j = best.map(|(j, _)| j).unwrap_or_else(|| {
+                groups.push(Vec::new());
+                terms.push(HashSet::new());
+                groups.len() - 1
+            });
+            groups[j].push(i);
+            // Oversized rows always have their own batch in both plans, so
+            // one entry beyond the budget is enough to mark them as full.
+            terms[j].extend(
+                row.hashes
+                    .iter()
+                    .take(INDEX_TOKEN_BUDGET + 1)
+                    .map(String::as_str),
+            );
+        }
+        (groups, terms.iter().map(HashSet::len).sum::<usize>())
+    };
+    let (ordered, writes) = plan(false);
+    if ordered.len() <= 1 {
+        return ordered;
+    }
+    let (packed, packed_writes) = plan(true);
+    if packed.len() <= ordered.len() && packed_writes < writes {
+        packed
+    } else {
+        ordered
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncPass {
+    Idle,
     Complete,
     MorePending,
 }
@@ -1635,6 +1707,12 @@ impl StorageState {
                 let mut wake_on_write = true;
                 if storage.agent_access_enabled() && !storage.agent_maintenance_pending() {
                     match storage.sync_agent_access_pass() {
+                        Ok(SyncPass::Idle) => {
+                            // Ready, caught up and verified by the service. The
+                            // commit hook still wakes us immediately on writes.
+                            consecutive_restore_errors = 0;
+                            sleep_for = EXPORTER_IDLE_INTERVAL;
+                        }
                         Ok(SyncPass::Complete) => {
                             consecutive_restore_errors = 0;
                         }
@@ -1787,12 +1865,13 @@ impl StorageState {
                         && status.phase == "ready"
                         && status.source_revision == status.applied_revision
                     {
-                        if self.agent_writer.reclaim_pending.load(Ordering::Acquire) {
-                            let mut repo = self.open_agent_writer(&binding)?;
-                            self.agent_writer
-                                .reclaim_pending
-                                .store(repo.reclaim_batch()?, Ordering::Release);
+                        if !self.agent_writer.reclaim_pending.load(Ordering::Acquire) {
+                            return Ok(SyncPass::Idle);
                         }
+                        let mut repo = self.open_agent_writer(&binding)?;
+                        self.agent_writer
+                            .reclaim_pending
+                            .store(repo.reclaim_batch()?, Ordering::Release);
                         return Ok(SyncPass::Complete);
                     }
                 }
@@ -2063,8 +2142,6 @@ impl StorageState {
         self.is_database_maintenance_pending() || crate::maintenance::is_active()
     }
     fn sync_agent_ocr_index(&self, repo: &AgentRepository) -> Result<(), String> {
-        use super::blind_index::{BlindIndex, MutationStats};
-        use std::collections::BTreeMap;
         // Decryption and token hashing run outside the main database mutex.
         // Only bounded posting updates enter its write transaction.
         loop {
@@ -2079,48 +2156,74 @@ impl StorageState {
                 return Ok(());
             }
             let hmac = repo.source_hmac_key()?;
-            let mut row_digests = Vec::with_capacity(rows.len());
-            let mut tokens = BTreeMap::<String, roaring::RoaringBitmap>::new();
+            let mut page = Vec::with_capacity(rows.len());
             for (mut row, digest) in rows {
                 let id = u32::try_from(row.ocr_id).map_err(|_| "AGENT_INDEX_ID_UNSUPPORTED")?;
                 let plaintext = Zeroizing::new(std::mem::take(&mut row.text));
-                for term in Self::bigram_tokenize(&plaintext) {
-                    tokens
-                        .entry(Self::compute_hmac_hash(&term, hmac))
-                        .or_default()
-                        .insert(id);
-                }
-                row_digests.push((row.ocr_id, hex::encode(digest)));
+                let hashes = Self::bigram_tokenize(&plaintext)
+                    .into_iter()
+                    .map(|term| Self::compute_hmac_hash(&term, hmac))
+                    .collect();
+                page.push(OcrIndexRow {
+                    id,
+                    digest: hex::encode(digest),
+                    hashes,
+                });
             }
-            let guard = self.get_connection_named("agent_index_write")?;
-            let conn = guard.as_ref().unwrap();
-            let tx = db(conn.unchecked_transaction())?;
-            let mut active = roaring::RoaringBitmap::new();
-            {
-                let mut read = db(tx.prepare("SELECT o.payload_digest FROM agent_ocr_source o JOIN screenshots s ON s.id=o.screenshot_id
-                    WHERE o.id=?1 AND o.text_hash='' AND o.is_deleted=0 AND s.is_deleted=0"))?;
-                let mut update = db(tx.prepare("UPDATE ocr_results SET text_hash=?2 WHERE id=?1 AND text_hash='' AND is_deleted=0"))?;
-                for (id, digest) in row_digests {
-                    let current = db(read
-                        .query_row([id], |r| r.get::<_, Option<String>>(0))
-                        .optional())?
-                    .flatten();
-                    if current.as_deref() == Some(digest.as_str()) {
-                        db(update.execute(params![id, super::compaction::OCR_INDEXED]))?;
-                        active.insert(id as u32);
+            for group in ocr_batch_plan(&page) {
+                if self.agent_maintenance_pending() {
+                    return Ok(());
+                }
+                if self.agent_writer.cancelled.load(Ordering::Acquire) {
+                    return Err("AGENT_CANCELLED".into());
+                }
+                let mut batch = OcrIndexBatch::default();
+                for i in group {
+                    let row = &mut page[i];
+                    for hash in row.hashes.drain(..) {
+                        batch.tokens.entry(hash).or_default().insert(row.id);
                     }
+                    batch
+                        .row_digests
+                        .push((i64::from(row.id), std::mem::take(&mut row.digest)));
                 }
+                self.write_agent_ocr_batch(batch)?;
             }
-            let index = BlindIndex::open(&tx)?;
-            let mut stats = MutationStats::default();
-            for (hash, posting) in tokens {
-                let posting = posting & &active;
-                if !posting.is_empty() {
-                    index.add(&hash, &posting, &mut stats)?;
-                }
-            }
-            db(tx.commit())?;
         }
+    }
+
+    fn write_agent_ocr_batch(&self, batch: OcrIndexBatch) -> Result<(), String> {
+        use super::blind_index::{BlindIndex, MutationStats};
+        let guard = self.get_connection_named("agent_index_write")?;
+        let conn = guard.as_ref().unwrap();
+        let tx = db(conn.unchecked_transaction())?;
+        let mut active = roaring::RoaringBitmap::new();
+        {
+            let mut read = db(tx.prepare("SELECT o.payload_digest FROM agent_ocr_source o JOIN screenshots s ON s.id=o.screenshot_id
+                    WHERE o.id=?1 AND o.text_hash='' AND o.is_deleted=0 AND s.is_deleted=0"))?;
+            let mut update = db(tx.prepare(
+                "UPDATE ocr_results SET text_hash=?2 WHERE id=?1 AND text_hash='' AND is_deleted=0",
+            ))?;
+            for (id, digest) in batch.row_digests {
+                let current = db(read
+                    .query_row([id], |r| r.get::<_, Option<String>>(0))
+                    .optional())?
+                .flatten();
+                if current.as_deref() == Some(digest.as_str()) {
+                    db(update.execute(params![id, super::compaction::OCR_INDEXED]))?;
+                    active.insert(id as u32);
+                }
+            }
+        }
+        let index = BlindIndex::open(&tx)?;
+        let mut stats = MutationStats::default();
+        for (hash, posting) in batch.tokens {
+            let posting = posting & &active;
+            if !posting.is_empty() {
+                index.add(&hash, &posting, &mut stats)?;
+            }
+        }
+        db(tx.commit())
     }
     fn refresh_agent_block(
         &self,

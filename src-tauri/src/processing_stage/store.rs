@@ -11,6 +11,17 @@ pub(super) const PREPARING_INPUTS_SQL: &str =
 pub(super) const LIVE_INPUTS_SQL: &str =
     "SELECT task_id,screenshot_id FROM staged_inputs INDEXED BY staged_inputs_live_ready
      WHERE state!='retired' AND task_id>?1 ORDER BY task_id LIMIT 64";
+// The state and expiry columns follow the ciphertext. Check an unchanged
+// deadline in the existing (expires, task_id) index before looking through
+// overflow pages. A mismatch still uses the original shorten-only predicate.
+pub(super) const SHORTEN_EXPIRY_SQL: &str = "UPDATE staged_inputs SET expires=?2 WHERE task_id=?1
+     AND NOT EXISTS (SELECT 1 FROM staged_inputs INDEXED BY staged_inputs_expire_order
+         WHERE expires=?2 AND task_id=?1 AND state!='retired' AND state!='revoke_pending')
+     AND expires>?2";
+pub(super) const VALID_RECEIPT_SQL: &str = "SELECT EXISTS(SELECT 1 FROM staged_work w
+     JOIN staged_inputs i INDEXED BY staged_inputs_live_ready USING(task_id)
+     WHERE w.task_id=?1 AND w.consumer=?2 AND w.state='processing'
+       AND w.lease_id=?3 AND w.deadline>?4 AND i.state!='retired' AND i.state='active')";
 // Use the indexed boolean as a single expression: fetching state from
 // the row would also cross all overflow pages of the preceding payload.
 pub(super) const HAS_READY_SQL: &str =

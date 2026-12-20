@@ -219,6 +219,73 @@ fn cache_stat(conn: &Connection, op: i32) -> u32 {
 }
 
 #[test]
+fn idle_recap_probe_includes_due_damaged_inputs_without_opening_ciphertext() {
+    let conn = connection();
+    let id = format!("{:064x}", 1);
+    input(&conn, 1, 512 * 1024, "active", 2000, 1);
+    conn.execute(
+        "INSERT INTO staged_work(task_id,consumer,next_attempt) VALUES(?1,?2,?3)",
+        params![id, protocol::Consumer::Recap.bit(), i64::MAX],
+    )
+    .unwrap();
+    let stage = ProcessingStaging::new();
+    *stage.store.lock().unwrap() = Some(store(conn));
+    assert!(!stage.recap_claim_due().unwrap());
+    stage
+        .with_store(|s| {
+            s.connection
+                .execute_batch(
+                    "UPDATE staged_inputs SET payload=NULL; UPDATE staged_work SET next_attempt=0;",
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(stage.recap_claim_due().unwrap());
+}
+
+#[test]
+fn live_receipts_and_matching_expiry_do_not_load_ciphertext() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stage.db");
+    let id = format!("{:064x}", 1);
+    {
+        let conn = Connection::open(&path).unwrap();
+        initialize(&conn, "current").unwrap();
+        input(&conn, 1, 512 * 1024, "active", 2000, 1);
+        conn.execute(
+            "INSERT INTO staged_work(task_id,consumer,state,lease_id,deadline)
+             VALUES(?1,2,'processing','lease',1500)",
+            [&id],
+        )
+        .unwrap();
+    }
+    let conn = Connection::open(&path).unwrap();
+    let valid = |now| {
+        conn.query_row(VALID_RECEIPT_SQL, params![id, 2, "lease", now], |r| {
+            r.get::<_, bool>(0)
+        })
+        .unwrap()
+    };
+    let before = cache_misses(&conn);
+    assert!(valid(1499));
+    assert!(!valid(1500));
+    assert_eq!(
+        conn.execute(SHORTEN_EXPIRY_SQL, params![id, 2000]).unwrap(),
+        0
+    );
+    let reads = cache_misses(&conn).wrapping_sub(before);
+    assert!(reads < 32, "metadata probes read {reads} pages");
+    conn.execute("UPDATE staged_inputs SET state='revoke_pending'", [])
+        .unwrap();
+    assert!(!valid(1499));
+    assert_eq!(
+        conn.execute(SHORTEN_EXPIRY_SQL, params![id, 1000]).unwrap(),
+        1
+    );
+}
+
+#[test]
 fn activating_a_large_input_preserves_overflow_pages_and_recovers_both_prepare_states() {
     let dir = tempfile::tempdir().unwrap();
     let conn = Connection::open(dir.path().join("stage.db")).unwrap();

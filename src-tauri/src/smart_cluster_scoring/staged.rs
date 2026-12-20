@@ -269,6 +269,12 @@ pub(super) async fn run_batch(
                     );
                     return Err(error);
                 }
+                // Automatic batches claim a single screenshot. After releasing
+                // it, keep the model's pause reason for the next admission.
+                if !forced && crate::semantic_runtime::model_retry_delay(error.message()).is_some()
+                {
+                    return Err(error);
+                }
                 if let Some(reason) = stand_down_reason(app, state, forced)
                     .or(yielded.then_some(FOREGROUND_QUERY_STOP))
                 {

@@ -5,6 +5,7 @@ compile_error!("The app-bound development runtime cannot be compiled into a rele
 pub mod crypto;
 #[cfg(all(feature = "development-runtime", windows))]
 pub mod development;
+pub mod journal;
 pub mod ledger;
 pub mod manifest;
 pub mod payload;

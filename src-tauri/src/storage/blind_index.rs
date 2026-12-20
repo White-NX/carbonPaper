@@ -11,6 +11,13 @@ const FORMAT_KEY: &str = "blind_bitmap_storage_format";
 const FORMAT_VERSION: &str = "2";
 const LEGACY_GUARD: &str = "carbonpaper_blind_index_v2_required";
 pub(super) const PROMOTION_BYTES: usize = 64 * 1024;
+// Multi-page OCR postings are rewritten on every new capture containing the
+// same bigram. Split those touched by additions earlier, within a per-batch
+// conversion budget. Keep the v2 ranges, directory and reader unchanged.
+const APPEND_PROMOTION_BYTES: usize = 8 * 1024;
+const HOT_PROMOTION_BYTES: usize = 4 * 1024;
+const RECENT_OCR_ROWS: u32 = 256;
+const APPEND_PROMOTION_BUDGET: usize = 256 * 1024;
 pub(super) const SHARD_BITS: u32 = 20;
 const SHARD_MASK: u32 = (1 << SHARD_BITS) - 1;
 const SQL_CHUNK: usize = 500;
@@ -29,6 +36,7 @@ pub(super) struct MutationStats {
     pub fragments_written: usize,
     pub bytes_read: usize,
     pub bytes_written: usize,
+    promoted_early: usize,
 }
 
 pub(super) struct Posting {
@@ -652,6 +660,7 @@ impl<'a> BlindIndex<'a> {
                 old.as_ref()
                     .map_or_else(|| Ok(RoaringBitmap::new()), |b| decode(b))
             })?;
+            let previous_max = bitmap.max();
             let before = bitmap.len();
             timed(&mut stats.merge, || {
                 if remove {
@@ -665,7 +674,13 @@ impl<'a> BlindIndex<'a> {
             }
             if bitmap.is_empty() {
                 self.delete_flat(hash, stats)?;
-            } else if self.v2 && should_promote(&bitmap) {
+            } else if self.v2
+                && (should_promote(&bitmap)
+                    || (!self.recap
+                        && !remove
+                        && old.is_some()
+                        && promote_on_append(&bitmap, previous_max, stats)))
+            {
                 self.partitioned_replace(hash, &bitmap, stats)?;
             } else {
                 self.write_flat(hash, &bitmap, stats)?;
@@ -798,6 +813,34 @@ fn encode(bitmap: &RoaringBitmap, stats: &mut MutationStats) -> Result<Vec<u8>, 
 fn should_promote(bitmap: &RoaringBitmap) -> bool {
     bitmap.serialized_size() >= PROMOTION_BYTES
         && bitmap.min().unwrap() >> SHARD_BITS != bitmap.max().unwrap() >> SHARD_BITS
+}
+
+fn promote_on_append(
+    bitmap: &RoaringBitmap,
+    previous_max: Option<u32>,
+    stats: &mut MutationStats,
+) -> bool {
+    let bytes = bitmap.serialized_size();
+    if bytes < HOT_PROMOTION_BYTES || bytes > APPEND_PROMOTION_BUDGET - stats.promoted_early {
+        return false;
+    }
+    // A first split can cost more pages than an inline write. For smaller
+    // postings require a second nearby append, using the existing row IDs
+    // instead of keeping a separate usage counter for every term.
+    let max = bitmap.max().unwrap();
+    if bytes < APPEND_PROMOTION_BYTES
+        && !previous_max.is_some_and(|old| max > old && max - old <= RECENT_OCR_ROWS)
+    {
+        return false;
+    }
+    // Avoid creating many tiny rows for sparse terms spanning a long history.
+    let first = bitmap.min().unwrap() >> SHARD_BITS;
+    let last = max >> SHARD_BITS;
+    if first == last || (last - first + 1) as usize > bytes / 512 {
+        return false;
+    }
+    stats.promoted_early += bytes;
+    true
 }
 
 fn split(bitmap: &RoaringBitmap) -> Vec<(u32, RoaringBitmap)> {

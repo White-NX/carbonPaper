@@ -72,9 +72,8 @@ impl Ledger {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         db(conn.busy_timeout(std::time::Duration::from_secs(3)))?;
-        db(conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=INCREMENTAL;
-            PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
-            CREATE TABLE IF NOT EXISTS broker_metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+        db(crate::journal::configure(&conn, true))?;
+        db(conn.execute_batch("CREATE TABLE IF NOT EXISTS broker_metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
             INSERT OR IGNORE INTO broker_metadata VALUES ('schema', 1);
             CREATE TABLE IF NOT EXISTS installed_service (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), runtime_id TEXT NOT NULL
@@ -172,7 +171,9 @@ impl Ledger {
         db(tx.execute("DELETE FROM agent_grants WHERE owner=?1", [sid]))?;
         db(tx.execute("DELETE FROM agent_views WHERE owner=?1", [sid]))?;
         db(tx.execute("DELETE FROM owners WHERE sid=?1", [sid]))?;
-        db(tx.commit())
+        db(tx.commit())?;
+        crate::journal::trim_after_revocation(&self.conn);
+        Ok(())
     }
 
     pub fn registered_owners(&self) -> Result<u64> {
@@ -217,7 +218,11 @@ impl Ledger {
                 }
             }
         }
-        db(tx.commit())
+        db(tx.commit())?;
+        if !intents.is_empty() {
+            crate::journal::trim_after_revocation(&self.conn);
+        }
+        Ok(())
     }
 
     pub fn registered_runtime(&self, sid: &str) -> Result<Option<String>> {
@@ -325,6 +330,19 @@ impl Ledger {
             capacity_bytes,
         };
         Self::reap(&tx, &principal.sid, now, limits)?;
+        let revocation = matches!(
+            request,
+            Request::RevokeTask { .. }
+                | Request::RevokeTasks { .. }
+                | Request::RevokeScreenshots { .. }
+                | Request::RevokeRecap { .. }
+                | Request::RevokeRecapDay { .. }
+                | Request::RevokeRecapObjects { .. }
+                | Request::RetireDataset { .. }
+                | Request::SetPolicy { .. }
+                | Request::AgentRevoke { .. }
+                | Request::AgentDisable { .. }
+        );
         db(tx.execute_batch("SAVEPOINT broker_command"))?;
         let result = Self::dispatch(
             &tx, principal, request, now, enabled, limits, dataset, protector,
@@ -335,6 +353,9 @@ impl Ledger {
             Ok(response) => {
                 db(tx.execute_batch("RELEASE broker_command"))?;
                 db(tx.commit())?;
+                if revocation {
+                    crate::journal::trim_after_revocation(&self.conn);
+                }
                 Ok(response)
             }
             Err(error) => {
@@ -864,7 +885,7 @@ impl Ledger {
         let mut vacuum = db(self.conn.prepare("PRAGMA incremental_vacuum(256)"))?;
         let mut rows = db(vacuum.query([]))?;
         while db(rows.next())?.is_some() {}
-        Ok(())
+        db(crate::journal::checkpoint(&self.conn))
     }
 
     /// Elevated install/uninstall runs this after stopping the service. Existing
@@ -1206,6 +1227,10 @@ mod tests {
         let free_before = ledger
             .conn
             .pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0))
+            .unwrap();
+        ledger
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
         let size_before = std::fs::metadata(&path).unwrap().len();
         assert!(free_before > 256);

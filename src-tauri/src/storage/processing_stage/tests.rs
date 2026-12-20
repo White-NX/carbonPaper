@@ -205,6 +205,29 @@ fn sql(storage: &StorageState, statement: &str) {
         .unwrap();
 }
 
+// When measuring the main file or copying it for replay, include the
+// committed setup transactions even if they haven't filled the WAL yet.
+fn checkpoint_fixture(conn: &Connection) {
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+}
+
+fn staging_snapshot(dir: &std::path::Path) -> Vec<u8> {
+    let path = dir.join(STAGING_FILE);
+    let conn = Connection::open(&path).unwrap();
+    assert!(conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM staged_inputs WHERE payload IS NOT NULL)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+    checkpoint_fixture(&conn);
+    std::fs::read(path).unwrap()
+}
+
 fn insert_input(storage: &StorageState, id: i64, consumers: u8) -> ProcessingInput {
     {
         let guard = storage.db.lock().unwrap();
@@ -403,7 +426,7 @@ fn locked_restart_only_recovers_pending_inputs_and_never_authorizes_archive_read
     let mut fixture = fixture();
     let (dir, storage, broker) = fixture.parts();
     let input = insert_input(storage, 1, 7);
-    let bytes = std::fs::read(dir.join(STAGING_FILE)).unwrap();
+    let bytes = staging_snapshot(dir);
     assert!(!bytes
         .windows(input.ocr_text.len())
         .any(|w| w == input.ocr_text.as_bytes()));
@@ -521,7 +544,7 @@ fn deletion_revokes_even_when_the_user_queue_lost_its_task_row() {
     let mut fixture = fixture();
     let (dir, storage, broker) = fixture.parts();
     insert_input(storage, 1, 1);
-    let snapshot = std::fs::read(dir.join(STAGING_FILE)).unwrap();
+    let snapshot = staging_snapshot(dir);
     Connection::open(dir.join(STAGING_FILE))
         .unwrap()
         .execute("DELETE FROM staged_inputs", [])
@@ -864,6 +887,7 @@ fn reconciliation_reclaims_the_full_staging_vacuum_budget_and_preserves_active_i
     };
     let before = free_pages();
     assert!(before > 256);
+    checkpoint_fixture(&connection);
     let bytes_before = std::fs::metadata(&path).unwrap().len();
 
     storage.processing_stage.reconcile(storage).unwrap();
@@ -1120,6 +1144,7 @@ fn offline_staging_reclaims_free_pages_without_discarding_live_task_inputs() {
     let free_before: i64 = connection
         .pragma_query_value(None, "freelist_count", |row| row.get(0))
         .unwrap();
+    checkpoint_fixture(&connection);
     let size_before = std::fs::metadata(&path).unwrap().len();
     broker.online.store(false, Ordering::SeqCst);
     storage.processing_stage.refresh().unwrap_err();
@@ -1184,7 +1209,7 @@ fn cold_dataset_reset_revokes_old_grants_and_changes_the_identity() {
     let (dir, storage, broker) = fixture.parts();
     insert_input(storage, 1, 1);
     let old_dataset = storage.processing_dataset_id().unwrap();
-    let snapshot = std::fs::read(dir.join(STAGING_FILE)).unwrap();
+    let snapshot = staging_snapshot(dir);
     storage.processing_stage.shutdown();
     storage.replace_processing_stage_for_tests(ProcessingStaging::with_test_broker(broker.clone()));
     storage

@@ -6,6 +6,7 @@
 use super::connection::{self, JournalMode};
 use super::policy::disk_totals_for_path;
 use super::StorageState;
+use carbonpaper_app_bound::journal::is_local_filesystem;
 use rusqlite::Connection;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -29,6 +30,10 @@ pub(crate) enum DatabaseModePolicy {
 }
 
 impl DatabaseModePolicy {
+    pub(crate) const fn prefers_wal(self) -> bool {
+        matches!(self, Self::Wal)
+    }
+
     pub(crate) const fn target(self) -> JournalMode {
         match self {
             Self::Delete => JournalMode::Delete,
@@ -79,37 +84,6 @@ fn is_supported_mode_conversion(current_mode: &str, target_mode: &str) -> bool {
         (current_mode, target_mode),
         ("delete", "wal") | ("wal", "delete")
     )
-}
-
-#[cfg(windows)]
-fn is_local_filesystem(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
-
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let wide = resolved
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let mut volume_path = [0u16; 512];
-    // SAFETY: `wide` is terminated and remains live; the API fills a bounded
-    // UTF-16 output slice whose terminated volume path is queried immediately.
-    unsafe {
-        if GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut volume_path).is_err() {
-            return false;
-        }
-        // DRIVE_REMOVABLE, DRIVE_FIXED, and DRIVE_RAMDISK are local. In
-        // particular, DRIVE_REMOTE rejects mapped network drives that do not
-        // have a UNC spelling.
-        matches!(GetDriveTypeW(PCWSTR(volume_path.as_ptr())), 2 | 3 | 6)
-    }
-}
-
-#[cfg(not(windows))]
-fn is_local_filesystem(path: &Path) -> bool {
-    !path.to_string_lossy().starts_with("//")
 }
 
 fn writable_probe(directory: &Path) -> Result<(), String> {

@@ -8,7 +8,7 @@ use crate::{
     storage::StorageState,
 };
 use carbonpaper_app_bound::{
-    crypto,
+    crypto, journal,
     protocol::{self, BrokerError, BrokerStatus, Consumer, Limits, Request, Response, TaskBinding},
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -261,11 +261,13 @@ impl ProcessingStaging {
             .busy_timeout(Duration::from_secs(3))
             .map_err(|e| e.to_string())?;
         connection
-            .execute_batch(
-                "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE;
-                PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA auto_vacuum=INCREMENTAL;",
-            )
+            .execute_batch("PRAGMA trusted_schema=OFF;")
             .map_err(|e| e.to_string())?;
+        journal::configure(
+            &connection,
+            crate::storage::database_mode_policy_from_environment().prefers_wal(),
+        )
+        .map_err(|e| e.to_string())?;
         store::initialize(&connection, &dataset_id)?;
         *self.store.lock().map_err(|_| "staging lock poisoned")? = Some(Store {
             connection,
@@ -512,7 +514,9 @@ impl ProcessingStaging {
                         WHERE state!='completed' AND (state!='waiting_for_auth' OR lease_id IS NOT NULL);
                     UPDATE staged_inputs SET payload=NULL,state='retired' WHERE state!='retired' OR payload IS NOT NULL;
                     DELETE FROM recap_objects;").map_err(|e|e.to_string())?;
-                tx.commit().map_err(|e| e.to_string())
+                tx.commit().map_err(|e| e.to_string())?;
+                journal::trim_after_revocation(&s.connection);
+                Ok(())
             })?;
         }
         self.refresh()?;
@@ -972,7 +976,8 @@ impl ProcessingStaging {
                 self.with_store(|s| {
             if s.generation!=generation || s.dataset_id!=receipt.dataset_id { return Err("staging dataset changed".into()); }
             let changed=s.connection.execute("UPDATE staged_work SET state='processing',lease_id=?3,deadline=?4 WHERE task_id=?1 AND consumer=?2 AND state='pending'
-                AND EXISTS(SELECT 1 FROM staged_inputs WHERE task_id=?1 AND state='active')",
+                AND EXISTS(SELECT 1 FROM staged_inputs INDEXED BY staged_inputs_live_ready
+                           WHERE task_id=?1 AND state!='retired' AND state='active')",
                 params![id,consumer.bit(),lease.lease_id,lease.deadline]).map_err(|e|e.to_string())?;
             if changed!=1 { return Err("staging claim lost".into()); } Ok(())
         })?;
@@ -1194,9 +1199,21 @@ impl ProcessingStaging {
             }
         }
         let (same_generation, valid) = self.with_store(|s| {
-            let same_generation = s.generation == receipt.db_generation && s.dataset_id == receipt.dataset_id;
-            let valid = s.connection.query_row("SELECT EXISTS(SELECT 1 FROM staged_work w JOIN staged_inputs i USING(task_id) WHERE w.task_id=?1 AND w.consumer=?2
-                AND w.state='processing' AND w.lease_id=?3 AND w.deadline>?4 AND i.state='active')", params![receipt.task_id, receipt.consumer.bit(), receipt.lease_id, protocol::now_secs()], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())?;
+            let same_generation =
+                s.generation == receipt.db_generation && s.dataset_id == receipt.dataset_id;
+            let valid = s
+                .connection
+                .query_row(
+                    store::VALID_RECEIPT_SQL,
+                    params![
+                        receipt.task_id,
+                        receipt.consumer.bit(),
+                        receipt.lease_id,
+                        protocol::now_secs()
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?;
             Ok((same_generation, valid))
         })?;
         if !same_generation {
@@ -1262,8 +1279,9 @@ impl ProcessingStaging {
             self.with_store(|s| {
                 s.connection
                     .execute_batch("DELETE FROM staged_inputs; DELETE FROM recap_objects; PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                journal::trim_after_revocation(&s.connection);
+                Ok(())
             })?;
         }
         Ok(())
@@ -1355,7 +1373,7 @@ impl ProcessingStaging {
                         params![id,consumer.bit(),next]).map_err(|e|e.to_string())?;
                 }
             }
-            tx.execute("UPDATE staged_inputs SET expires=?2 WHERE task_id=?1 AND expires>?2",params![id,state.expires_at]).map_err(|e|e.to_string())?;
+            tx.execute(store::SHORTEN_EXPIRY_SQL, params![id,state.expires_at]).map_err(|e|e.to_string())?;
             if state.retired { tx.execute("UPDATE staged_inputs SET state='retired',payload=NULL WHERE task_id=?1
                 AND (state!='retired' OR payload IS NOT NULL)",[id]).map_err(|e|e.to_string())?; }
             tx.commit().map_err(|e|e.to_string())
@@ -1403,12 +1421,17 @@ impl ProcessingStaging {
         })?;
         // Service revocation above already covered tasks absent from this DB.
         self.with_store(|s| {
+            if tasks.is_empty() {
+                return Ok(());
+            }
             let tx=s.connection.unchecked_transaction().map_err(|e|e.to_string())?;
             for id in tasks {
                 tx.execute("UPDATE staged_inputs SET state='retired',payload=NULL WHERE task_id=?1",[&id]).map_err(|e|e.to_string())?;
                 tx.execute("UPDATE staged_work SET state='waiting_for_auth',lease_id=NULL WHERE task_id=?1 AND state!='completed'",[&id]).map_err(|e|e.to_string())?;
             }
-            tx.commit().map_err(|e|e.to_string())
+            tx.commit().map_err(|e|e.to_string())?;
+            journal::trim_after_revocation(&s.connection);
+            Ok(())
         })
     }
 
@@ -1616,7 +1639,7 @@ impl ProcessingStaging {
             // This local page budget runs even while a service is unavailable;
             // it never changes a live input or depends on a broker grant.
             while rows.next().map_err(|e| e.to_string())?.is_some() {}
-            Ok(())
+            journal::checkpoint(&store.connection).map_err(|e| e.to_string())
         })
     }
 }

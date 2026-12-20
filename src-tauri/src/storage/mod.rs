@@ -207,6 +207,9 @@ pub struct StorageState {
     /// order itself holds no plaintext and expires on its own; see
     /// `search.rs::CachedSearchOrder`.
     search_order_cache: Mutex<Option<search::CachedSearchOrder>>,
+    /// Bounded, process-local receipts for protected recap recovery. A hit
+    /// still requires the current authorization and matching archive bytes.
+    recap_commits: Mutex<recap::RecentCommits>,
     /// A bounded chronological CLIP prefix and cursor, without plaintext query
     /// or screenshot content. Its watcher invalidates it on database writes.
     clip_chronological_cache: Mutex<Option<clip_chronological::CachedClipOrder>>,
@@ -248,15 +251,16 @@ impl Drop for NamedConnectionGuard<'_> {
             sample.finish(self.guard.as_ref(), self.acquired_at.elapsed());
         }
         let hold_duration = self.acquired_at.elapsed();
-        let repair = matches!(
+        let index_maintenance = matches!(
             self.caller,
-            "automatic_index_repair_page"
+            "agent_index_write"
+                | "automatic_index_repair_page"
                 | "manual_index_repair_page"
                 | "index_repair_checkpoint"
                 | "publish_missing_jobs"
                 | "reap_derived_batch"
         );
-        if hold_duration.as_secs() >= 1 || (repair && hold_duration.as_millis() >= 250) {
+        if hold_duration.as_secs() >= 1 || (index_maintenance && hold_duration.as_millis() >= 250) {
             tracing::warn!(
                 "[DIAG:DB] Mutex hold took {:?} for '{}'",
                 hold_duration,
@@ -334,6 +338,7 @@ impl StorageState {
             clip_cache_load_lock: Mutex::new(()),
             semantic_cache_reset_generation: AtomicU64::new(0),
             search_order_cache: Mutex::new(None),
+            recap_commits: Mutex::default(),
             clip_chronological_cache: Mutex::new(None),
             db_generation: AtomicU64::new(0),
         }

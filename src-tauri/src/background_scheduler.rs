@@ -980,6 +980,10 @@ async fn wait_for_scheduler_wake(
 fn pause_delay_ms(manual: bool, reason: &str, default: Duration) -> i64 {
     let delay = if manual {
         default
+    } else if reason == "smart_cluster_no_progress" {
+        // An unchanged backlog can otherwise claim and release a staged
+        // lease on every tick. Manual enqueue still clears the deadline.
+        Duration::from_secs(30)
     } else {
         crate::semantic_runtime::model_retry_delay(reason).unwrap_or(default)
     };
@@ -988,6 +992,30 @@ fn pause_delay_ms(manual: bool, reason: &str, default: Duration) -> i64 {
 
 fn should_refresh_backlog(reason: SchedulerWake) -> bool {
     !matches!(reason, SchedulerWake::Notification)
+}
+
+// After a real model admission failure, recheck memory before persisting
+// another start, acquiring a screenshot and releasing it again. Still probe
+// periodically: the worker can evict other models, or the next screenshot
+// may require no reranking at all.
+fn wait_for_scoring_memory(
+    task: &BackgroundTaskState,
+    now: i64,
+    available: Option<u64>,
+    resident: impl FnOnce() -> bool,
+) -> bool {
+    task.task_kind == TASK_SMART_CLUSTER
+        && !task.manual_pending
+        && task.is_eligible(now)
+        && task.last_error.as_deref() == Some("waiting_for_memory")
+        && now.saturating_sub(task.next_attempt_at_ms) < 90_000
+        && available.is_some_and(|bytes| {
+            let peak = crate::semantic_models::estimated_cold_peak(
+                crate::ml_protocol::MlSemanticSession::BgeRerankerV2M3,
+            );
+            !background_policy::memory_admits(bytes, peak)
+        })
+        && !resident()
 }
 
 async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
@@ -1080,14 +1108,31 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
                 .any(|t| matches!(t.status.as_str(), "queued" | "running" | "retry_wait")),
             Ordering::Relaxed,
         );
+        let available = runtime
+            .adaptive
+            .resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest
+            .available_memory_bytes;
+        let scoring_waits = tasks.iter().any(|task| {
+            wait_for_scoring_memory(task, now, available, || {
+                app.state::<Arc<SemanticRuntimeState>>()
+                    .status()
+                    .resident_sessions
+                    .contains(&crate::ml_protocol::MlSemanticSession::BgeRerankerV2M3)
+            })
+        });
         let selected =
             select_next_runnable_task(&tasks, now, AUTO_AGING_LIMIT.as_millis() as i64, |task| {
-                BackgroundTaskKind::parse(&task.task_kind).is_some_and(|kind| {
-                    gate_reason_for_kind(&app, task.manual_pending, kind).is_none()
-                }) && (task.manual_pending
-                    || !app
-                        .state::<Arc<SemanticRuntimeState>>()
-                        .external_background_waiting())
+                !(scoring_waits && task.task_kind == TASK_SMART_CLUSTER)
+                    && BackgroundTaskKind::parse(&task.task_kind).is_some_and(|kind| {
+                        gate_reason_for_kind(&app, task.manual_pending, kind).is_none()
+                    })
+                    && (task.manual_pending
+                        || !app
+                            .state::<Arc<SemanticRuntimeState>>()
+                            .external_background_waiting())
             });
         let (kind, manual) = if let Some(selected) = selected {
             selected
@@ -1120,6 +1165,14 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
                 .unwrap_or(false);
             (kind, manual)
         };
+        if scoring_waits && kind == BackgroundTaskKind::SmartCluster {
+            *runtime
+                .blocked_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some("waiting_for_memory".into());
+            background_activity::blocked(kind.as_str(), "waiting_for_memory");
+            continue;
+        }
         if !manual
             && app
                 .state::<Arc<SemanticRuntimeState>>()
@@ -1628,6 +1681,36 @@ mod tests {
         retry.status = "retry_wait".to_string();
         retry.next_attempt_at_ms = 10_000;
         assert_eq!(select_next_task(&[retry], 9_999, 1_000), None);
+    }
+
+    #[test]
+    fn memory_deferral_only_holds_cold_automatic_retries_and_allows_recovery() {
+        let mut row = task(TASK_SMART_CLUSTER, 0, false, 1);
+        row.next_attempt_at_ms = 30_000;
+        assert!(!wait_for_scoring_memory(&row, 30_000, Some(0), || false));
+        row.last_error = Some("waiting_for_memory".into());
+        assert!(wait_for_scoring_memory(&row, 30_000, Some(0), || false));
+        assert!(!wait_for_scoring_memory(&row, 31_000, Some(0), || true));
+        assert!(!wait_for_scoring_memory(
+            &row,
+            31_000,
+            Some(u64::MAX),
+            || false
+        ));
+        assert!(!wait_for_scoring_memory(&row, 120_000, Some(0), || false));
+        row.manual_pending = true;
+        assert!(!wait_for_scoring_memory(&row, 31_000, Some(0), || false));
+    }
+
+    #[test]
+    fn stalled_scoring_backs_off_without_delaying_manual_work() {
+        let stalled = "smart_cluster_no_progress";
+        assert_eq!(pause_delay_ms(false, stalled, TICK_INTERVAL), 30_000);
+        assert_eq!(pause_delay_ms(true, stalled, TICK_INTERVAL), 2_000);
+        assert_eq!(
+            pause_delay_ms(false, "foreground_request", TICK_INTERVAL),
+            2_000
+        );
     }
 
     #[test]
