@@ -2193,7 +2193,7 @@ impl StorageState {
     }
 
     fn write_agent_ocr_batch(&self, batch: OcrIndexBatch) -> Result<(), String> {
-        use super::blind_index::{BlindIndex, MutationStats};
+        use super::blind_index::BlindIndex;
         let guard = self.get_connection_named("agent_index_write")?;
         let conn = guard.as_ref().unwrap();
         let tx = db(conn.unchecked_transaction())?;
@@ -2215,14 +2215,7 @@ impl StorageState {
                 }
             }
         }
-        let index = BlindIndex::open(&tx)?;
-        let mut stats = MutationStats::default();
-        for (hash, posting) in batch.tokens {
-            let posting = posting & &active;
-            if !posting.is_empty() {
-                index.add(&hash, &posting, &mut stats)?;
-            }
-        }
+        BlindIndex::open(&tx)?.append_recent(batch.tokens, &active)?;
         db(tx.commit())
     }
     fn refresh_agent_block(

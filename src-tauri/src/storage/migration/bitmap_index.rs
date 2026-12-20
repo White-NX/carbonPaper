@@ -112,6 +112,9 @@ impl StorageState {
         if done {
             return Ok(BlindIndexRepairProgress::default());
         }
+        // Exclusive repair needs a single, stable token namespace. Each
+        // fold has its own atomic commit and is safe to resume after a crash.
+        let index = BlindIndex::open(conn)?.drain_recent()?;
 
         let metadata_u64 = |key: &str| -> u64 {
             conn.query_row(
@@ -162,7 +165,6 @@ impl StorageState {
             removed_ocr_ids: metadata_u64(Self::BLIND_INDEX_REPAIR_REMOVED_IDS_KEY),
             ..BlindIndexRepairProgress::default()
         };
-        let index = BlindIndex::open(conn)?;
         let remaining = index.count_after(&cursor)?;
         status.total_postings = status
             .processed_postings

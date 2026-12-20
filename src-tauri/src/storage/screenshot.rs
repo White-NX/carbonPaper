@@ -3003,6 +3003,9 @@ impl StorageState {
             .unchecked_transaction()
             .map_err(|e| format!("Failed to start OCR cleanup transaction: {}", e))?;
 
+        if !delete_ids.is_empty() {
+            super::blind_index::BlindIndex::open(&tx)?.forget_recent_rows(&delete_ids)?;
+        }
         if !removals.is_empty() {
             let index = super::blind_index::BlindIndex::open(&tx)?;
             let mut stats = super::blind_index::MutationStats::default();

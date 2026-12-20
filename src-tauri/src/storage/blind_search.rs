@@ -368,6 +368,7 @@ pub(super) fn plan_groups<'a>(
 pub(super) struct PostingStore<'a> {
     pub(super) index: BlindIndex<'a>,
     pub(super) layouts: HashMap<String, bool>,
+    recent: HashMap<String, RoaringBitmap>,
     pub(super) sizes: HashMap<String, usize>,
     pub(super) cache: HashMap<String, Rc<RoaringBitmap>>,
 }
@@ -377,6 +378,7 @@ impl<'a> PostingStore<'a> {
     pub(super) fn new(conn: &'a Connection) -> Result<Self, String> {
         Ok(Self {
             index: BlindIndex::open(conn)?,
+            recent: HashMap::new(),
             layouts: HashMap::new(),
             sizes: HashMap::new(),
             cache: HashMap::new(),
@@ -386,17 +388,16 @@ impl<'a> PostingStore<'a> {
     fn from_index(index: BlindIndex<'a>) -> Self {
         Self {
             index,
+            recent: HashMap::new(),
             layouts: HashMap::new(),
             sizes: HashMap::new(),
             cache: HashMap::new(),
         }
     }
 
-    /// Asks the index which of these hashes exist and how large they are, in
-    /// one statement per [`SQL_CHUNK`].
-    ///
-    /// Inline BLOB lengths and chunk directory metrics let the planner order
-    /// work without deserializing or transferring any bitmap payload.
+    /// Ask for presence and sizes in batches. The base probe uses lengths
+    /// and directory metrics. Only recent matches need a size adjustment.
+    /// Keep those IDs for the entire query, including concurrent folds.
     pub(super) fn probe(
         &mut self,
         hashes: &[String],
@@ -404,6 +405,9 @@ impl<'a> PostingStore<'a> {
     ) -> Result<(), String> {
         let batch = self.index.probe(hashes)?;
         for posting in batch.postings {
+            if let Some(bitmap) = posting.recent {
+                self.recent.insert(posting.hash.clone(), bitmap);
+            }
             self.layouts.insert(posting.hash.clone(), posting.chunked);
             self.sizes.insert(posting.hash, posting.bytes);
         }
@@ -446,7 +450,7 @@ impl<'a> PostingStore<'a> {
         let mut union = RoaringBitmap::new();
         for (hash, _) in &group.present {
             let hint = self.layouts.get(hash).copied().unwrap_or(false);
-            let Some(posting) = self.index.read(hash, hint)? else {
+            let Some(posting) = self.index.read_probed(hash, hint, self.recent.get(hash))? else {
                 continue;
             };
             counts.loaded += posting.fragments;
