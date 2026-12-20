@@ -66,6 +66,137 @@ fn acquire_object(
 }
 
 #[test]
+fn source_spans_keep_holes_and_revoke_legacy_and_dense_grants_after_reopen() {
+    let (mut ledger, who, ds) = fixture();
+    let sparse = object(&mut ledger, &who, &ds, "sparse", &[30, 200], 101);
+    assert!(!ledger.requires_current_service().unwrap());
+    let mixed = object(
+        &mut ledger,
+        &who,
+        &ds,
+        "mixed",
+        &[33, 30, 31, 30, 32, 36, 37, 38, 41],
+        102,
+    );
+    let end = object(
+        &mut ledger,
+        &who,
+        &ds,
+        "last",
+        &(i64::MAX - 127..=i64::MAX).collect::<Vec<_>>(),
+        103,
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keys.db");
+    ledger
+        .conn
+        .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let mut ledger = Ledger::open_existing(&path).unwrap();
+    let counts: (i64,i64,i64) = ledger.conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM recap_sources), (SELECT COUNT(*) FROM recap_source_spans),
+            (SELECT value FROM broker_metadata WHERE key='schema')", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(counts, (3, 3, 3));
+    let plan = ledger
+        .conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            recap::RETIRE_BY_SOURCE_SQL
+        ))
+        .unwrap()
+        .query_map(params![who.sid, ds, 30, 30], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join(" ");
+    assert!(
+        plan.contains("recap_span_lookup") && plan.contains("recap_source_lookup"),
+        "{plan}"
+    );
+    let revoke = |ledger: &mut Ledger, id| {
+        ledger
+            .handle(
+                &who,
+                Request::RevokeScreenshots {
+                    dataset_id: ds.clone(),
+                    screenshot_ids: vec![id],
+                },
+                104,
+                &TestProtection,
+            )
+            .unwrap();
+    };
+    revoke(&mut ledger, 34);
+    assert!(acquire_object(&mut ledger, &who, &mixed, 105).is_ok());
+    revoke(&mut ledger, i64::MAX);
+    assert_eq!(
+        acquire_object(&mut ledger, &who, &end, 105).unwrap_err(),
+        BrokerError::Retired
+    );
+    revoke(&mut ledger, 30);
+    for key in [&mixed, &sparse] {
+        assert_eq!(
+            acquire_object(&mut ledger, &who, key, 105).unwrap_err(),
+            BrokerError::Retired
+        );
+    }
+    ledger.unregister_owner(&who.sid).unwrap();
+    assert_eq!(
+        ledger
+            .conn
+            .query_row("SELECT COUNT(*) FROM recap_source_spans", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(ledger.requires_current_service().unwrap());
+    ledger
+        .conn
+        .execute_batch("DROP TABLE recap_source_spans")
+        .unwrap();
+    drop(ledger);
+    assert!(matches!(
+        Ledger::open_existing(&path),
+        Err(BrokerError::Integrity)
+    ));
+}
+
+#[test]
+fn range_revocation_catches_overlapping_spans_and_preserves_the_newer_fence() {
+    let (mut ledger, who, ds) = fixture();
+    let key = object(&mut ledger, &who, &ds, "overlap", &[98, 99, 100], 101);
+    let tx = ledger.conn.transaction().unwrap();
+    tx.execute(
+        "WITH RECURSIVE ids(n) AS (VALUES(100) UNION ALL SELECT n+2 FROM ids WHERE n<8288)
+        INSERT INTO recap_revoked_sources SELECT ?1,?2,n FROM ids",
+        params![who.sid, ds],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO recap_revocation_budgets(owner,entries) VALUES(?1,4095)",
+        [&who.sid],
+    )
+    .unwrap();
+    Ledger::revoke_recap_source(&tx, &who.sid, &ds, 8290).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        acquire_object(&mut ledger, &who, &key, 105).unwrap_err(),
+        BrokerError::Retired
+    );
+    assert_eq!(
+        ledger
+            .conn
+            .query_row(
+                "SELECT value FROM broker_metadata WHERE key='schema'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
 fn recap_revocation_compaction_stays_bounded_and_never_restores_sources_or_existing_contexts() {
     let (mut ledger, who, dataset) = fixture();
     let context = object(

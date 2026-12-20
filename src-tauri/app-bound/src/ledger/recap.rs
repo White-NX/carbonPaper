@@ -13,6 +13,17 @@ pub(super) const PRUNE_RECAP_SQL: &str = "DELETE FROM recap_objects
 const EXACT_SOURCE_REVOCATIONS: i64 = 4096;
 const MAX_SOURCE_REVOCATIONS: i64 = 100_000;
 
+// A request contains at most 128 IDs. Never join spans across requests, so
+// revocation needs only an indexed 128-ID lookback even for a single source.
+pub(super) const RETIRE_BY_SOURCE_SQL: &str =
+    "UPDATE recap_objects SET state='retired',key_blob=NULL
+    WHERE owner=?1 AND dataset=?2 AND id IN (
+        SELECT object_id FROM recap_sources WHERE screenshot_id BETWEEN ?3 AND ?4
+        UNION ALL
+        SELECT object_id FROM recap_source_spans
+        WHERE first_id BETWEEN ?3-127 AND ?4 AND last_id>=?3
+    )";
+
 impl Ledger {
     pub(super) fn init_recap(conn: &Connection) -> Result<()> {
         db(conn.execute_batch("CREATE TABLE IF NOT EXISTS recap_objects (
@@ -27,6 +38,12 @@ impl Ledger {
                 object_id TEXT NOT NULL REFERENCES recap_objects(id) ON DELETE CASCADE,
                 screenshot_id INTEGER NOT NULL,PRIMARY KEY(object_id,screenshot_id));
             CREATE INDEX IF NOT EXISTS recap_source_lookup ON recap_sources(screenshot_id,object_id);
+            CREATE TABLE IF NOT EXISTS recap_source_spans (
+                object_id TEXT NOT NULL REFERENCES recap_objects(id) ON DELETE CASCADE,
+                first_id INTEGER NOT NULL CHECK(first_id>0),
+                last_id INTEGER NOT NULL CHECK(last_id>=first_id AND last_id-first_id<128),
+                PRIMARY KEY(object_id,first_id,last_id)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS recap_span_lookup ON recap_source_spans(first_id,last_id);
             CREATE TABLE IF NOT EXISTS recap_revoked_sources (
                 owner TEXT NOT NULL REFERENCES owners(sid),dataset TEXT NOT NULL,screenshot_id INTEGER NOT NULL,
                 PRIMARY KEY(owner,dataset,screenshot_id));
@@ -168,15 +185,13 @@ impl Ledger {
                 if state != "prepared" {
                     return Err(BrokerError::Retired);
                 }
-                for id in screenshot_ids {
-                    if Self::source_is_revoked(conn, &who.sid, &binding.dataset_id, *id)? {
-                        return Err(BrokerError::Retired);
-                    }
-                    db(conn.execute(
-                        "INSERT OR IGNORE INTO recap_sources VALUES(?1,?2)",
-                        params![object_id, id],
-                    ))?;
-                }
+                Self::register_recap_sources(
+                    conn,
+                    &who.sid,
+                    &binding.dataset_id,
+                    object_id,
+                    screenshot_ids,
+                )?;
                 Ok(Some(Response::Ok))
             }
             Request::ActivateRecapObject {
@@ -242,20 +257,79 @@ impl Ledger {
         Ok((binding, state, key, digest, expires))
     }
 
+    fn register_recap_sources(
+        conn: &Connection,
+        sid: &str,
+        dataset: &str,
+        object_id: &str,
+        sources: &[i64],
+    ) -> Result<()> {
+        // Preserve the original per-source authority check, including gaps,
+        // before publishing any part of this request.
+        if Self::any_source_revoked(conn, sid, dataset, sources)? {
+            return Err(BrokerError::Retired);
+        }
+        let mut ids = sources.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut exact = db(conn.prepare(
+            "INSERT INTO recap_sources(object_id,screenshot_id) VALUES(?1,?2)
+             ON CONFLICT(object_id,screenshot_id) DO NOTHING",
+        ))?;
+        let mut spans = None;
+        for run in ids.chunk_by(|a, b| *b - *a == 1) {
+            if run.len() < 3 {
+                for id in run {
+                    db(exact.execute(params![object_id, id]))?;
+                }
+                continue;
+            }
+            let insert = if let Some(insert) = &mut spans {
+                insert
+            } else {
+                // Old services only consult exact rows. Publish the downgrade
+                // fence atomically with the first span, never on an empty open.
+                db(conn.execute(
+                    "UPDATE broker_metadata SET value=3 WHERE key='schema' AND value<3",
+                    [],
+                ))?;
+                spans.insert(db(conn.prepare(
+                    "INSERT INTO recap_source_spans(object_id,first_id,last_id) VALUES(?1,?2,?3)
+                     ON CONFLICT(object_id,first_id,last_id) DO NOTHING",
+                ))?)
+            };
+            db(insert.execute(params![object_id, run[0], run[run.len() - 1]]))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn source_is_revoked(
         conn: &Connection,
         sid: &str,
         dataset: &str,
         id: i64,
     ) -> Result<bool> {
-        db(conn.query_row(
+        Self::any_source_revoked(conn, sid, dataset, &[id])
+    }
+
+    fn any_source_revoked(
+        conn: &Connection,
+        sid: &str,
+        dataset: &str,
+        sources: &[i64],
+    ) -> Result<bool> {
+        let mut query = db(conn.prepare(
             "SELECT
                 EXISTS(SELECT 1 FROM recap_revoked_sources WHERE owner=?1 AND dataset=?2 AND screenshot_id=?3)
                 OR EXISTS(SELECT 1 FROM recap_revoked_ranges WHERE owner=?1 AND dataset=?2 AND ?3 BETWEEN first_id AND last_id)
                 OR EXISTS(SELECT 1 FROM recap_revocation_budgets WHERE owner=?1 AND deny_all=1)",
-            params![sid, dataset, id],
-            |row| row.get(0),
-        ))
+        ))?;
+        for &id in sources {
+            if db(query.query_row(params![sid, dataset, id], |row| row.get(0)))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn revoke_recap_source(
@@ -277,7 +351,10 @@ impl Ledger {
             // Keep deletion available at the authority cap. A permanent owner
             // fence conservatively retires recap grants instead of dropping
             // revocations and letting a restored source acquire another grant.
-            db(conn.execute("UPDATE broker_metadata SET value=2 WHERE key='schema'", []))?;
+            db(conn.execute(
+                "UPDATE broker_metadata SET value=2 WHERE key='schema' AND value<2",
+                [],
+            ))?;
             db(conn.execute(
                 "UPDATE recap_revocation_budgets SET deny_all=1,entries=0 WHERE owner=?1",
                 [sid],
@@ -306,7 +383,10 @@ impl Ledger {
                 // Original services understand exact rows only. Commit the
                 // schema fence with compaction so a rollback cannot reopen
                 // the ledger and silently ignore the conservative range.
-                db(conn.execute("UPDATE broker_metadata SET value=2 WHERE key='schema'", []))?;
+                db(conn.execute(
+                    "UPDATE broker_metadata SET value=2 WHERE key='schema' AND value<2",
+                    [],
+                ))?;
                 let (first,last): (i64,i64) = db(conn.query_row("SELECT MIN(screenshot_id),MAX(screenshot_id) FROM recap_revoked_sources WHERE owner=?1 AND dataset=?2", params![sid,dataset], |row| Ok((row.get(0)?,row.get(1)?))))?;
                 let existed: bool = db(conn.query_row("SELECT EXISTS(SELECT 1 FROM recap_revoked_ranges WHERE owner=?1 AND dataset=?2)", params![sid,dataset], |row|row.get(0)))?;
                 db(conn.execute("INSERT INTO recap_revoked_ranges VALUES(?1,?2,?3,?4) ON CONFLICT(owner,dataset) DO UPDATE SET first_id=MIN(first_id,excluded.first_id),last_id=MAX(last_id,excluded.last_id)", params![sid,dataset,first,last]))?;
@@ -320,17 +400,14 @@ impl Ledger {
                 ))?;
                 // Compaction may close small gaps too. Retire existing recap
                 // contexts in the broader range; other task consumers remain live.
-                db(conn.execute("UPDATE recap_objects SET state='retired',key_blob=NULL WHERE owner=?1 AND dataset=?2
-                    AND id IN (SELECT object_id FROM recap_sources WHERE screenshot_id BETWEEN
-                        (SELECT first_id FROM recap_revoked_ranges WHERE owner=?1 AND dataset=?2) AND
-                        (SELECT last_id FROM recap_revoked_ranges WHERE owner=?1 AND dataset=?2))", params![sid,dataset]))?;
+                let (lo,hi): (i64,i64) = db(conn.query_row(
+                    "SELECT first_id,last_id FROM recap_revoked_ranges WHERE owner=?1 AND dataset=?2",
+                    params![sid,dataset],|r| Ok((r.get(0)?,r.get(1)?))))?;
+                db(conn.execute(RETIRE_BY_SOURCE_SQL, params![sid, dataset, lo, hi]))?;
+                return Ok(());
             }
         }
-        db(conn.execute(
-            "UPDATE recap_objects SET state='retired',key_blob=NULL WHERE owner=?1 AND dataset=?2
-            AND id IN (SELECT object_id FROM recap_sources WHERE screenshot_id=?3)",
-            params![sid, dataset, id],
-        ))?;
+        db(conn.execute(RETIRE_BY_SOURCE_SQL, params![sid, dataset, id, id]))?;
         Ok(())
     }
 

@@ -106,8 +106,17 @@ impl Ledger {
             [],
             |r| r.get(0),
         ))?;
-        if !matches!(schema, 1 | 2) {
+        if !matches!(schema, 1..=3) {
             return Err(BrokerError::VersionMismatch);
+        }
+        // A v3 ledger may already authorize objects through spans. Never
+        // recreate an empty source table over a missing authority mapping.
+        if schema == 3 && !db(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='recap_source_spans')",
+            [],
+            |r| r.get::<_,bool>(0),
+        ))? {
+            return Err(BrokerError::Integrity);
         }
         let has_revision: bool = db(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='source_revision')",
@@ -127,7 +136,7 @@ impl Ledger {
         Ok(Self { conn })
     }
 
-    /// Compacted revocations cannot be interpreted by the original service.
+    /// Compacted revocations and source spans require compatible services.
     /// Keep this fence after owner removal, just like retained key authority.
     pub(crate) fn requires_current_service(&self) -> Result<bool> {
         db(self.conn.query_row(
