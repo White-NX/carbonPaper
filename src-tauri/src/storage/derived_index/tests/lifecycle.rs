@@ -501,9 +501,24 @@ fn expiry_reaps_aged_subjects_and_leaves_the_rest_alone() {
         .unwrap();
     assert_eq!(expired, vec!["20".to_string()]);
 
-    assert!(storage
-        .delete_derived_index_subject(DerivedIndexKind::SemanticText, "20")
-        .unwrap());
+    assert_eq!(
+        storage
+            .reap_derived_batch(DerivedIndexKind::SemanticText, 1)
+            .unwrap(),
+        (1, true)
+    );
+    assert_eq!(
+        storage
+            .reap_derived_batch(DerivedIndexKind::SemanticText, 1)
+            .unwrap(),
+        (0, true)
+    );
+    assert_eq!(
+        storage
+            .reap_derived_batch(DerivedIndexKind::SemanticText, 1)
+            .unwrap(),
+        (0, false)
+    );
     assert!(storage
         .list_expired_semantic_text_subjects("-30 days", 100)
         .unwrap()
@@ -545,6 +560,16 @@ fn expiry_also_sweeps_a_ledger_row_whose_screenshot_is_gone() {
         .list_expired_semantic_text_subjects("-30 days", 100)
         .unwrap();
     assert_eq!(expired, vec!["999".to_string()]);
+    assert_eq!(
+        storage
+            .reap_derived_batch(DerivedIndexKind::SemanticText, 64)
+            .unwrap(),
+        (1, false)
+    );
+    assert!(storage
+        .list_expired_semantic_text_subjects("-30 days", 100)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

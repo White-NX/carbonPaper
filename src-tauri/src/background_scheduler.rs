@@ -598,12 +598,10 @@ fn queue_depths(storage: Option<tauri::State<'_, Arc<StorageState>>>) -> serde_j
         return serde_json::json!({});
     };
     let semantic = storage
-        .derived_index_backlog(DerivedIndexKind::SemanticText, 5)
-        .map(|backlog| backlog.ready)
+        .ready_index_job_count(DerivedIndexKind::SemanticText)
         .unwrap_or(0);
     let clip = storage
-        .derived_index_backlog(DerivedIndexKind::ClipImage, 5)
-        .map(|backlog| backlog.ready)
+        .ready_index_job_count(DerivedIndexKind::ClipImage)
         .unwrap_or(0);
     let smart = storage.count_smart_cluster_pending().unwrap_or(0).max(0) as u64;
     serde_json::json!({
@@ -672,9 +670,7 @@ pub(crate) fn gate_reason_for_kind(
                 return reason;
             }
         }
-        if storage.background_processing_enabled()
-            && crate::processing_stage::ready_for_kind(&storage, kind)
-        {
+        if staged {
             return environment_gate_reason(app, EnvironmentPolicy::IdleOnly);
         }
         if kind == BackgroundTaskKind::SmartCluster
@@ -687,8 +683,8 @@ pub(crate) fn gate_reason_for_kind(
             }
             if storage
                 .processing_stage
-                .owned_screenshot_ids(Consumer::SmartCluster)
-                .is_ok_and(|ids| !ids.is_empty())
+                .has_owned_screenshot(Consumer::SmartCluster)
+                .unwrap_or(false)
             {
                 return Some("retry_wait");
             }
@@ -804,17 +800,28 @@ async fn refresh_backlog(app: &AppHandle) {
     };
     let storage = storage.inner().clone();
     let count_storage = storage.clone();
+    let smart_enabled = crate::registry_config::get_bool("smart_cluster_enabled").unwrap_or(false);
+    let idle = environment_gate_reason(app, EnvironmentPolicy::IdleOnly).is_none()
+        && !crate::power::is_saving_power(app)
+        && storage.is_background_authorized();
     let counts = tokio::task::spawn_blocking(move || {
-        let semantic = count_storage
-            .has_ready_derived_index_jobs(DerivedIndexKind::SemanticText, 5)
-            .unwrap_or(false);
+        let attempts = crate::index_pipeline::MAX_ATTEMPTS;
+        let semantic = smart_enabled
+            && (count_storage
+                .has_ready_derived_index_jobs(DerivedIndexKind::SemanticText, attempts)
+                .unwrap_or(false)
+                || (idle
+                    && count_storage
+                        .probe_index_repair(
+                            DerivedIndexKind::SemanticText,
+                            Some(crate::minilm_index::SEMANTIC_TEXT_RETENTION),
+                        )
+                        .unwrap_or(false)));
         let clip = count_storage
-            .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, 5)
-            .unwrap_or(false);
-        let smart = count_storage
-            .count_smart_cluster_pending()
-            .unwrap_or(0)
-            .max(0) as u64;
+            .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, attempts)
+            .unwrap_or(false)
+            || (idle && crate::clip_index::probe_missing(&count_storage).unwrap_or(false));
+        let smart = smart_enabled && count_storage.has_smart_cluster_pending().unwrap_or(false);
         (semantic, clip, smart)
     })
     .await;
@@ -857,9 +864,7 @@ async fn refresh_backlog(app: &AppHandle) {
     // and turn an admission-gated queue into a self-waking hot loop.
     // Automatic text indexing supplies Smart Cluster candidate retrieval.
     // Pending ledger rows resume when the feature is enabled again.
-    let semantic_consumers =
-        crate::registry_config::get_bool("smart_cluster_enabled").unwrap_or(false);
-    if semantic && semantic_consumers {
+    if semantic {
         let _ = storage.enqueue_background_task_if_changed(TASK_SEMANTIC_INDEX, false, now_ms());
     }
     if clip {
@@ -867,7 +872,7 @@ async fn refresh_backlog(app: &AppHandle) {
     }
     // A disabled smart cluster feature must not enqueue scoring work, even when
     // pending rows exist. The registry is the application-side source of truth.
-    if smart > 0 && crate::registry_config::get_bool("smart_cluster_enabled").unwrap_or(false) {
+    if smart {
         let _ = storage.enqueue_background_task_if_changed(TASK_SMART_CLUSTER, false, now_ms());
     }
 }
@@ -970,6 +975,15 @@ async fn wait_for_scheduler_wake(
         _ = ticker.tick() => SchedulerWake::Tick,
         _ = wake.notified() => SchedulerWake::Notification,
     }
+}
+
+fn pause_delay_ms(manual: bool, reason: &str, default: Duration) -> i64 {
+    let delay = if manual {
+        default
+    } else {
+        crate::semantic_runtime::model_retry_delay(reason).unwrap_or(default)
+    };
+    delay.as_millis() as i64
 }
 
 fn should_refresh_backlog(reason: SchedulerWake) -> bool {
@@ -1273,10 +1287,11 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
                     .blocked_reason
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = slice.skipped_reason.clone();
+                let reason = slice.skipped_reason.as_deref().unwrap_or("deferred");
                 let _ = storage.defer_background_task(
                     kind.as_str(),
-                    now_ms().saturating_add(TICK_INTERVAL.as_millis() as i64),
-                    slice.skipped_reason.as_deref().unwrap_or("deferred"),
+                    now_ms().saturating_add(pause_delay_ms(manual, reason, TICK_INTERVAL)),
+                    reason,
                 );
             }
             Ok(slice) => {
@@ -1306,10 +1321,18 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
             }
             Err(error) => {
                 if error.is_pause() {
+                    let reason = match error {
+                        TaskError::Paused(reason) => reason,
+                        _ => "background_paused",
+                    };
                     let _ = storage.defer_background_task(
                         kind.as_str(),
-                        now_ms().saturating_add(250),
-                        "background_paused",
+                        now_ms().saturating_add(pause_delay_ms(
+                            manual,
+                            reason,
+                            Duration::from_millis(250),
+                        )),
+                        reason,
                     );
                     continue;
                 }

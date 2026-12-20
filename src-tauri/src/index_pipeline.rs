@@ -56,6 +56,29 @@ pub(crate) fn may_run(app: &AppHandle, mode: PassMode) -> bool {
             .is_none())
 }
 
+/// Recheck after waiting for maintenance and again after the OCR read.
+/// Each admitted page owns its own short-lived maintenance permit.
+pub(crate) fn check_repair_access(
+    storage: &StorageState,
+    generation: u64,
+    manual: bool,
+) -> TaskResult<()> {
+    if storage.db_generation() != generation {
+        return Err(TaskError::Paused("dataset_changed"));
+    }
+    if storage.is_database_maintenance_pending() || crate::maintenance::is_active() {
+        return Err(TaskError::Paused(MAINTENANCE_STARTED));
+    }
+    if manual {
+        if !storage.is_silent_read_authorized() {
+            return Err(TaskError::Paused("session_locked"));
+        }
+    } else if !storage.is_background_authorized() {
+        return Err(TaskError::Paused("waiting_for_unlock"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexRunSummary {
     /// Accepted by the durable scheduler.

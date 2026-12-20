@@ -155,7 +155,9 @@ pub struct StorageState {
     /// Online compaction and incremental vacuum share one paced execution slot.
     rewrite_budget: rewrite_budget::RewriteBudget,
     dedup_reconciliation: Mutex<screenshot::DedupReconciliation>,
-    clip_orphan_reconciliation: Mutex<derived_index::ClipOrphanReconciliation>,
+    clip_orphan_reconciliation: Mutex<derived_index::DerivedSweep>,
+    text_expiry: Mutex<derived_index::DerivedSweep>,
+    index_repair: Mutex<[derived_index::RepairState; 2]>,
     /// Whether thumbnail warmup has already completed this session
     pub(crate) thumbnail_warmup_done: AtomicBool,
     /// Whether startup VACUUM is currently running
@@ -246,7 +248,15 @@ impl Drop for NamedConnectionGuard<'_> {
             sample.finish(self.guard.as_ref(), self.acquired_at.elapsed());
         }
         let hold_duration = self.acquired_at.elapsed();
-        if hold_duration.as_secs() >= 1 {
+        let repair = matches!(
+            self.caller,
+            "automatic_index_repair_page"
+                | "manual_index_repair_page"
+                | "index_repair_checkpoint"
+                | "publish_missing_jobs"
+                | "reap_derived_batch"
+        );
+        if hold_duration.as_secs() >= 1 || (repair && hold_duration.as_millis() >= 250) {
             tracing::warn!(
                 "[DIAG:DB] Mutex hold took {:?} for '{}'",
                 hold_duration,
@@ -308,6 +318,8 @@ impl StorageState {
             rewrite_budget: rewrite_budget::RewriteBudget::default(),
             dedup_reconciliation: Mutex::default(),
             clip_orphan_reconciliation: Mutex::default(),
+            text_expiry: Mutex::default(),
+            index_repair: Mutex::default(),
             thumbnail_warmup_done: AtomicBool::new(false),
             startup_vacuum_in_progress: AtomicBool::new(false),
             derived_generation_publish_lock: Mutex::new(()),

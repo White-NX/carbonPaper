@@ -471,13 +471,9 @@ fn repair_scope(storage: &StorageState) -> RepairScope {
 pub(crate) const BACKFILL_APPROVED: &str = "approved";
 pub(crate) const BACKFILL_DECLINED: &str = "declined";
 
-/// Ceiling on how many times a manual run re-runs the repair scan.
-///
-/// The loop ends when a scan makes no progress, which is the real condition;
-/// this only stops a candidate that can neither be queued nor excluded — a
-/// screenshot deleted between the two statements, say — from spinning the loop
-/// forever. At `MAINTENANCE_BATCH` per pass it admits roughly a million images.
-const MAX_REPAIR_PASSES: usize = 4096;
+/// Keep the original manual work budget while allowing the cursor to pass
+/// arbitrarily many already indexed rows.
+const MAX_REPAIR_SUBJECTS: usize = 4096 * MAINTENANCE_BATCH as usize;
 
 async fn run_pass(
     app: &AppHandle,
@@ -523,6 +519,7 @@ async fn run_pass(
         }));
     }
 
+    let generation = storage.db_generation();
     if mode.is_manual() || (run_maintenance && !locked) {
         let mut removed = 0;
         loop {
@@ -553,11 +550,7 @@ async fn run_pass(
             // Repair reads the encrypted archive. Run it once per quantum
             // during an unlocked pass.
             if run_maintenance && !locked {
-                let scope_storage = storage.clone();
-                let scope = tokio::task::spawn_blocking(move || repair_scope(&scope_storage))
-                    .await
-                    .unwrap_or(RepairScope::Suspended);
-                reconcile_missing(storage.clone(), scope).await?;
+                reconcile_missing(storage.clone(), generation, None).await?;
             }
             let mut fast_retry_used = false;
             drain_queue(
@@ -571,24 +564,25 @@ async fn run_pass(
             .await
         }
         PassMode::Manual => {
-            let scope_storage = storage.clone();
-            let scope = tokio::task::spawn_blocking(move || repair_scope(&scope_storage))
-                .await
-                .unwrap_or(RepairScope::Suspended);
             // Queue everything in scope before draining, so the progress total
             // is the whole job rather than one scan's worth of it. A user who
             // approved a backfill and was quoted a duration for it should not
             // have to press the button once per 256 images to collect on that
             // quote — which is what a single scan per press would mean.
-            let mut passes = 0;
-            while passes < MAX_REPAIR_PASSES {
-                passes += 1;
-                if reconcile_missing(storage.clone(), scope).await? == 0 {
-                    break;
-                }
+            let mut resolved_total = 0;
+            let mut cursor = crate::storage::RepairCursor::default();
+            while !locked && resolved_total < MAX_REPAIR_SUBJECTS {
                 if app.state::<Arc<ClipIndexRunState>>().stopped_by_user() {
-                    break;
+                    return Ok(PassOutcome::refused(STOPPED_BY_USER));
                 }
+                if let Some(reason) = stand_aside_for_foreground(app).await {
+                    return Ok(PassOutcome::refused(reason));
+                }
+                let (resolved, next) =
+                    reconcile_missing(storage.clone(), generation, Some(cursor)).await?;
+                resolved_total += resolved;
+                let Some(next) = next else { break };
+                cursor = next;
             }
             let run = app.state::<Arc<ClipIndexRunState>>().inner().clone();
             let counting = storage.clone();
@@ -1247,48 +1241,64 @@ pub(crate) fn reap_orphan_batch(storage: &StorageState) -> Result<(usize, bool),
     Ok((removed, has_more))
 }
 
-/// Queue eligible images that have no ledger row, as far back as `scope` allows.
-///
-/// Returns how many subjects the pass resolved — queued plus excluded — which
-/// is what tells a manual run's loop that there is nothing left to find.
+pub(crate) fn probe_missing(storage: &StorageState) -> Result<bool, String> {
+    let scope = repair_scope(storage);
+    if scope == RepairScope::Suspended {
+        return Ok(false);
+    }
+    storage.probe_index_repair(DerivedIndexKind::ClipImage, scan_window(scope))
+}
+
+/// An empty page can precede missing subjects. Keep the manual cursor local;
+/// automatic work resumes the persisted sweep after the queue drains.
 async fn reconcile_missing(
     storage: Arc<StorageState>,
-    scope: RepairScope,
-) -> Result<usize, TaskError> {
-    if scope == RepairScope::Suspended {
-        return Ok(0);
-    }
-    let window = scan_window(scope);
-    let (queued, excluded) =
-        tokio::task::spawn_blocking(move || -> Result<(usize, usize), TaskError> {
-            let hashes = storage.list_clip_image_index_candidates(window, MAINTENANCE_BATCH)?;
-            if hashes.is_empty() {
-                return Ok((0, 0));
-            }
-            let indexable = indexable_hashes(&storage, &hashes)?;
-            let mut queued = 0;
-            let mut excluded = 0;
-            for hash in &hashes {
-                let spec = clip_job_spec(hash);
-                if indexable.contains_key(hash) {
-                    if storage.ensure_derived_index_job(&spec).is_ok() {
-                        queued += 1;
-                    }
-                } else if storage
-                    .exclude_derived_index_subject(&spec, EMPTY_SOURCE_CODE, EMPTY_SOURCE_REASON)
-                    .unwrap_or(false)
-                {
-                    excluded += 1;
-                }
-            }
-            Ok((queued, excluded))
-        })
-        .await
-        .map_err(|error| format!("reconcile task failed: {error}"))??;
+    generation: u64,
+    manual: Option<crate::storage::RepairCursor>,
+) -> Result<(usize, Option<crate::storage::RepairCursor>), TaskError> {
+    let (queued, excluded, next) = tokio::task::spawn_blocking(move || -> Result<_, TaskError> {
+        let _activity = storage.background_db_read();
+        index_pipeline::check_repair_access(&storage, generation, manual.is_some())?;
+        let scope = repair_scope(&storage);
+        if scope == RepairScope::Suspended {
+            return Ok((0, 0, None));
+        }
+        let window = scan_window(scope);
+        let kind = DerivedIndexKind::ClipImage;
+        let page = if let Some(cursor) = manual.as_ref() {
+            storage.manual_repair_page(kind, window, cursor, MAINTENANCE_BATCH as usize)?
+        } else if let Some(page) = storage.automatic_repair_page(kind, window, false)? {
+            page
+        } else {
+            return Ok((0, 0, None));
+        };
+        let hashes = &page.hashes;
+        let indexable = indexable_hashes(&storage, hashes)?;
+        let specs = hashes
+            .iter()
+            .map(|hash| clip_job_spec(hash))
+            .collect::<Vec<_>>();
+        let jobs = specs
+            .iter()
+            .map(|spec| (spec, indexable.contains_key(&spec.subject_key)))
+            .collect::<Vec<_>>();
+        index_pipeline::check_repair_access(&storage, generation, manual.is_some())?;
+        if !jobs.is_empty() && repair_scope(&storage) != scope {
+            return Err(TaskError::Paused("repair_scope_changed"));
+        }
+        let (queued, excluded) =
+            storage.publish_missing_jobs(&page, &jobs, EMPTY_SOURCE_CODE, EMPTY_SOURCE_REASON)?;
+        if manual.is_none() {
+            storage.finish_repair_page(&page)?;
+        }
+        Ok((queued, excluded, page.next))
+    })
+    .await
+    .map_err(|error| format!("reconcile task failed: {error}"))??;
     if queued > 0 || excluded > 0 {
         tracing::info!("[CLIP:INDEX] repair queued {queued}, excluded {excluded}");
     }
-    Ok(queued + excluded)
+    Ok((queued + excluded, next))
 }
 
 /// Drain the CLIP queue now, at the user's request.
@@ -1539,9 +1549,7 @@ pub async fn get_clip_backfill_offer(
             return Ok(deferred_backfill_offer());
         }
 
-        let work = storage
-            .clip_image_backfill_work(ASSUMED_MEGAPIXELS)
-            .unwrap_or_default();
+        let work = storage.clip_image_backfill_work(ASSUMED_MEGAPIXELS)?;
         let backlog = storage
             .derived_index_backlog(DerivedIndexKind::ClipImage, MAX_ATTEMPTS)
             .unwrap_or_default();
