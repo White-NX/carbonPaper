@@ -73,6 +73,14 @@ async fn interrupted_cold_loads_back_off_automatic_retries_without_delaying_manu
         Err(TaskError::Paused("waiting_for_resident_model"))
     ));
     let manual = RequestWatch::new(Instant::now() + Duration::from_secs(5));
+    let capture = RequestWatch {
+        capture_power: Some(Arc::new(crate::power::PowerState::new())),
+        ..manual.clone()
+    };
+    assert!(matches!(
+        state.check_cold_retry(MlProvider::Cpu, session, &capture),
+        Err(TaskError::Paused("waiting_for_resident_model"))
+    ));
     assert!(state
         .check_cold_retry(MlProvider::Cpu, session, &manual)
         .is_ok());

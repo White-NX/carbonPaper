@@ -371,8 +371,30 @@ async fn run_pass(
     // would spend the affinity budget on database work and would make the
     // queue's progress depend on how often the scheduler happens to re-enter.
     if run_maintenance {
+        let generation = storage.db_generation();
         reap_expired(storage.clone()).await?;
-        reconcile_missing(storage.clone()).await?;
+        let mut remaining = MAINTENANCE_BATCH as usize;
+        let mut cursor = mode.is_manual().then(crate::storage::RepairCursor::default);
+        loop {
+            if mode.is_manual() {
+                if app.state::<Arc<SemanticIndexRunState>>().stopped_by_user() {
+                    return Ok(PassOutcome::refused(STOPPED_BY_USER));
+                }
+                if Instant::now() >= deadline {
+                    return Ok(PassOutcome::refused(DEADLINE_REACHED));
+                }
+                if let Some(reason) = stand_aside_for_foreground(app, deadline, &mut waited).await {
+                    return Ok(PassOutcome::refused(reason));
+                }
+            }
+            let (visited, next) =
+                reconcile_missing(storage.clone(), generation, cursor, remaining).await?;
+            remaining = remaining.saturating_sub(visited);
+            if !mode.is_manual() || remaining == 0 || next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
     }
 
     match mode {
@@ -576,14 +598,7 @@ async fn drain_until_done(
 /// a row that predates them rather than the normal path.
 async fn reap_expired(storage: Arc<StorageState>) -> Result<(), TaskError> {
     let removed = tokio::task::spawn_blocking(move || -> Result<usize, TaskError> {
-        let subjects = storage
-            .list_expired_semantic_text_subjects(SEMANTIC_TEXT_RETENTION, MAINTENANCE_BATCH)?;
-        let mut removed = 0usize;
-        for subject in subjects {
-            if storage.delete_derived_index_subject(DerivedIndexKind::SemanticText, &subject)? {
-                removed += 1;
-            }
-        }
+        let (removed, _) = storage.reap_derived_batch(DerivedIndexKind::SemanticText, 64)?;
         Ok(removed)
     })
     .await
@@ -608,44 +623,46 @@ async fn reap_expired(storage: Arc<StorageState>) -> Result<(), TaskError> {
 /// would hand the same screenshot back on the next pass, forever, and once
 /// enough of them accumulated they would fill the query's `LIMIT` and starve the
 /// repair of screenshots that really are missing a vector.
-async fn reconcile_missing(storage: Arc<StorageState>) -> Result<(), TaskError> {
-    let (queued, excluded) =
-        tokio::task::spawn_blocking(move || -> Result<(usize, usize), TaskError> {
-            let ids = storage
-                .list_semantic_text_index_candidates(SEMANTIC_TEXT_RETENTION, MAINTENANCE_BATCH)?;
-            if ids.is_empty() {
-                return Ok((0, 0));
+async fn reconcile_missing(
+    storage: Arc<StorageState>,
+    generation: u64,
+    manual: Option<crate::storage::RepairCursor>,
+    remaining: usize,
+) -> Result<(usize, Option<crate::storage::RepairCursor>), TaskError> {
+    let (queued, excluded, visited, next) =
+        tokio::task::spawn_blocking(move || -> Result<_, TaskError> {
+            let _activity = storage.background_db_read();
+            index_pipeline::check_repair_access(&storage, generation, manual.is_some())?;
+            let kind = DerivedIndexKind::SemanticText;
+            let window = Some(SEMANTIC_TEXT_RETENTION);
+            let mut page = if let Some(cursor) = manual.as_ref() {
+                storage.manual_repair_page(kind, window, cursor, MAINTENANCE_BATCH as usize)?
+            } else if let Some(page) = storage.automatic_repair_page(kind, window, false)? {
+                page
+            } else {
+                return Ok((0, 0, 0, None));
+            };
+            // Limit actual manual work without shrinking the scan to one
+            // visited screenshot per lock near the end of the budget.
+            page.ids.truncate(remaining);
+            let sources = minilm_sources(&storage, &page.ids)?;
+            let jobs = sources
+                .indexable
+                .values()
+                .map(|source| (&source.spec, true))
+                .chain(sources.excluded.values().map(|spec| (spec, false)))
+                .collect::<Vec<_>>();
+            index_pipeline::check_repair_access(&storage, generation, manual.is_some())?;
+            let (queued, excluded) = storage.publish_missing_jobs(
+                &page,
+                &jobs,
+                EMPTY_SOURCE_CODE,
+                EMPTY_SOURCE_REASON,
+            )?;
+            if manual.is_none() {
+                storage.finish_repair_page(&page)?;
             }
-            let sources = minilm_sources(&storage, &ids)?;
-            let mut queued = 0usize;
-            for source in sources.indexable.values() {
-                match storage.ensure_derived_index_job(&source.spec) {
-                    Ok(_) => queued += 1,
-                    // A screenshot deleted between the candidate query and here.
-                    Err(error) => tracing::debug!(
-                        "[SEMANTIC:INDEX] skipped repair enqueue for {}: {error}",
-                        source.spec.subject_key
-                    ),
-                }
-            }
-            let mut excluded = 0usize;
-            for spec in sources.excluded.values() {
-                match storage.exclude_derived_index_subject(
-                    spec,
-                    EMPTY_SOURCE_CODE,
-                    EMPTY_SOURCE_REASON,
-                ) {
-                    Ok(true) => excluded += 1,
-                    // Deleted between the candidate query and here; the
-                    // lifecycle triggers already removed its rows.
-                    Ok(false) => {}
-                    Err(error) => tracing::debug!(
-                        "[SEMANTIC:INDEX] could not record exclusion for {}: {error}",
-                        spec.subject_key
-                    ),
-                }
-            }
-            Ok((queued, excluded))
+            Ok((queued, excluded, page.ids.len(), page.next))
         })
         .await
         .map_err(|error| format!("reconcile task failed: {error}"))??;
@@ -655,7 +672,7 @@ async fn reconcile_missing(storage: Arc<StorageState>) -> Result<(), TaskError> 
     if excluded > 0 {
         tracing::info!("[SEMANTIC:INDEX] excluded {excluded} screenshot(s) with no text to encode");
     }
-    Ok(())
+    Ok((visited, next))
 }
 
 /// One claimed job: its model input, ledger identity, and commit authorization.

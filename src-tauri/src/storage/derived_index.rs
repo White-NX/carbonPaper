@@ -15,8 +15,12 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod repair;
+pub(crate) use repair::RepairCursor;
+pub(super) use repair::RepairState;
+
 mod orphans;
-pub(super) use orphans::ClipOrphanReconciliation;
+pub(super) use orphans::DerivedSweep;
 
 const MAX_SUBJECT_KEY_BYTES: usize = 1024;
 pub(super) const MAX_METADATA_BYTES: usize = 4096;
@@ -1264,7 +1268,7 @@ impl StorageState {
         let guard = self.get_connection_named("claimable_derived_index_jobs")?;
         let conn = guard.as_ref().ok_or("Database not initialized")?;
         let mut statement = conn
-            .prepare(&claimable_jobs_sql())
+            .prepare(&claimable_jobs_sql_for(max_attempts))
             .map_err(|error| format!("Failed to prepare claimable job query: {error}"))?;
         let rows = statement
             .query_map(
@@ -1290,18 +1294,26 @@ impl StorageState {
     ) -> Result<bool, String> {
         let guard = self.get_connection_named("has_ready_derived_index_jobs")?;
         let conn = guard.as_ref().ok_or("Database not initialized")?;
-        conn.query_row(
-            &format!(
-                "SELECT EXISTS (
-                    SELECT 1 FROM derived_index_jobs
-                        INDEXED BY idx_derived_index_jobs_ready_order
-                    WHERE {READY_JOB_PREDICATE}
-                 )"
-            ),
-            params![index_kind.as_str(), max_attempts],
-            |row| row.get(0),
-        )
-        .map_err(|error| format!("Failed to inspect ready derived index jobs: {error}"))
+        conn.prepare_cached(&ready_jobs_sql(max_attempts))
+            .and_then(|mut stmt| {
+                stmt.query_row(params![index_kind.as_str(), max_attempts], |row| row.get(0))
+            })
+            .map_err(|error| format!("Failed to inspect ready derived index jobs: {error}"))
+    }
+
+    /// The scheduler's status display only needs due rows. In particular a
+    /// disabled feature may have a large queue of future or exhausted jobs.
+    pub(crate) fn ready_index_job_count(&self, kind: DerivedIndexKind) -> Result<u64, String> {
+        let guard = self.get_connection_named("ready_index_job_count")?;
+        let conn = guard.as_ref().ok_or("Database not initialized")?;
+        conn.prepare_cached(&ready_range_sql(true))
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    params![kind.as_str(), crate::index_pipeline::MAX_ATTEMPTS],
+                    |row| Ok(row.get::<_, i64>(0)?.max(0) as u64),
+                )
+            })
+            .map_err(|error| format!("Failed to count ready index jobs: {error}"))
     }
 
     /// Ledger depth, for the read path's backend diagnostic.
@@ -1316,25 +1328,30 @@ impl StorageState {
     ) -> Result<DerivedIndexBacklog, String> {
         let guard = self.get_connection_named("derived_index_backlog")?;
         let conn = guard.as_ref().ok_or("Database not initialized")?;
+        // The ordered claim index omits exhausted rows. Count them as
+        // failures minus retryable failures, using only covering indexes
+        // for the normal budget. Never visit each failed job's error text.
+        let retry_range = if max_attempts <= crate::index_pipeline::MAX_ATTEMPTS {
+            "INDEXED BY idx_derived_failed_due WHERE status='failed' AND attempts<5"
+        } else {
+            "WHERE status='failed'"
+        };
         conn.query_row(
-            &format!(
-                r#"
-                SELECT
-                    COALESCE(SUM(CASE WHEN {CLAIMABLE_JOB_PREDICATE} THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN (
-                        (status IN ('pending', 'waiting_for_auth')
-                         OR (status = 'failed' AND attempts < ?2))
-                        AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)
-                    ) THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'failed' AND attempts >= ?2
-                                      THEN 1 ELSE 0 END), 0),
-                    CAST((julianday('now') - julianday(
-                        MIN(CASE WHEN {CLAIMABLE_JOB_PREDICATE} THEN updated_at END)
-                    )) * 86400 AS INTEGER)
-                FROM derived_index_jobs
-                WHERE index_kind = ?1 AND status IN ('pending', 'waiting_for_auth', 'failed')
-                "#
-            ),
+            &format!(r#"
+                SELECT COUNT(*),
+                    COUNT(*) FILTER(WHERE next_retry_at IS NULL OR next_retry_at<=CURRENT_TIMESTAMP),
+                    (SELECT COUNT(*) FROM derived_index_jobs WHERE index_kind=?1 AND status='failed')
+                        - COUNT(*) FILTER(WHERE failed),
+                    CAST((julianday('now') - julianday(MIN(updated_at))) * 86400 AS INTEGER)
+                FROM (
+                    SELECT next_retry_at,updated_at,0 AS failed FROM derived_index_jobs
+                    INDEXED BY idx_derived_index_jobs_status
+                    WHERE index_kind=?1 AND status IN ('pending','waiting_for_auth')
+                    UNION ALL
+                    SELECT next_retry_at,updated_at,1 FROM derived_index_jobs {retry_range}
+                    AND index_kind=?1 AND attempts<?2
+                )
+                "#),
             params![index_kind.as_str(), max_attempts],
             |row| {
                 Ok(DerivedIndexBacklog {
@@ -1370,54 +1387,35 @@ impl StorageState {
     /// `retention_modifier` is a SQLite datetime modifier such as `-30 days`,
     /// bound as a parameter. Screenshots older than it are outside the window
     /// this index keeps at all, so they are not candidates.
+    #[cfg(test)]
     pub fn list_semantic_text_index_candidates(
         &self,
         retention_modifier: &str,
         limit: u32,
     ) -> Result<Vec<i64>, String> {
-        let limit = limit.clamp(1, 10_000);
-        let guard = self.get_connection_named("list_semantic_text_index_candidates")?;
-        let conn = guard.as_ref().ok_or("Database not initialized")?;
-        let mut statement = conn
-            .prepare(
-                r#"
-                SELECT s.id
-                FROM screenshots s
-                WHERE s.is_deleted = 0
-                  AND s.created_at >= datetime('now', ?1)
-                  AND EXISTS (
-                      SELECT 1 FROM ocr_results o
-                      WHERE o.screenshot_id = s.id AND o.is_deleted = 0
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM derived_index_jobs j
-                      WHERE j.index_kind = 'semantic_text'
-                        AND j.subject_key = CAST(s.id AS TEXT)
-                  )
-                ORDER BY s.created_at DESC, s.id DESC
-                LIMIT ?2
-                "#,
-            )
-            .map_err(|error| format!("Failed to prepare index candidate query: {error}"))?;
-        let rows = statement
-            .query_map(params![retention_modifier, limit], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_err(|error| format!("Failed to query index candidates: {error}"))?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()
-            .map_err(|error| format!("Failed to read index candidate row: {error}"))
+        let mut result = Vec::new();
+        let mut cursor = RepairCursor::default();
+        let generation = self.db_generation();
+        let limit = limit.clamp(1, 10_000) as usize;
+        while result.len() < limit {
+            let page = self.manual_repair_page(
+                DerivedIndexKind::SemanticText,
+                Some(retention_modifier),
+                &cursor,
+                limit - result.len(),
+            )?;
+            if page.generation != generation {
+                return Err("semantic repair dataset changed".into());
+            }
+            result.extend(page.ids);
+            let Some(next) = page.next else { break };
+            cursor = next;
+        }
+        Ok(result)
     }
 
-    /// Subjects the semantic index should no longer hold: aged out of the
-    /// retention window, or with no live screenshot behind them.
-    ///
-    /// Ageing is the part that needs a query. Deletion is already handled
-    /// transactionally by `cleanup_derived_index_on_screenshot_soft_delete` and
-    /// its hard-delete twin, and [`Self::ensure_derived_index_job`] refuses to
-    /// queue work for a subject that is not live, so the `s.id IS NULL` branch
-    /// cannot be produced through the normal APIs. It is kept because a row that
-    /// arrived some other way — a database written before those triggers — has
-    /// no `created_at` to age against and would otherwise never be reclaimed.
+    /// Reference query for testing the incremental expiry sweep.
+    #[cfg(test)]
     pub fn list_expired_semantic_text_subjects(
         &self,
         retention_modifier: &str,
@@ -1456,45 +1454,36 @@ impl StorageState {
     /// Image hashes the CLIP index should hold but has no ledger row for.
     ///
     /// `created_after` is an optional SQLite datetime modifier (`-7 days`) to bound the scan.
+    #[cfg(test)]
     pub fn list_clip_image_index_candidates(
         &self,
         created_after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<String>, String> {
-        let limit = limit.clamp(1, 10_000);
-        let guard = self.get_connection_named("list_clip_image_index_candidates")?;
-        let conn = guard.as_ref().ok_or("Database not initialized")?;
-        let mut statement = conn
-            .prepare(
-                r#"
-                SELECT s.image_hash
-                FROM screenshots s
-                WHERE s.is_deleted = 0
-                  AND (?1 IS NULL OR s.created_at >= datetime('now', ?1))
-                  AND EXISTS (
-                      SELECT 1 FROM ocr_results o
-                      WHERE o.screenshot_id = s.id AND o.is_deleted = 0
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM derived_index_jobs j
-                      WHERE j.index_kind = 'clip_image'
-                        AND j.subject_key = s.image_hash
-                  )
-                ORDER BY s.created_at DESC, s.id DESC
-                LIMIT ?2
-                "#,
-            )
-            .map_err(|error| format!("Failed to prepare CLIP candidate query: {error}"))?;
-        let rows = statement
-            .query_map(params![created_after, limit], |row| row.get::<_, String>(0))
-            .map_err(|error| format!("Failed to query CLIP candidates: {error}"))?;
-        rows.collect::<rusqlite::Result<Vec<String>>>()
-            .map_err(|error| format!("Failed to read CLIP candidate row: {error}"))
+        let mut result = Vec::new();
+        let mut cursor = RepairCursor::default();
+        let generation = self.db_generation();
+        let limit = limit.clamp(1, 10_000) as usize;
+        while result.len() < limit {
+            let page = self.manual_repair_page(
+                DerivedIndexKind::ClipImage,
+                created_after,
+                &cursor,
+                limit - result.len(),
+            )?;
+            if page.generation != generation {
+                return Err("clip repair dataset changed".into());
+            }
+            result.extend(page.hashes);
+            let Some(next) = page.next else { break };
+            cursor = next;
+        }
+        Ok(result)
     }
 
     /// How much work a full CLIP backfill would be, over the whole history.
     ///
-    /// The same population [`Self::list_clip_image_index_candidates`] returns
+    /// The same population the paged repair scan returns
     /// with no age bound, counted rather than listed, plus the one property that
     /// decides what encoding it costs. Measured 2026-08-04, a CLIP encode is
     /// dominated by decode and resize and is therefore very nearly linear in the
@@ -1512,10 +1501,11 @@ impl StorageState {
         &self,
         assumed_megapixels: f64,
     ) -> Result<ClipBackfillWork, String> {
-        let guard = self.get_connection_named("clip_image_backfill_work")?;
-        let conn = guard.as_ref().ok_or("Database not initialized")?;
-        conn.query_row(
-            r#"
+        // An explicit estimate needs the complete aggregate. Keep that read
+        // off the capture and foreground connection, fenced against maintenance.
+        self.with_read_connection_named("clip_image_backfill_work", |conn| {
+            conn.query_row(
+                r#"
             SELECT COUNT(*), COALESCE(SUM(
                 CASE WHEN s.width > 0 AND s.height > 0
                      THEN (s.width * 1.0 * s.height) / 1000000.0
@@ -1533,21 +1523,22 @@ impl StorageState {
                     AND j.subject_key = s.image_hash
               )
             "#,
-            params![assumed_megapixels],
-            |row| {
-                Ok(ClipBackfillWork {
-                    images: row.get::<_, i64>(0)?.max(0) as u64,
-                    megapixels: row.get::<_, f64>(1)?.max(0.0),
-                })
-            },
-        )
-        .map_err(|error| format!("Failed to size the CLIP backfill: {error}"))
+                params![assumed_megapixels],
+                |row| {
+                    Ok(ClipBackfillWork {
+                        images: row.get::<_, i64>(0)?.max(0) as u64,
+                        megapixels: row.get::<_, f64>(1)?.max(0.0),
+                    })
+                },
+            )
+            .map_err(|error| format!("Failed to size the CLIP backfill: {error}"))
+        })
     }
 
     /// Records that a subject has nothing to index, so the repair scan stops
     /// selecting it.
     ///
-    /// [`Self::list_semantic_text_index_candidates`] decides corpus membership
+    /// The repair scan decides corpus membership
     /// from SQL alone — a live screenshot inside the retention window with at
     /// least one OCR row — because the text that really decides it lives in
     /// encrypted columns no predicate can read. `minilm_sources` applies the
@@ -1767,22 +1758,57 @@ const READY_JOB_PREDICATE: &str = "index_kind = ?1 \
      AND (status != 'failed' OR attempts < ?2) \
      AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)";
 
+// Keep the automatic retry budget in sync with the two partial indexes.
+// Other budgets are allowed for diagnostics and use the general predicate.
+const _: () = assert!(crate::index_pipeline::MAX_ATTEMPTS == 5);
+fn ready_jobs_sql(max_attempts: u32) -> String {
+    if max_attempts != crate::index_pipeline::MAX_ATTEMPTS {
+        return format!(
+            "SELECT EXISTS(SELECT 1 FROM derived_index_jobs WHERE {READY_JOB_PREDICATE})"
+        );
+    }
+    ready_range_sql(false)
+}
+
+// Each of the four disjoint ranges can be counted or probed independently
+// with an index seek, even when every retry is scheduled for the future.
+fn ready_range_sql(count: bool) -> String {
+    let (project, join) = if count {
+        ("(SELECT COUNT(*)", "+")
+    } else {
+        ("EXISTS(SELECT 1", "OR")
+    };
+    format!("SELECT
+      {project} FROM derived_index_jobs INDEXED BY idx_derived_index_jobs_status
+        WHERE index_kind=?1 AND status IN ('pending','waiting_for_auth') AND next_retry_at IS NULL)
+      {join} {project} FROM derived_index_jobs INDEXED BY idx_derived_index_jobs_status
+        WHERE index_kind=?1 AND status IN ('pending','waiting_for_auth') AND next_retry_at<=CURRENT_TIMESTAMP)
+      {join} {project} FROM derived_index_jobs INDEXED BY idx_derived_failed_due
+        WHERE index_kind=?1 AND status='failed' AND attempts<5 AND attempts<?2 AND next_retry_at IS NULL)
+      {join} {project} FROM derived_index_jobs INDEXED BY idx_derived_failed_due
+        WHERE index_kind=?1 AND status='failed' AND attempts<5 AND attempts<?2 AND next_retry_at<=CURRENT_TIMESTAMP)")
+}
+
+fn claimable_jobs_sql_for(max_attempts: u32) -> String {
+    if max_attempts > crate::index_pipeline::MAX_ATTEMPTS {
+        return format!(
+            "SELECT {JOB_ROW_COLUMNS} FROM derived_index_jobs
+            WHERE {READY_JOB_PREDICATE} ORDER BY updated_at,subject_key LIMIT ?3"
+        );
+    }
+    claimable_jobs_sql()
+}
+
 fn claimable_jobs_sql() -> String {
     // The first ordered entries must not require sorting every pending job
     // before an automatic pass can claim its one subject.
     format!(
         "SELECT {JOB_ROW_COLUMNS}
-         FROM derived_index_jobs INDEXED BY idx_derived_index_jobs_ready_order
-         WHERE {READY_JOB_PREDICATE}
+         FROM derived_index_jobs INDEXED BY idx_derived_runnable_order
+         WHERE {READY_JOB_PREDICATE} AND (status!='failed' OR attempts<5)
          ORDER BY updated_at, subject_key LIMIT ?3"
     )
 }
-
-/// One definition of "a worker could still pick this up", with `?2` bound to
-/// the retry budget. `waiting_for_auth` counts because the session it stalled
-/// on may have been unlocked since.
-const CLAIMABLE_JOB_PREDICATE: &str = "(status IN ('pending', 'waiting_for_auth') \
-     OR (status = 'failed' AND attempts < ?2))";
 
 type JobRow = (
     String,

@@ -132,6 +132,43 @@ fn postprocess_retry_uses_bounded_exponential_backoff() {
 }
 
 #[test]
+fn capture_completion_records_pending_work_once_and_preserves_an_edits_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = crate::storage::test_storage_with_schema(temp.path().into());
+    let execute = |sql: &str| {
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    execute("INSERT INTO screenshots(id,image_path,image_hash,status) VALUES(1,'1.enc','original','committed');");
+    let status = |state| {
+        storage
+            .set_ocr_status(1, state, Some("rust"), None, None, None, None)
+            .unwrap()
+    };
+    let changes = || storage.db.lock().unwrap().as_ref().unwrap().total_changes();
+    status("running");
+    assert!(storage
+        .list_pending_ocr_postprocess_ids(1)
+        .unwrap()
+        .is_empty());
+    let before = changes();
+    status("completed");
+    assert_eq!(changes() - before, 1);
+    assert_eq!(storage.list_pending_ocr_postprocess_ids(1).unwrap(), [1]);
+    execute("INSERT INTO screenshot_edit_ocr_jobs(screenshot_id,image_hash,status) VALUES(1,'edited','completed');
+        UPDATE screenshot_ocr_status SET postprocess_status='processing',postprocess_lease='lease' WHERE screenshot_id=1;");
+    let before = changes();
+    status("completed");
+    assert_eq!(changes(), before);
+}
+
+#[test]
 fn vision_requires_complete_ocr_for_live_matching_versions() {
     let temp = tempfile::tempdir().unwrap();
     let credential_state = Arc::new(CredentialManagerState::new(temp.path().to_path_buf()));

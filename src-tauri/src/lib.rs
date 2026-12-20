@@ -384,6 +384,11 @@ async fn run_delete_queue_maintenance_loop(app_handle: tauri::AppHandle) {
                         if let Err(error) = clip_index::reap_orphan_batch(&storage) {
                             tracing::warn!("[CLIP:INDEX] orphan reaper failed: {error}");
                         }
+                        if let Err(error) =
+                            storage.reap_derived_batch(storage::DerivedIndexKind::SemanticText, 64)
+                        {
+                            tracing::warn!("[SEMANTIC:INDEX] expiry scan failed: {error}");
+                        }
                     }
                     storage.run_incremental_vacuum_if_idle(500, 500)
                 }

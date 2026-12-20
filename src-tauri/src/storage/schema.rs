@@ -358,10 +358,14 @@ impl StorageState {
                 ON derived_embeddings(index_kind, model_id, model_revision, embedding_version);
             CREATE INDEX IF NOT EXISTS idx_derived_index_jobs_status
                 ON derived_index_jobs(index_kind, status, next_retry_at, updated_at);
-            CREATE INDEX IF NOT EXISTS idx_derived_index_jobs_ready_order
+            DROP INDEX IF EXISTS idx_derived_index_jobs_ready_order;
+            CREATE INDEX IF NOT EXISTS idx_derived_runnable_order
                 ON derived_index_jobs(index_kind, updated_at, subject_key,
                                       status, next_retry_at, attempts)
-                WHERE status IN ('pending', 'waiting_for_auth', 'failed');
+                WHERE status IN ('pending','waiting_for_auth','failed') AND (status!='failed' OR attempts<5);
+            CREATE INDEX IF NOT EXISTS idx_derived_failed_due
+                ON derived_index_jobs(index_kind,next_retry_at,attempts,updated_at)
+                WHERE status='failed' AND attempts<5;
             CREATE INDEX IF NOT EXISTS idx_derived_index_jobs_processing
                 ON derived_index_jobs(status) WHERE status = 'processing';
 

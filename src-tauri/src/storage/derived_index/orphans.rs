@@ -14,7 +14,7 @@ enum Cursor {
 }
 
 #[derive(Clone, Default)]
-pub(in crate::storage) struct ClipOrphanReconciliation {
+pub(in crate::storage) struct DerivedSweep {
     generation: u64,
     next_run: Option<Instant>,
     jobs: Cursor,
@@ -24,6 +24,7 @@ pub(in crate::storage) struct ClipOrphanReconciliation {
 fn scan_page(
     conn: &Connection,
     table: &str,
+    kind: DerivedIndexKind,
     cursor: &mut Cursor,
     limit: u32,
     orphans: &mut HashSet<String>,
@@ -35,29 +36,43 @@ fn scan_page(
     };
     // Apply the limit to visited keys, including live subjects. Both tables'
     // primary-key indexes cover this walk without loading the vector BLOBs.
+    let live = match kind {
+        DerivedIndexKind::ClipImage => "s.image_hash=t.subject_key",
+        DerivedIndexKind::SemanticText => {
+            "s.id=CAST(t.subject_key AS INTEGER)
+            AND (s.created_at IS NULL OR s.created_at>=datetime('now',?4))"
+        }
+    };
     let mut stmt = conn
         .prepare_cached(&format!(
             "SELECT t.subject_key, NOT EXISTS (
                 SELECT 1 FROM screenshots s
-                WHERE s.image_hash = t.subject_key AND s.is_deleted = 0
+                WHERE {live} AND s.is_deleted = 0
              )
              FROM {table} t
-             WHERE t.index_kind = 'clip_image' AND t.subject_key {comparison} ?1
+             WHERE t.index_kind = ?3 AND t.subject_key {comparison} ?1
              ORDER BY t.subject_key LIMIT ?2"
         ))
-        .map_err(|error| format!("Failed to prepare orphaned CLIP page: {error}"))?;
+        .map_err(|error| format!("Failed to prepare expired index page: {error}"))?;
+    let args = params![
+        bound,
+        limit,
+        kind.as_str(),
+        crate::minilm_index::SEMANTIC_TEXT_RETENTION
+    ];
+    let count = stmt.parameter_count();
     let mut rows = stmt
-        .query(params![bound, limit])
-        .map_err(|error| format!("Failed to query orphaned CLIP page: {error}"))?;
+        .query(&args[..count])
+        .map_err(|error| format!("Failed to query expired index page: {error}"))?;
     for visited in 1..=limit {
         let Some(row) = rows
             .next()
-            .map_err(|error| format!("Failed to read orphaned CLIP page: {error}"))?
+            .map_err(|error| format!("Failed to read expired index page: {error}"))?
         else {
             *cursor = Cursor::Done;
             break;
         };
-        let decode = |error| format!("Failed to decode orphaned CLIP subject: {error}");
+        let decode = |error| format!("Failed to decode expired index subject: {error}");
         let orphaned = row.get::<_, bool>(1).map_err(decode)?;
         if orphaned || visited == limit {
             let subject: String = row.get(0).map_err(decode)?;
@@ -80,34 +95,44 @@ impl StorageState {
         &self,
         limit: u32,
     ) -> Result<(usize, bool), String> {
-        let mut cursor = self
-            .clip_orphan_reconciliation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        self.reap_derived_batch(DerivedIndexKind::ClipImage, limit)
+    }
+
+    pub(crate) fn reap_derived_batch(
+        &self,
+        kind: DerivedIndexKind,
+        limit: u32,
+    ) -> Result<(usize, bool), String> {
+        let sweep = match kind {
+            DerivedIndexKind::ClipImage => &self.clip_orphan_reconciliation,
+            DerivedIndexKind::SemanticText => &self.text_expiry,
+        };
+        let mut cursor = sweep.lock().unwrap_or_else(|error| error.into_inner());
         if cursor.generation == self.db_generation()
             && cursor.next_run.is_some_and(|next| Instant::now() < next)
         {
             return Ok((0, false));
         }
-        let mut guard = self.get_connection_named("reap_orphaned_clip_image_batch")?;
+        let mut guard = self.get_connection_named("reap_derived_batch")?;
         let generation = self.db_generation();
         let mut next = if cursor.generation == generation {
             cursor.clone()
         } else {
-            ClipOrphanReconciliation {
+            DerivedSweep {
                 generation,
-                ..ClipOrphanReconciliation::default()
+                ..DerivedSweep::default()
             }
         };
         let conn = guard.as_mut().ok_or("Database not initialized")?;
         let tx = conn
             .transaction()
-            .map_err(|error| format!("Failed to start orphaned CLIP cleanup: {error}"))?;
+            .map_err(|error| format!("Failed to start expired index cleanup: {error}"))?;
         let limit = limit.clamp(1, 256);
         let mut orphans = HashSet::new();
         scan_page(
             &tx,
             "derived_index_jobs",
+            kind,
             &mut next.jobs,
             limit,
             &mut orphans,
@@ -115,11 +140,11 @@ impl StorageState {
         scan_page(
             &tx,
             "derived_embeddings",
+            kind,
             &mut next.embeddings,
             limit,
             &mut orphans,
         )?;
-        let kind = DerivedIndexKind::ClipImage;
         let mut removed = 0;
         let epochs = if orphans.is_empty() {
             None
@@ -133,7 +158,7 @@ impl StorageState {
             Some((before, read_derived_data_epoch(&tx, kind)?))
         };
         tx.commit()
-            .map_err(|error| format!("Failed to commit orphaned CLIP cleanup: {error}"))?;
+            .map_err(|error| format!("Failed to commit expired index cleanup: {error}"))?;
         if let Some((before, after)) = epochs {
             self.note_semantic_cache_removals(
                 kind,
@@ -145,10 +170,10 @@ impl StorageState {
         let has_more =
             !matches!(next.jobs, Cursor::Done) || !matches!(next.embeddings, Cursor::Done);
         if !has_more {
-            next = ClipOrphanReconciliation {
+            next = DerivedSweep {
                 generation,
                 next_run: Some(Instant::now() + RECHECK_INTERVAL),
-                ..ClipOrphanReconciliation::default()
+                ..DerivedSweep::default()
             };
         }
         *cursor = next;

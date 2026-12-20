@@ -320,6 +320,12 @@ fn only_jobs_a_worker_could_actually_pick_up_are_claimable() {
         .unwrap();
     assert_eq!(generous.claimable, 3);
     assert_eq!(generous.ready, 2);
+    assert_eq!(
+        storage
+            .ready_index_job_count(DerivedIndexKind::SemanticText)
+            .unwrap(),
+        generous.ready
+    );
     assert_eq!(generous.exhausted, 0);
 
     // A different index kind must not leak into either number.
@@ -496,4 +502,237 @@ fn index_candidates_are_screenshots_with_text_no_ledger_row_and_inside_retention
         .list_semantic_text_index_candidates("-30 days", 100)
         .unwrap();
     assert_eq!(candidates, vec![10]);
+}
+
+#[test]
+fn automatic_repair_advances_across_empty_pages_and_resumes_without_skipping_ties() {
+    let (_temp, storage) = test_storage();
+    let kind = DerivedIndexKind::ClipImage;
+    let execute = |sql: &str| {
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    // One timestamp spans many pages. Only a very old row and an undated
+    // legacy import are missing from the ledger.
+    execute("WITH RECURSIVE rows(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM rows WHERE id<2304)
+             INSERT INTO screenshots(id,image_path,image_hash,created_at)
+                SELECT id,id||'.enc','h'||id,datetime('now','-30 days') FROM rows;
+             INSERT INTO screenshots(id,image_path,image_hash,created_at) VALUES (2305,'null','undated',NULL);
+             INSERT INTO ocr_results(screenshot_id,text_hash) SELECT id,'text'||id FROM screenshots;
+             INSERT INTO derived_index_jobs(index_kind,subject_key,status,model_id,model_revision,embedding_version,source_fingerprint)
+             SELECT 'clip_image',image_hash,'completed','m','r',1,'f' FROM screenshots WHERE id NOT IN (1,2305);");
+    // Progress calls can accumulate across executions of a cached statement.
+    // Measure the delta of each page, including all its component seeks.
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = ticks.clone();
+    storage
+        .db
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .progress_handler(
+            1000,
+            Some(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let next = || {
+        use std::sync::atomic::Ordering;
+        let start = ticks.load(Ordering::Relaxed);
+        let page = storage
+            .automatic_repair_page(kind, None, false)
+            .unwrap()
+            .unwrap();
+        let cost = ticks.load(Ordering::Relaxed) - start;
+        assert!(cost < 15, "a tied page took {cost} thousand VM steps");
+        page
+    };
+    let writes = || storage.db.lock().unwrap().as_ref().unwrap().total_changes();
+    let start = writes();
+    for _ in 0..16 {
+        let page = next();
+        assert!(page.hashes.is_empty());
+        storage.finish_repair_page(&page).unwrap();
+    }
+    assert_eq!(
+        writes() - start,
+        1,
+        "do not journal a checkpoint for each page"
+    );
+    *storage.index_repair.lock().unwrap() = Default::default();
+    let cursor = next();
+    assert!(cursor.hashes.is_empty());
+    storage.finish_repair_page(&cursor).unwrap();
+    let candidate = next();
+    assert_eq!(candidate.hashes, ["h1"]);
+    assert_eq!(
+        next().hashes,
+        ["h1"],
+        "interruptions must replay the unfinished page"
+    );
+    storage.finish_repair_page(&candidate).unwrap();
+    let legacy = next();
+    assert_eq!(legacy.hashes, ["undated"]);
+    storage.finish_repair_page(&legacy).unwrap();
+    let end = writes();
+    for _ in 0..30 {
+        assert!(storage
+            .automatic_repair_page(kind, None, false)
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(writes(), end);
+    assert_eq!(
+        storage.list_clip_image_index_candidates(None, 10).unwrap(),
+        ["h1", "undated"]
+    );
+    execute(
+        "INSERT INTO screenshots(id,image_path,image_hash)VALUES(2306,'new','new');
+             INSERT INTO ocr_results(screenshot_id,text_hash)VALUES(2306,'new');",
+    );
+    *storage.index_repair.lock().unwrap() = Default::default();
+    let fresh = next();
+    assert_eq!(fresh.hashes, ["new"]);
+    storage
+        .publish_missing_jobs(&fresh, &[(&job(kind, "new"), true)], "empty", "no text")
+        .unwrap();
+    storage.finish_repair_page(&fresh).unwrap();
+    assert!(storage
+        .automatic_repair_page(kind, None, false)
+        .unwrap()
+        .is_none());
+    assert!(storage
+        .automatic_repair_page(kind, Some("-7 days"), false)
+        .unwrap()
+        .unwrap()
+        .hashes
+        .is_empty());
+    // Publication from a prior database must not advance another database.
+    let stale = next();
+    storage.bump_db_generation();
+    execute("DELETE FROM app_metadata WHERE key='clip_repair_cursor_v1'");
+    let end = writes();
+    storage.finish_repair_page(&stale).unwrap();
+    assert_eq!(writes(), end);
+    let _reader = storage.foreground_db_read().unwrap();
+    assert!(storage
+        .automatic_repair_page(kind, None, false)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn automatic_retry_probe_skips_exhausted_and_future_jobs() {
+    let (_temp, storage) = test_storage();
+    let guard = storage.db.lock().unwrap();
+    let conn = guard.as_ref().unwrap();
+    conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        INSERT INTO derived_index_jobs(index_kind,subject_key,status,attempts,next_retry_at,model_id,model_revision,embedding_version,source_fingerprint)
+        SELECT 'clip_image',printf('%05d',i),CASE WHEN i%3=0 THEN 'pending' ELSE 'failed' END,
+          CASE WHEN i%3=1 THEN 5 ELSE 1 END, CASE WHEN i%3!=1 THEN '9999-12-31 00:00:00' END,'m','r',1,'f' FROM n;").unwrap();
+    let mut stmt = conn.prepare(&ready_jobs_sql(5)).unwrap();
+    let ready: bool = stmt
+        .query_row(params!["clip_image", 5], |row| row.get(0))
+        .unwrap();
+    assert!(!ready);
+    assert!(stmt.get_status(rusqlite::StatementStatus::VmStep) < 250);
+    drop(stmt);
+    let mut count = conn.prepare(&ready_range_sql(true)).unwrap();
+    assert_eq!(
+        count
+            .query_row(params!["clip_image", 5], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(count.get_status(rusqlite::StatementStatus::VmStep) < 250);
+    drop(count);
+    drop(guard);
+    let backlog = storage
+        .derived_index_backlog(DerivedIndexKind::ClipImage, 5)
+        .unwrap();
+    assert_eq!(
+        (backlog.ready, backlog.claimable, backlog.exhausted),
+        (0, 6666, 3334)
+    );
+    let extended = storage
+        .derived_index_backlog(DerivedIndexKind::ClipImage, 6)
+        .unwrap();
+    assert_eq!(
+        (extended.ready, extended.claimable, extended.exhausted),
+        (3334, 10000, 0)
+    );
+    assert!(storage
+        .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, 6)
+        .unwrap());
+    storage
+        .reset_derived_index_retries(DerivedIndexKind::ClipImage)
+        .unwrap();
+    assert!(storage
+        .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, 5)
+        .unwrap());
+}
+
+#[test]
+fn publishing_a_repair_page_preserves_concurrent_leases_and_deletions() {
+    let (_temp, storage) = test_storage();
+    let kind = DerivedIndexKind::ClipImage;
+    let specs = ["queued", "empty", "busy", "deleted", "edited"].map(|hash| job(kind, hash));
+    for spec in &specs {
+        ensure_active_subject(&storage, spec);
+    }
+    let execute = |sql: &str| {
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    execute(
+        "INSERT INTO ocr_results(screenshot_id,text_hash) SELECT id,'text'||id FROM screenshots",
+    );
+    let page = storage
+        .automatic_repair_page(kind, None, false)
+        .unwrap()
+        .unwrap();
+    let token = queue_and_claim(&storage, &specs[2]);
+    execute("UPDATE screenshots SET is_deleted=1 WHERE image_hash='deleted';
+        INSERT INTO ocr_results(screenshot_id,text_hash) SELECT id,'changed' FROM screenshots WHERE image_hash='edited'");
+    let jobs = [
+        (&specs[0], true),
+        (&specs[1], false),
+        (&specs[2], false),
+        (&specs[3], true),
+        (&specs[4], false),
+    ];
+    let publish = || storage.publish_missing_jobs(&page, &jobs, "no_text", "no text");
+    assert_eq!(publish().unwrap(), (1, 1));
+    let writes = || storage.db.lock().unwrap().as_ref().unwrap().total_changes();
+    let before = writes();
+    assert_eq!(publish().unwrap(), (0, 0));
+    assert_eq!(writes(), before);
+    storage
+        .mark_derived_index_job_failed(&specs[2], &token, "failure", "after repair", None)
+        .unwrap();
+    assert!(storage
+        .get_derived_index_job(kind, "deleted")
+        .unwrap()
+        .is_none());
+    assert!(storage
+        .get_derived_index_job(kind, "edited")
+        .unwrap()
+        .is_none());
+    storage.bump_db_generation();
+    assert!(publish().is_err());
 }

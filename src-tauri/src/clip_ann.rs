@@ -1205,6 +1205,16 @@ pub async fn maybe_rebuild(app: &AppHandle, force: bool) -> Result<bool, String>
     if !enabled() {
         return Ok(false);
     }
+    if !force && !app.state::<Arc<ClipAnnState>>().rebuild_required() {
+        // Capture can finish many CLIP inputs without crossing a rebuild
+        // threshold. Avoid an enqueue/start/complete WAL cycle per image.
+        let storage = app.state::<Arc<StorageState>>().inner().clone();
+        let needed = tokio::task::spawn_blocking(move || automatic_build_needed(&storage)).await;
+        // Let the durable scheduler handle transient database errors.
+        if matches!(needed, Ok(Ok(false))) {
+            return Ok(false);
+        }
+    }
     app.state::<Arc<crate::background_scheduler::BackgroundSchedulerState>>()
         .enqueue(
             app,
@@ -1214,12 +1224,26 @@ pub async fn maybe_rebuild(app: &AppHandle, force: bool) -> Result<bool, String>
     Ok(true)
 }
 
+fn automatic_build_needed(storage: &StorageState) -> Result<bool, String> {
+    match storage.ann_build_checkpoint() {
+        Ok(None) => {}
+        Ok(Some(state)) if state.phase == "complete" => {}
+        _ => return Ok(true),
+    }
+    rebuild_needed(storage, false)
+}
+
 fn rebuild_needed(storage: &StorageState, force: bool) -> Result<bool, String> {
     let existing = storage.get_derived_ann_generation(DerivedIndexKind::ClipImage)?;
     if force || existing.is_none() {
         return storage.has_query_visible_embeddings(DerivedIndexKind::ClipImage);
     }
     let existing = existing.unwrap();
+    // Each distinct tail row needs at least one epoch advance. A single
+    // metadata read rules out a rebuild until even the minimum is possible.
+    if !storage.ann_epoch_can_reach(existing.covered_epoch, REBUILD_TAIL_ROWS)? {
+        return Ok(false);
+    }
     let tail =
         storage.derived_ann_tail_count(DerivedIndexKind::ClipImage, existing.covered_epoch)?;
     let created = chrono::DateTime::parse_from_rfc3339(&existing.created_at)
@@ -2475,6 +2499,11 @@ mod tests {
             .unwrap();
         assert!(state.evict_reader_if_idle(Duration::ZERO));
         assert!(!state.rebuild_required());
+        assert!(!automatic_build_needed(&storage).unwrap());
+        assert!(
+            !state.has_generation(),
+            "a maintenance check must leave an evicted reader cold"
+        );
         let token = state
             .begin_reader_reload()
             .expect("the next query starts a reload");

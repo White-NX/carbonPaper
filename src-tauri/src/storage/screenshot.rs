@@ -384,12 +384,14 @@ impl StorageState {
         let guard = self.get_connection_named("set_ocr_status")?;
         let conn = guard.as_ref().unwrap();
         // After an edit, its versioned job owns the status. A late write
-        // from the capture OCR task must not replace it.
+        // from the capture OCR task must not replace it. Publish completion
+        // and its recoverable postprocess work in one WAL commit, as edits do.
         conn.execute(
             "INSERT INTO screenshot_ocr_status (
                 screenshot_id, status, engine, model_id, execution_provider,
-                error, elapsed_ms, attempted_at, updated_at
-             ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                error, elapsed_ms, attempted_at, updated_at, postprocess_status
+             ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                CASE WHEN ?2='completed' THEN 'pending' ELSE 'none' END
              WHERE NOT EXISTS (SELECT 1 FROM screenshot_edit_ocr_jobs WHERE screenshot_id = ?1)
              ON CONFLICT(screenshot_id) DO UPDATE SET
                 status = excluded.status,
@@ -399,7 +401,12 @@ impl StorageState {
                 error = excluded.error,
                 elapsed_ms = excluded.elapsed_ms,
                 attempted_at = excluded.attempted_at,
-                updated_at = CURRENT_TIMESTAMP",
+                updated_at = CURRENT_TIMESTAMP,
+                postprocess_status = CASE WHEN ?2='completed' THEN 'pending' ELSE postprocess_status END,
+                postprocess_attempts = CASE WHEN ?2='completed' THEN 0 ELSE postprocess_attempts END,
+                postprocess_error = CASE WHEN ?2!='completed' THEN postprocess_error END,
+                postprocess_next_retry_at = CASE WHEN ?2!='completed' THEN postprocess_next_retry_at END,
+                postprocess_lease = CASE WHEN ?2!='completed' THEN postprocess_lease END",
             params![
                 screenshot_id,
                 status,

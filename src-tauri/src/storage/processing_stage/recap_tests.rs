@@ -373,7 +373,39 @@ fn locked_recap_writes_use_public_key_encryption_and_leave_public_reads_locked()
     assert!(storage
         .recap_read::<Value>("batch", "protected-result", Some(revision))
         .is_err());
+    let replay = |text: &str| {
+        storage.recap_commit_protected(
+            &run,
+            "batch",
+            "protected-result",
+            date,
+            revision,
+            run.generation,
+            &json!({"text":text}),
+        )
+    };
+    let changes = || storage.db.lock().unwrap().as_ref().unwrap().total_changes();
+    let before = changes();
+    let epoch = storage.recap_search_epoch().unwrap();
+    replay("private protected result").unwrap();
+    assert_eq!(changes(), before, "recovery rewrote a committed batch");
+    assert_eq!(storage.recap_search_epoch().unwrap(), epoch);
+
+    // A retry can replace a batch without changing the source revision.
+    replay("updated result").unwrap();
+    assert!(changes() > before);
+    let updated = changes();
+    replay("private protected result").unwrap();
+    assert!(changes() > updated, "stale receipt hid a replacement");
+    sql(
+        storage,
+        "DELETE FROM recap_payloads WHERE key='protected-result'",
+    );
+    let deleted = changes();
+    replay("private protected result").unwrap();
+    assert!(changes() > deleted, "recovery skipped a missing batch");
     storage.processing_stage.revoke_recap().unwrap();
+    assert!(replay("private protected result").is_err());
     assert!(storage
         .recap_commit_protected(
             &run,

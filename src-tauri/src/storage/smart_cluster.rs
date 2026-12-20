@@ -1351,6 +1351,13 @@ impl StorageState {
         Ok(deleted)
     }
 
+    pub(crate) fn has_smart_cluster_pending(&self) -> Result<bool, String> {
+        let guard = self.get_connection_named("has_smart_cluster_pending")?;
+        let conn = guard.as_ref().ok_or("Database not initialized")?;
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM smart_cluster_pending WHERE queued_at >= datetime('now','-' || ?1 || ' days'))",
+            [Self::SMART_CLUSTER_PENDING_TTL_DAYS],|row|row.get(0)).map_err(|e|e.to_string())
+    }
+
     pub fn count_smart_cluster_pending(&self) -> Result<i64, String> {
         self.with_read_connection_named("count_smart_cluster_pending", |conn| {
             let n: i64 = conn

@@ -220,9 +220,7 @@ impl StorageState {
                     ELSE background_scheduler_tasks.ready_since_ms
                 END,
                  next_attempt_at_ms = CASE
-                    WHEN excluded.manual_pending = 1
-                         AND background_scheduler_tasks.status IN ('retry_wait', 'failed')
-                        THEN 0
+                    WHEN excluded.manual_pending = 1 THEN 0
                     WHEN background_scheduler_tasks.status = 'parked'
                         THEN 0
                     WHEN background_scheduler_tasks.status = 'completed'
@@ -418,7 +416,9 @@ impl StorageState {
             .ok_or_else(|| "Database not initialized".to_string())?;
         conn.execute(
             "UPDATE background_scheduler_tasks
-             SET status = 'queued', next_attempt_at_ms = ?2, last_error = ?3,
+             SET status = 'queued',
+                 next_attempt_at_ms = CASE WHEN manual_pending=1 THEN 0 ELSE ?2 END,
+                 last_error = ?3,
                  manual_pending = CASE WHEN manual_in_flight = 1 THEN 1 ELSE manual_pending END,
                  manual_in_flight = 0
              WHERE task_kind = ?1",
@@ -862,6 +862,45 @@ mod tests {
         assert!(task.manual_pending);
         assert_eq!(task.next_attempt_at_ms, 0);
         assert_eq!(raw_manual_flags(&storage, "smart_cluster"), (1, 0));
+    }
+
+    #[test]
+    fn an_explicit_request_bypasses_memory_backoff_even_during_the_automatic_slice() {
+        let (_temp, storage) = test_storage();
+        for during in [false, true] {
+            let kind = if during {
+                "clip_index"
+            } else {
+                "semantic_index"
+            };
+            storage.enqueue_background_task(kind, false, 10).unwrap();
+            storage
+                .mark_background_task_started(kind, 1, false, 10)
+                .unwrap();
+            if during {
+                storage.enqueue_background_task(kind, true, 20).unwrap();
+            }
+            storage
+                .defer_background_task(kind, 30_000, "waiting_for_memory")
+                .unwrap();
+            if !during {
+                assert!(!storage
+                    .enqueue_background_task_if_changed(kind, false, 25)
+                    .unwrap());
+                assert_eq!(
+                    storage
+                        .background_scheduler_task(kind)
+                        .unwrap()
+                        .unwrap()
+                        .next_attempt_at_ms,
+                    30_000
+                );
+                storage.enqueue_background_task(kind, true, 30).unwrap();
+            }
+            let task = storage.background_scheduler_task(kind).unwrap().unwrap();
+            assert!(task.manual_pending);
+            assert_eq!(task.next_attempt_at_ms, 0);
+        }
     }
 
     #[test]

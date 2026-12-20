@@ -82,9 +82,16 @@ impl StorageState {
         {
             return Err("AUTH_REQUIRED".into());
         }
-        self.recap_commit_payload_checked(kind, key, day, revision, generation, value, |conn| {
-            authorization.check_sources_on_connection(self, conn)
-        })
+        self.recap_commit_payload_checked(
+            kind,
+            key,
+            day,
+            revision,
+            generation,
+            value,
+            true,
+            |conn| authorization.check_sources_on_connection(self, conn),
+        )
     }
 
     pub(crate) fn recap_record_input_receipt(

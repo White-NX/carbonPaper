@@ -155,7 +155,9 @@ pub struct StorageState {
     /// Online compaction and incremental vacuum share one paced execution slot.
     rewrite_budget: rewrite_budget::RewriteBudget,
     dedup_reconciliation: Mutex<screenshot::DedupReconciliation>,
-    clip_orphan_reconciliation: Mutex<derived_index::ClipOrphanReconciliation>,
+    clip_orphan_reconciliation: Mutex<derived_index::DerivedSweep>,
+    text_expiry: Mutex<derived_index::DerivedSweep>,
+    index_repair: Mutex<[derived_index::RepairState; 2]>,
     /// Whether thumbnail warmup has already completed this session
     pub(crate) thumbnail_warmup_done: AtomicBool,
     /// Whether startup VACUUM is currently running
@@ -205,6 +207,9 @@ pub struct StorageState {
     /// order itself holds no plaintext and expires on its own; see
     /// `search.rs::CachedSearchOrder`.
     search_order_cache: Mutex<Option<search::CachedSearchOrder>>,
+    /// Bounded, process-local receipts for protected recap recovery. A hit
+    /// still requires the current authorization and matching archive bytes.
+    recap_commits: Mutex<recap::RecentCommits>,
     /// A bounded chronological CLIP prefix and cursor, without plaintext query
     /// or screenshot content. Its watcher invalidates it on database writes.
     clip_chronological_cache: Mutex<Option<clip_chronological::CachedClipOrder>>,
@@ -246,7 +251,16 @@ impl Drop for NamedConnectionGuard<'_> {
             sample.finish(self.guard.as_ref(), self.acquired_at.elapsed());
         }
         let hold_duration = self.acquired_at.elapsed();
-        if hold_duration.as_secs() >= 1 {
+        let index_maintenance = matches!(
+            self.caller,
+            "agent_index_write"
+                | "automatic_index_repair_page"
+                | "manual_index_repair_page"
+                | "index_repair_checkpoint"
+                | "publish_missing_jobs"
+                | "reap_derived_batch"
+        );
+        if hold_duration.as_secs() >= 1 || (index_maintenance && hold_duration.as_millis() >= 250) {
             tracing::warn!(
                 "[DIAG:DB] Mutex hold took {:?} for '{}'",
                 hold_duration,
@@ -308,6 +322,8 @@ impl StorageState {
             rewrite_budget: rewrite_budget::RewriteBudget::default(),
             dedup_reconciliation: Mutex::default(),
             clip_orphan_reconciliation: Mutex::default(),
+            text_expiry: Mutex::default(),
+            index_repair: Mutex::default(),
             thumbnail_warmup_done: AtomicBool::new(false),
             startup_vacuum_in_progress: AtomicBool::new(false),
             derived_generation_publish_lock: Mutex::new(()),
@@ -322,6 +338,7 @@ impl StorageState {
             clip_cache_load_lock: Mutex::new(()),
             semantic_cache_reset_generation: AtomicU64::new(0),
             search_order_cache: Mutex::new(None),
+            recap_commits: Mutex::default(),
             clip_chronological_cache: Mutex::new(None),
             db_generation: AtomicU64::new(0),
         }

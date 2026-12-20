@@ -85,6 +85,21 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), String> {
 }
 
 impl ProcessingStaging {
+    pub(crate) fn recap_claim_due(&self) -> Result<bool, String> {
+        self.with_store(|s| {
+            s.connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM staged_work w INDEXED BY staged_work_due
+                 CROSS JOIN staged_inputs i INDEXED BY staged_inputs_live_ready USING(task_id)
+                 WHERE w.consumer=?1 AND w.state='pending' AND w.next_attempt<=?2
+                   AND i.state!='retired' AND i.state='active')",
+                    params![Consumer::Recap.bit(), protocol::now_secs()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+        })
+    }
+
     pub(crate) fn lock_recap_ingest(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
         self.recap_ingest_lock
             .lock()
@@ -162,11 +177,18 @@ impl ProcessingStaging {
         {
             return Ok(());
         }
+        // Hash the original JSON for deduplication across codec upgrades.
+        // Keep provider settings separate from compression of captured evidence.
+        let bytes = if slot == "config" {
+            bytes
+        } else {
+            super::payload::pack(bytes)?
+        };
         // A later value must supersede any interrupted earlier prepare.
         self.with_store(|s| {
             s.connection
                 .execute(
-                    "DELETE FROM recap_objects WHERE slot=?1 AND state='preparing'",
+                    "DELETE FROM recap_objects WHERE slot=?1 AND state IN ('staged','preparing')",
                     [slot],
                 )
                 .map(|_| ())
@@ -218,7 +240,7 @@ impl ProcessingStaging {
             }
             s.connection
                 .execute(
-                    "INSERT INTO recap_objects VALUES(?1,?2,?3,?4,?5,?6,?7,'preparing',?8)",
+                    "INSERT INTO recap_objects VALUES(?1,?2,?3,?4,?5,?6,?7,'staged',?8)",
                     params![
                         binding.object_id,
                         dataset,
@@ -288,7 +310,7 @@ impl ProcessingStaging {
                 .unchecked_transaction()
                 .map_err(|e| e.to_string())?;
             tx.execute(
-                "UPDATE recap_objects SET state='active' WHERE object_id=?1",
+                "UPDATE recap_objects SET state='active' WHERE object_id=?1 AND state IN ('staged','preparing')",
                 [id],
             )
             .map_err(|e| e.to_string())?;
@@ -349,7 +371,7 @@ impl ProcessingStaging {
         }
         let bytes =
             crypto::decrypt_recap(&key.key, &local, &encrypted).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&bytes)
+        super::payload::decode(&bytes)
             .map(Some)
             .map_err(|_| "RECAP_INVALID_CACHE".into())
     }
@@ -371,8 +393,9 @@ impl ProcessingStaging {
             self.with_store(|s| {
                 s.connection
                     .execute("DELETE FROM recap_objects", [])
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                journal::trim_after_revocation(&s.connection);
+                Ok(())
             })?;
         }
         Ok(())
@@ -393,8 +416,9 @@ impl ProcessingStaging {
                         "DELETE FROM recap_objects WHERE slot LIKE ?1",
                         [format!("day:{date}:%")],
                     )
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                journal::trim_after_revocation(&s.connection);
+                Ok(())
             })?;
         }
         Ok(())

@@ -248,6 +248,8 @@ pub(crate) async fn remove_local(
 pub(crate) fn scheduling_deferred(error: &str) -> bool {
     [
         "classification_busy",
+        "waiting_for_memory",
+        "waiting_for_resident_model",
         "foreground_busy",
         "background_busy",
         "foreground_request",
@@ -385,7 +387,11 @@ pub(crate) fn enqueue_staged(app: &AppHandle, work: StagedWork) -> Result<bool, 
         .await;
         if let Err(error) = result {
             let deferred = scheduling_deferred(&error);
-            let _ = storage.processing_stage.release(&work.receipt, !deferred);
+            let delay = crate::semantic_runtime::model_retry_delay(&error)
+                .map_or(5, |d| d.as_secs() as i64);
+            let _ = storage
+                .processing_stage
+                .release_after(&work.receipt, !deferred, delay);
             crate::background_activity::classification_deferred();
             crate::classification_runtime::record_pipeline_error(&error);
             if deferred {
@@ -560,6 +566,8 @@ mod tests {
     fn scheduling_yields_preserve_retry_budgets_but_inference_failures_do_not() {
         for error in [
             "foreground_busy: search",
+            "waiting_for_memory",
+            "waiting_for_resident_model",
             "waiting_for_ac_power",
             "background_busy: indexing",
             "foreground_request",

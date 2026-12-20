@@ -2,6 +2,64 @@ use super::{tests::TestProtection, *};
 
 const LIVE_OBJECTS: u64 = 16_384;
 
+#[test]
+fn durable_clock_updates_share_the_log_and_survive_a_rollback_mode_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keys.db");
+    let (_, who, _) = super::tests::fixture();
+    let mut ledger = Ledger::open(&path).unwrap();
+    ledger
+        .register_owner(&who.sid, &who.runtime_id, true)
+        .unwrap();
+    let conn = &ledger.conn;
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    for (setting, expected) in [("secure_delete", 1), ("synchronous", 2), ("auto_vacuum", 2)] {
+        assert_eq!(
+            conn.pragma_query_value(None, setting, |r| r.get::<_, i64>(0))
+                .unwrap(),
+            expected
+        );
+    }
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    for t in 1..=32 {
+        ledger
+            .handle(&who, Request::Status {}, t, &TestProtection)
+            .unwrap();
+    }
+    let page: u64 = ledger
+        .conn
+        .pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))
+        .unwrap() as u64;
+    let bytes = std::fs::metadata(directory.path().join("keys.db-wal"))
+        .unwrap()
+        .len();
+    assert!(
+        bytes > 0 && bytes <= 32 + 32 * (page + 24),
+        "clock WAL bytes: {bytes}"
+    );
+    let clock = |conn: &Connection| {
+        conn.query_row("SELECT clock FROM owners WHERE sid=?1", [&who.sid], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    // A second reader sees committed authority before any checkpoint.
+    assert_eq!(clock(&Connection::open(&path).unwrap()), 32);
+    drop(ledger);
+    let old = Connection::open(&path).unwrap();
+    crate::journal::configure(&old, false).unwrap();
+    assert_eq!(
+        old.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "delete"
+    );
+    assert_eq!(clock(&old), 32);
+}
+
 fn file_fixture() -> (tempfile::TempDir, Ledger, Principal) {
     let directory = tempfile::tempdir().unwrap();
     let mut ledger = Ledger::open(&directory.path().join("keys.db")).unwrap();

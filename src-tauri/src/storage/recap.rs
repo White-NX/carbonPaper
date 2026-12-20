@@ -1,7 +1,9 @@
 //! Encrypted recap payloads, source invalidation and durable request reservations.
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use zeroize::Zeroizing;
 
 use super::{recap_content, BackgroundReadError, StorageState};
 use crate::ai::recap::{budget, PrivacyFingerprint, RecapSettings, RecapUsage};
@@ -9,6 +11,22 @@ use crate::calendar::CalendarDay;
 
 const PAYLOAD_KEYS_SQL: &str =
     "SELECT key FROM recap_payloads WHERE kind=?1 AND day=?2 AND revision=?3 ORDER BY key";
+
+// Locked recovery replays saved batches every minute. The day revision alone
+// cannot identify a result: retries can replace it within the same revision.
+// Only remember digests, and keep large BLOB reads out of the writer lock.
+const REPLAY_LIMIT: usize = 512;
+const REPLAY_BYTES: usize = 256 * 1024;
+pub(super) type RecentCommits = HashMap<[u8; 32], [u8; 32]>;
+
+fn fingerprint(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part.len().to_le_bytes());
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RecapSnapshotScope {
@@ -432,7 +450,7 @@ impl StorageState {
         if !self.is_silent_read_authorized() {
             return Err("AUTH_REQUIRED".into());
         }
-        self.recap_commit_payload_checked(kind, key, day, revision, generation, value, check)
+        self.recap_commit_payload_checked(kind, key, day, revision, generation, value, false, check)
     }
 
     /// Encryption needs only the public key. The protected caller must validate
@@ -449,13 +467,64 @@ impl StorageState {
         revision: i64,
         generation: u64,
         value: &T,
+        protected: bool,
         check: impl FnOnce(&Connection) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec(value).map_err(|_| "RECAP_INVALID_CACHE")?;
+        let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| "RECAP_INVALID_CACHE")?);
+        let replay = (protected
+            && revision >= 0
+            && matches!(kind, "batch" | "summary" | "mainlines")
+            && bytes.len() <= REPLAY_BYTES)
+            .then(|| {
+                fingerprint(&[
+                    &generation.to_le_bytes(),
+                    kind.as_bytes(),
+                    key.as_bytes(),
+                    day.as_bytes(),
+                    &revision.to_le_bytes(),
+                    &bytes,
+                ])
+            });
+        let known = replay.and_then(|id| {
+            self.recap_commits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .copied()
+        });
+        if let Some(expected) = known {
+            let guard = self.get_connection_named("recap_replay")?;
+            if generation != self.db_generation() {
+                return Err("RECAP_SOURCE_CHANGED".into());
+            }
+            let conn = guard.as_ref().ok_or("RECAP_STORAGE_UNAVAILABLE")?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let current = tx
+                .query_row(
+                    "SELECT p.data,p.row_key FROM recap_payloads p
+                     JOIN recap_days d ON d.day=p.day AND d.revision=p.revision
+                     WHERE p.kind=?1 AND p.key=?2 AND p.day=?3 AND p.revision=?4
+                       AND length(p.data)<=?5 AND length(p.row_key)<=?5
+                       AND (p.kind!='batch' OR EXISTS(
+                           SELECT 1 FROM recap_batch_content WHERE key=p.key))",
+                    params![kind, key, day, revision, REPLAY_BYTES as i64],
+                    |row| {
+                        let data: Vec<u8> = row.get(0)?;
+                        let wrapped: Vec<u8> = row.get(1)?;
+                        Ok(fingerprint(&[&data, &wrapped]))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if current == Some(expected) {
+                check(&tx)?;
+                return tx.commit().map_err(|e| e.to_string());
+            }
+        }
         let content = (kind == "batch").then(|| recap_content::has_content(&bytes));
-        let encrypted = self.encrypt_payload_with_row_key(&bytes);
-        Self::zeroize_bytes(&mut bytes);
-        let (data, row_key) = encrypted?;
+        let (data, row_key) = self.encrypt_payload_with_row_key(&bytes)?;
+        drop(bytes);
+        let receipt = replay.map(|id| (id, fingerprint(&[&data, &row_key])));
         let guard = self.get_connection_named("recap_write")?;
         if generation != self.db_generation() {
             return Err("RECAP_SOURCE_CHANGED".into());
@@ -481,7 +550,16 @@ impl StorageState {
         if let Some(content) = content {
             recap_content::record_content(conn, key, content)?;
         }
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(guard);
+        if let Some((id, stored)) = receipt {
+            let mut recent = self.recap_commits.lock().unwrap_or_else(|e| e.into_inner());
+            if recent.len() >= REPLAY_LIMIT {
+                recent.clear();
+            }
+            recent.insert(id, stored);
+        }
+        Ok(())
     }
 
     /// Resolve a snapshot against saved calendars, including dates older than

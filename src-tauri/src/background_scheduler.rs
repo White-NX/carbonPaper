@@ -598,12 +598,10 @@ fn queue_depths(storage: Option<tauri::State<'_, Arc<StorageState>>>) -> serde_j
         return serde_json::json!({});
     };
     let semantic = storage
-        .derived_index_backlog(DerivedIndexKind::SemanticText, 5)
-        .map(|backlog| backlog.ready)
+        .ready_index_job_count(DerivedIndexKind::SemanticText)
         .unwrap_or(0);
     let clip = storage
-        .derived_index_backlog(DerivedIndexKind::ClipImage, 5)
-        .map(|backlog| backlog.ready)
+        .ready_index_job_count(DerivedIndexKind::ClipImage)
         .unwrap_or(0);
     let smart = storage.count_smart_cluster_pending().unwrap_or(0).max(0) as u64;
     serde_json::json!({
@@ -672,9 +670,7 @@ pub(crate) fn gate_reason_for_kind(
                 return reason;
             }
         }
-        if storage.background_processing_enabled()
-            && crate::processing_stage::ready_for_kind(&storage, kind)
-        {
+        if staged {
             return environment_gate_reason(app, EnvironmentPolicy::IdleOnly);
         }
         if kind == BackgroundTaskKind::SmartCluster
@@ -687,8 +683,8 @@ pub(crate) fn gate_reason_for_kind(
             }
             if storage
                 .processing_stage
-                .owned_screenshot_ids(Consumer::SmartCluster)
-                .is_ok_and(|ids| !ids.is_empty())
+                .has_owned_screenshot(Consumer::SmartCluster)
+                .unwrap_or(false)
             {
                 return Some("retry_wait");
             }
@@ -804,17 +800,28 @@ async fn refresh_backlog(app: &AppHandle) {
     };
     let storage = storage.inner().clone();
     let count_storage = storage.clone();
+    let smart_enabled = crate::registry_config::get_bool("smart_cluster_enabled").unwrap_or(false);
+    let idle = environment_gate_reason(app, EnvironmentPolicy::IdleOnly).is_none()
+        && !crate::power::is_saving_power(app)
+        && storage.is_background_authorized();
     let counts = tokio::task::spawn_blocking(move || {
-        let semantic = count_storage
-            .has_ready_derived_index_jobs(DerivedIndexKind::SemanticText, 5)
-            .unwrap_or(false);
+        let attempts = crate::index_pipeline::MAX_ATTEMPTS;
+        let semantic = smart_enabled
+            && (count_storage
+                .has_ready_derived_index_jobs(DerivedIndexKind::SemanticText, attempts)
+                .unwrap_or(false)
+                || (idle
+                    && count_storage
+                        .probe_index_repair(
+                            DerivedIndexKind::SemanticText,
+                            Some(crate::minilm_index::SEMANTIC_TEXT_RETENTION),
+                        )
+                        .unwrap_or(false)));
         let clip = count_storage
-            .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, 5)
-            .unwrap_or(false);
-        let smart = count_storage
-            .count_smart_cluster_pending()
-            .unwrap_or(0)
-            .max(0) as u64;
+            .has_ready_derived_index_jobs(DerivedIndexKind::ClipImage, attempts)
+            .unwrap_or(false)
+            || (idle && crate::clip_index::probe_missing(&count_storage).unwrap_or(false));
+        let smart = smart_enabled && count_storage.has_smart_cluster_pending().unwrap_or(false);
         (semantic, clip, smart)
     })
     .await;
@@ -857,9 +864,7 @@ async fn refresh_backlog(app: &AppHandle) {
     // and turn an admission-gated queue into a self-waking hot loop.
     // Automatic text indexing supplies Smart Cluster candidate retrieval.
     // Pending ledger rows resume when the feature is enabled again.
-    let semantic_consumers =
-        crate::registry_config::get_bool("smart_cluster_enabled").unwrap_or(false);
-    if semantic && semantic_consumers {
+    if semantic {
         let _ = storage.enqueue_background_task_if_changed(TASK_SEMANTIC_INDEX, false, now_ms());
     }
     if clip {
@@ -867,7 +872,7 @@ async fn refresh_backlog(app: &AppHandle) {
     }
     // A disabled smart cluster feature must not enqueue scoring work, even when
     // pending rows exist. The registry is the application-side source of truth.
-    if smart > 0 && crate::registry_config::get_bool("smart_cluster_enabled").unwrap_or(false) {
+    if smart {
         let _ = storage.enqueue_background_task_if_changed(TASK_SMART_CLUSTER, false, now_ms());
     }
 }
@@ -972,8 +977,45 @@ async fn wait_for_scheduler_wake(
     }
 }
 
+fn pause_delay_ms(manual: bool, reason: &str, default: Duration) -> i64 {
+    let delay = if manual {
+        default
+    } else if reason == "smart_cluster_no_progress" {
+        // An unchanged backlog can otherwise claim and release a staged
+        // lease on every tick. Manual enqueue still clears the deadline.
+        Duration::from_secs(30)
+    } else {
+        crate::semantic_runtime::model_retry_delay(reason).unwrap_or(default)
+    };
+    delay.as_millis() as i64
+}
+
 fn should_refresh_backlog(reason: SchedulerWake) -> bool {
     !matches!(reason, SchedulerWake::Notification)
+}
+
+// After a real model admission failure, recheck memory before persisting
+// another start, acquiring a screenshot and releasing it again. Still probe
+// periodically: the worker can evict other models, or the next screenshot
+// may require no reranking at all.
+fn wait_for_scoring_memory(
+    task: &BackgroundTaskState,
+    now: i64,
+    available: Option<u64>,
+    resident: impl FnOnce() -> bool,
+) -> bool {
+    task.task_kind == TASK_SMART_CLUSTER
+        && !task.manual_pending
+        && task.is_eligible(now)
+        && task.last_error.as_deref() == Some("waiting_for_memory")
+        && now.saturating_sub(task.next_attempt_at_ms) < 90_000
+        && available.is_some_and(|bytes| {
+            let peak = crate::semantic_models::estimated_cold_peak(
+                crate::ml_protocol::MlSemanticSession::BgeRerankerV2M3,
+            );
+            !background_policy::memory_admits(bytes, peak)
+        })
+        && !resident()
 }
 
 async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
@@ -1066,14 +1108,31 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
                 .any(|t| matches!(t.status.as_str(), "queued" | "running" | "retry_wait")),
             Ordering::Relaxed,
         );
+        let available = runtime
+            .adaptive
+            .resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest
+            .available_memory_bytes;
+        let scoring_waits = tasks.iter().any(|task| {
+            wait_for_scoring_memory(task, now, available, || {
+                app.state::<Arc<SemanticRuntimeState>>()
+                    .status()
+                    .resident_sessions
+                    .contains(&crate::ml_protocol::MlSemanticSession::BgeRerankerV2M3)
+            })
+        });
         let selected =
             select_next_runnable_task(&tasks, now, AUTO_AGING_LIMIT.as_millis() as i64, |task| {
-                BackgroundTaskKind::parse(&task.task_kind).is_some_and(|kind| {
-                    gate_reason_for_kind(&app, task.manual_pending, kind).is_none()
-                }) && (task.manual_pending
-                    || !app
-                        .state::<Arc<SemanticRuntimeState>>()
-                        .external_background_waiting())
+                !(scoring_waits && task.task_kind == TASK_SMART_CLUSTER)
+                    && BackgroundTaskKind::parse(&task.task_kind).is_some_and(|kind| {
+                        gate_reason_for_kind(&app, task.manual_pending, kind).is_none()
+                    })
+                    && (task.manual_pending
+                        || !app
+                            .state::<Arc<SemanticRuntimeState>>()
+                            .external_background_waiting())
             });
         let (kind, manual) = if let Some(selected) = selected {
             selected
@@ -1106,6 +1165,14 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
                 .unwrap_or(false);
             (kind, manual)
         };
+        if scoring_waits && kind == BackgroundTaskKind::SmartCluster {
+            *runtime
+                .blocked_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some("waiting_for_memory".into());
+            background_activity::blocked(kind.as_str(), "waiting_for_memory");
+            continue;
+        }
         if !manual
             && app
                 .state::<Arc<SemanticRuntimeState>>()
@@ -1273,10 +1340,11 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
                     .blocked_reason
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = slice.skipped_reason.clone();
+                let reason = slice.skipped_reason.as_deref().unwrap_or("deferred");
                 let _ = storage.defer_background_task(
                     kind.as_str(),
-                    now_ms().saturating_add(TICK_INTERVAL.as_millis() as i64),
-                    slice.skipped_reason.as_deref().unwrap_or("deferred"),
+                    now_ms().saturating_add(pause_delay_ms(manual, reason, TICK_INTERVAL)),
+                    reason,
                 );
             }
             Ok(slice) => {
@@ -1306,10 +1374,18 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
             }
             Err(error) => {
                 if error.is_pause() {
+                    let reason = match error {
+                        TaskError::Paused(reason) => reason,
+                        _ => "background_paused",
+                    };
                     let _ = storage.defer_background_task(
                         kind.as_str(),
-                        now_ms().saturating_add(250),
-                        "background_paused",
+                        now_ms().saturating_add(pause_delay_ms(
+                            manual,
+                            reason,
+                            Duration::from_millis(250),
+                        )),
+                        reason,
                     );
                     continue;
                 }
@@ -1605,6 +1681,36 @@ mod tests {
         retry.status = "retry_wait".to_string();
         retry.next_attempt_at_ms = 10_000;
         assert_eq!(select_next_task(&[retry], 9_999, 1_000), None);
+    }
+
+    #[test]
+    fn memory_deferral_only_holds_cold_automatic_retries_and_allows_recovery() {
+        let mut row = task(TASK_SMART_CLUSTER, 0, false, 1);
+        row.next_attempt_at_ms = 30_000;
+        assert!(!wait_for_scoring_memory(&row, 30_000, Some(0), || false));
+        row.last_error = Some("waiting_for_memory".into());
+        assert!(wait_for_scoring_memory(&row, 30_000, Some(0), || false));
+        assert!(!wait_for_scoring_memory(&row, 31_000, Some(0), || true));
+        assert!(!wait_for_scoring_memory(
+            &row,
+            31_000,
+            Some(u64::MAX),
+            || false
+        ));
+        assert!(!wait_for_scoring_memory(&row, 120_000, Some(0), || false));
+        row.manual_pending = true;
+        assert!(!wait_for_scoring_memory(&row, 31_000, Some(0), || false));
+    }
+
+    #[test]
+    fn stalled_scoring_backs_off_without_delaying_manual_work() {
+        let stalled = "smart_cluster_no_progress";
+        assert_eq!(pause_delay_ms(false, stalled, TICK_INTERVAL), 30_000);
+        assert_eq!(pause_delay_ms(true, stalled, TICK_INTERVAL), 2_000);
+        assert_eq!(
+            pause_delay_ms(false, "foreground_request", TICK_INTERVAL),
+            2_000
+        );
     }
 
     #[test]

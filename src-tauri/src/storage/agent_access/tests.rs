@@ -643,6 +643,104 @@ fn vector_packing_coalesces_a_locked_domain_grant_and_fences_deletion() {
 }
 
 #[test]
+fn repeated_lines_share_posting_writes_without_splitting_large_rows() {
+    let row = |start: u32, count: u32| OcrIndexRow {
+        id: start,
+        digest: String::new(),
+        hashes: (start..start + count).map(|i| i.to_string()).collect(),
+    };
+    // Two interleaved families of lines followed by an oversized row.
+    let rows = [
+        row(1, 40),
+        row(101, 40),
+        row(11, 40),
+        row(111, 40),
+        row(0, 90),
+    ];
+    let groups = ocr_batch_plan(&rows);
+    assert_eq!(groups, [vec![0, 2], vec![1, 3], vec![4]]);
+    let writes: usize = groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .flat_map(|i| rows[*i].hashes.iter())
+                .collect::<HashSet<_>>()
+                .len()
+        })
+        .sum();
+    assert_eq!(writes, 190); // 250 separate postings in input order.
+}
+
+#[test]
+fn dense_locked_ocr_resumes_at_the_first_uncommitted_row() {
+    use super::super::blind_index::BlindIndex;
+    let (_directory, storage, authority) = fixture();
+    seed_history(&storage);
+    storage.begin_agent_access().unwrap();
+    storage.sync_agent_access().unwrap();
+    let key = storage.credential_state.get_hmac_key().unwrap();
+    let shared = StorageState::compute_hmac_hash("xy", &key);
+    storage.credential_state.invalidate_session();
+    // Each row fits by itself. Their union exceeds the budget and both
+    // contribute to the same posting, which must survive a partial retry.
+    let rows = [0x4e00, 0x5000]
+        .into_iter()
+        .map(|start| super::super::OcrResultInput {
+            text: "xy"
+                .chars()
+                .chain((0..48).map(|i| char::from_u32(start + i).unwrap()))
+                .collect(),
+            text_layout: None,
+            confidence: 1.0,
+            box_coords: vec![vec![0., 0.], vec![1., 0.], vec![1., 1.], vec![0., 1.]],
+        })
+        .collect();
+    storage
+        .commit_screenshot(42, Some(&rows), None, None)
+        .unwrap();
+    {
+        let guard = storage.get_connection_named("test_interrupt_ocr").unwrap();
+        guard
+            .as_ref()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt_second_row BEFORE UPDATE OF text_hash ON ocr_results
+             WHEN NEW.ocr_block_slot=1 BEGIN SELECT RAISE(ABORT,'test interruption'); END;",
+            )
+            .unwrap();
+    }
+    assert!(storage.sync_agent_access().is_err());
+    assert_ne!(authority.lock().unwrap().phase, "ready");
+    let check = |expected: &[u32]| {
+        let guard = storage.get_connection_named("test_index_members").unwrap();
+        let conn = guard.as_ref().unwrap();
+        let posting = BlindIndex::open(conn)
+            .unwrap()
+            .read(&shared, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(posting.bitmap.iter().collect::<Vec<_>>(), expected);
+        let pending: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ocr_index_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 2 - expected.len() as i64);
+    };
+    check(&[44]);
+    {
+        let guard = storage.get_connection_named("test_resume_ocr").unwrap();
+        guard
+            .as_ref()
+            .unwrap()
+            .execute_batch("DROP TRIGGER interrupt_second_row")
+            .unwrap();
+    }
+    storage.sync_agent_access().unwrap();
+    check(&[44, 45]);
+    assert_eq!(authority.lock().unwrap().phase, "ready");
+}
+
+#[test]
 fn locked_block_sync_coalesces_slots_and_restores_only_current_members() {
     let (_dir, storage, authority) = fixture();
     seed_history(&storage);

@@ -467,8 +467,9 @@ fn read_day_impl(
     let mut batches = Vec::new();
     for (a, b) in calendar.closed_periods(chrono::Utc::now().timestamp_millis()) {
         let key = format!("{date}:{a}");
-        batches.push(
-            read_payload(&storage, ctx, "batch", &key, Some(revision))?.unwrap_or(RecapBatch {
+        let batch = match read_payload(&storage, ctx, "batch", &key, Some(revision))? {
+            Some(batch) => batch,
+            None => RecapBatch {
                 start_ms: a,
                 end_ms: b,
                 updated_at_ms: 0,
@@ -483,8 +484,9 @@ fn read_day_impl(
                 summary_error: None,
                 validation_version: 0,
                 budget_hash: String::new(),
-            }),
-        );
+            },
+        };
+        batches.push(batch);
     }
     let corrections: CorrectionHistory =
         read_payload(&storage, ctx, "corrections", date, None)?.unwrap_or_default();
@@ -1880,6 +1882,72 @@ pub(super) fn automatic_dates(today: chrono::NaiveDate) -> Vec<String> {
         .collect()
 }
 
+// A scheduling hint only. No content, keys or grants are retained. All real
+// reads (including the scheduler's config read) still go through the broker.
+// The search epoch includes covered source edits, newly ingested receipts,
+// batch writes, corrections, deleted days and settings changes.
+#[derive(PartialEq, Eq)]
+struct ProtectedSchedule {
+    generation: u64,
+    epoch: i64,
+    config: String,
+    ai: String,
+    privacy: String,
+    dictionaries: u64,
+}
+
+impl ProtectedSchedule {
+    fn current(app: &tauri::AppHandle, storage: &StorageState) -> Option<Self> {
+        if storage.is_silent_read_authorized()
+            || !storage
+                .processing_stage
+                .supports(carbonpaper_app_bound::protocol::Consumer::Recap)
+        {
+            return None;
+        }
+        Some(Self {
+            generation: storage.db_generation(),
+            epoch: storage.recap_search_epoch().ok()?,
+            config: storage
+                .processing_stage
+                .recap_content_hash("config")
+                .ok()??,
+            ai: crate::processing_stage::recap::ai_hash(&AiSettings::load(storage).ok()?).ok()?,
+            privacy: privacy_hash(app).ok()?,
+            dictionaries: app
+                .state::<Arc<SensitiveFilterState>>()
+                .require_dictionaries()
+                .ok()?,
+        })
+    }
+}
+
+struct CompletedPeriods {
+    version: ProtectedSchedule,
+    calendar: CalendarDay,
+    count: usize,
+    checked: std::time::Instant,
+}
+
+impl CompletedPeriods {
+    fn unchanged(&self, version: &ProtectedSchedule, now_ms: i64) -> bool {
+        &self.version == version
+            && self.calendar.closed_periods(now_ms).len() == self.count
+            // Periodically recheck even external changes to the protected store.
+            && self.checked.elapsed() < Duration::from_secs(15 * 60)
+    }
+}
+
+fn periods_complete(day: &RecapDay) -> bool {
+    !day.mainlines_pending
+        && day.mainlines_error.is_none()
+        && !day
+            .batches
+            .iter()
+            .any(|b| b.error.is_some() || batch_incomplete(b))
+        && (day.mainlines.is_some() || day.batches.iter().all(|b| b.activities.is_empty()))
+}
+
 pub fn start_scheduler(app: tauri::AppHandle) {
     let ingest_app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1902,6 +1970,7 @@ pub fn start_scheduler(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         let mut cleanup_due = std::time::Instant::now();
+        let mut completed = HashMap::<String, CompletedPeriods>::new();
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
@@ -1925,9 +1994,11 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                 cleanup_due = std::time::Instant::now();
             }
             if !storage.background_processing_enabled() {
+                completed.clear();
                 continue;
             }
             if storage.is_silent_read_authorized() {
+                completed.clear();
                 if let Err(error) =
                     crate::processing_stage::recap::sync_config(&storage, &credentials)
                 {
@@ -1948,9 +2019,11 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                     .map(|c| c.settings)
             };
             let Some(settings) = settings else {
+                completed.clear();
                 continue;
             };
             if !settings.enabled {
+                completed.clear();
                 continue;
             }
             let today = Local::now().date_naive();
@@ -1966,7 +2039,9 @@ pub fn start_scheduler(app: tauri::AppHandle) {
             } else {
                 HashMap::new()
             };
-            for date in automatic_dates(today) {
+            let dates = automatic_dates(today);
+            completed.retain(|date, _| dates.contains(date));
+            for date in dates {
                 if storage.recap_is_deleted(&date).unwrap_or(true) {
                     continue;
                 }
@@ -1978,8 +2053,33 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                 {
                     continue;
                 }
+                let before = ProtectedSchedule::current(&app, &storage);
+                if !pending.contains_key(&date)
+                    && before.as_ref().is_some_and(|version| {
+                        completed.get(&date).is_some_and(|previous| {
+                            previous.unchanged(version, chrono::Utc::now().timestamp_millis())
+                        })
+                    })
+                {
+                    continue;
+                }
+                completed.remove(&date);
                 // Batch errors are durable; startup errors are exposed by the runtime.
                 if let Ok(day) = generate(app.clone(), date.clone(), false, true).await {
+                    if let Some(version) = before.filter(|v| {
+                        periods_complete(&day)
+                            && ProtectedSchedule::current(&app, &storage).as_ref() == Some(v)
+                    }) {
+                        completed.insert(
+                            date.clone(),
+                            CompletedPeriods {
+                                version,
+                                calendar: day.calendar.clone(),
+                                count: day.batches.len(),
+                                checked: std::time::Instant::now(),
+                            },
+                        );
+                    }
                     if let Some(version) =
                         pending.get(&date).filter(|_| summary_update_finished(&day))
                     {
@@ -2000,6 +2100,41 @@ mod tests {
     use super::*;
     use crate::ai::config::{ProviderKind, ToolCalling};
     use crate::ai::provider::Usage;
+
+    #[test]
+    fn protected_schedule_rechecks_newly_closed_periods_and_changed_inputs() {
+        let calendar = CalendarDay::in_zone("2026-11-01", chrono_tz::America::New_York).unwrap();
+        let boundaries = calendar.period_boundaries_ms.clone();
+        let version = || ProtectedSchedule {
+            generation: 1,
+            epoch: 10,
+            config: "config".into(),
+            ai: "provider".into(),
+            privacy: "privacy".into(),
+            dictionaries: 2,
+        };
+        let mut saved = CompletedPeriods {
+            version: version(),
+            calendar,
+            count: 1,
+            checked: std::time::Instant::now(),
+        };
+        let now = boundaries[2] - 1;
+        assert!(saved.unchanged(&version(), now));
+        assert!(!saved.unchanged(&version(), now + 1));
+        assert!(!saved.unchanged(&version(), boundaries[0]));
+        let mut changed = version();
+        changed.epoch += 1;
+        assert!(!saved.unchanged(&changed, now));
+        changed = version();
+        changed.generation += 1;
+        assert!(!saved.unchanged(&changed, now));
+        changed = version();
+        changed.dictionaries += 1;
+        assert!(!saved.unchanged(&changed, now));
+        saved.checked -= Duration::from_secs(15 * 60);
+        assert!(!saved.unchanged(&version(), now));
+    }
 
     #[test]
     fn automatic_generation_is_limited_to_today_and_the_previous_two_calendar_days() {
@@ -2146,9 +2281,11 @@ mod tests {
         };
         assert!(batch_incomplete(&day.batches[0]));
         assert!(!summary_update_finished(&day));
+        assert!(!periods_complete(&day));
         day.batches[0].status = "empty".into();
         assert!(!batch_incomplete(&day.batches[0]));
         assert!(summary_update_finished(&day));
+        assert!(periods_complete(&day));
         day.batches[0].status = "ready".into();
         day.batches[0].activities.push(
             serde_json::from_value(json!({
@@ -2168,6 +2305,7 @@ mod tests {
         assert!(summary_update_finished(&day));
         day.mainlines_error = Some("RECAP_BUDGET_EXHAUSTED".into());
         assert!(!summary_update_finished(&day));
+        assert!(!periods_complete(&day));
     }
 
     #[test]

@@ -72,9 +72,8 @@ impl Ledger {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         db(conn.busy_timeout(std::time::Duration::from_secs(3)))?;
-        db(conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=INCREMENTAL;
-            PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
-            CREATE TABLE IF NOT EXISTS broker_metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+        db(crate::journal::configure(&conn, true))?;
+        db(conn.execute_batch("CREATE TABLE IF NOT EXISTS broker_metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
             INSERT OR IGNORE INTO broker_metadata VALUES ('schema', 1);
             CREATE TABLE IF NOT EXISTS installed_service (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), runtime_id TEXT NOT NULL
@@ -172,7 +171,9 @@ impl Ledger {
         db(tx.execute("DELETE FROM agent_grants WHERE owner=?1", [sid]))?;
         db(tx.execute("DELETE FROM agent_views WHERE owner=?1", [sid]))?;
         db(tx.execute("DELETE FROM owners WHERE sid=?1", [sid]))?;
-        db(tx.commit())
+        db(tx.commit())?;
+        crate::journal::trim_after_revocation(&self.conn);
+        Ok(())
     }
 
     pub fn registered_owners(&self) -> Result<u64> {
@@ -217,7 +218,11 @@ impl Ledger {
                 }
             }
         }
-        db(tx.commit())
+        db(tx.commit())?;
+        if !intents.is_empty() {
+            crate::journal::trim_after_revocation(&self.conn);
+        }
+        Ok(())
     }
 
     pub fn registered_runtime(&self, sid: &str) -> Result<Option<String>> {
@@ -317,7 +322,7 @@ impl Ledger {
         }
         let now = wall_time.max(clock);
         db(tx.execute(
-            "UPDATE owners SET clock=?2 WHERE sid=?1",
+            "UPDATE owners SET clock=?2 WHERE sid=?1 AND clock<?2",
             params![principal.sid, now],
         ))?;
         let limits = Limits {
@@ -325,6 +330,19 @@ impl Ledger {
             capacity_bytes,
         };
         Self::reap(&tx, &principal.sid, now, limits)?;
+        let revocation = matches!(
+            request,
+            Request::RevokeTask { .. }
+                | Request::RevokeTasks { .. }
+                | Request::RevokeScreenshots { .. }
+                | Request::RevokeRecap { .. }
+                | Request::RevokeRecapDay { .. }
+                | Request::RevokeRecapObjects { .. }
+                | Request::RetireDataset { .. }
+                | Request::SetPolicy { .. }
+                | Request::AgentRevoke { .. }
+                | Request::AgentDisable { .. }
+        );
         db(tx.execute_batch("SAVEPOINT broker_command"))?;
         let result = Self::dispatch(
             &tx, principal, request, now, enabled, limits, dataset, protector,
@@ -335,6 +353,9 @@ impl Ledger {
             Ok(response) => {
                 db(tx.execute_batch("RELEASE broker_command"))?;
                 db(tx.commit())?;
+                if revocation {
+                    crate::journal::trim_after_revocation(&self.conn);
+                }
                 Ok(response)
             }
             Err(error) => {
@@ -402,10 +423,11 @@ impl Ledger {
             }
             Request::SetPolicy { enabled, limits } => {
                 limits.validate()?;
-                db(conn.execute("UPDATE recap_objects SET expires=MIN(expires,created+?2) WHERE owner=?1 AND slot!='config'",
+                db(conn.execute("UPDATE recap_objects SET expires=created+?2 WHERE owner=?1 AND slot!='config' AND expires>created+?2",
                     params![who.sid,i64::from(limits.retention_days)*DAY_SECS]))?;
                 db(conn.execute(
-                    "UPDATE owners SET enabled=?2,retention_days=?3,capacity_bytes=?4 WHERE sid=?1",
+                    "UPDATE owners SET enabled=?2,retention_days=?3,capacity_bytes=?4 WHERE sid=?1
+                     AND (enabled!=?2 OR retention_days!=?3 OR capacity_bytes!=?4)",
                     params![
                         who.sid,
                         enabled,
@@ -417,7 +439,7 @@ impl Ledger {
                     Self::retire_where(conn, &who.sid, None)?;
                 }
                 // Never extend an existing grant when a user raises the limit.
-                db(conn.execute("UPDATE tasks SET expires=MIN(expires,created+?2) WHERE owner=?1 AND state!='retired'",
+                db(conn.execute("UPDATE tasks SET expires=created+?2 WHERE owner=?1 AND state!='retired' AND expires>created+?2",
                     params![who.sid, i64::from(limits.retention_days)*DAY_SECS]))?;
                 Self::reap(conn, &who.sid, now, limits)?;
                 return Ok(Response::Status(Self::status(conn, who)?));
@@ -810,7 +832,7 @@ impl Ledger {
     fn retire_where(conn: &Connection, sid: &str, dataset: Option<&str>) -> Result<()> {
         Self::retire_storage_keys(conn, sid, dataset)?;
         Self::retire_recap(conn, sid, dataset)?;
-        db(conn.execute("UPDATE tasks SET state='retired',key_blob=NULL WHERE owner=?1 AND (?2 IS NULL OR dataset=?2)", params![sid,dataset]))?;
+        db(conn.execute("UPDATE tasks SET state='retired',key_blob=NULL WHERE owner=?1 AND (?2 IS NULL OR dataset=?2) AND (state!='retired' OR key_blob IS NOT NULL)", params![sid,dataset]))?;
         db(conn.execute("DELETE FROM leases WHERE task IN (SELECT id FROM tasks WHERE owner=?1 AND (?2 IS NULL OR dataset=?2))", params![sid,dataset]))?;
         Ok(())
     }
@@ -844,7 +866,7 @@ impl Ledger {
         let tx = db(self.conn.transaction())?;
         for (sid, days, bytes, clock) in owners {
             db(tx.execute(
-                "UPDATE owners SET clock=?2 WHERE sid=?1",
+                "UPDATE owners SET clock=?2 WHERE sid=?1 AND clock<?2",
                 params![sid, wall_time.max(clock)],
             ))?;
             Self::reap(
@@ -863,7 +885,7 @@ impl Ledger {
         let mut vacuum = db(self.conn.prepare("PRAGMA incremental_vacuum(256)"))?;
         let mut rows = db(vacuum.query([]))?;
         while db(rows.next())?.is_some() {}
-        Ok(())
+        db(crate::journal::checkpoint(&self.conn))
     }
 
     /// Elevated install/uninstall runs this after stopping the service. Existing
@@ -1114,6 +1136,42 @@ mod tests {
     }
 
     #[test]
+    fn repeated_disabled_policy_and_status_do_not_dirty_the_ledger_or_rewind_its_clock() {
+        let (mut ledger, who, ds) = fixture();
+        let _task = prepare(&mut ledger, &who, &ds, 1, 1);
+        let disable = || Request::SetPolicy {
+            enabled: false,
+            limits: Limits::default(),
+        };
+        ledger
+            .handle(&who, disable(), 120, &TestProtection)
+            .unwrap();
+        let changes = ledger.conn.total_changes();
+        for now in [120, 115] {
+            ledger
+                .handle(&who, Request::Status {}, now, &TestProtection)
+                .unwrap();
+            ledger
+                .handle(&who, disable(), now, &TestProtection)
+                .unwrap();
+        }
+        assert_eq!(ledger.conn.total_changes(), changes);
+        let clock = |ledger: &Ledger| {
+            ledger
+                .conn
+                .query_row("SELECT clock FROM owners WHERE sid=?1", [&who.sid], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(clock(&ledger), 120);
+        ledger
+            .handle(&who, Request::Status {}, 121, &TestProtection)
+            .unwrap();
+        assert_eq!(clock(&ledger), 121);
+    }
+
+    #[test]
     fn cleanup_cannot_recreate_a_removed_ledger() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("keys.db");
@@ -1169,6 +1227,10 @@ mod tests {
         let free_before = ledger
             .conn
             .pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0))
+            .unwrap();
+        ledger
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
         let size_before = std::fs::metadata(&path).unwrap().len();
         assert!(free_before > 256);
