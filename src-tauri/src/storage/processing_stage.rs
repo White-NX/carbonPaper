@@ -394,7 +394,7 @@ impl StorageState {
 
     pub(crate) fn clear_staged_receipt(&self, receipt: &TaskReceipt) -> Result<(), String> {
         let guard = self.get_connection_named("clear_staged_receipt")?;
-        guard.as_ref().ok_or("Database not initialized")?.execute("UPDATE app_bound_receipts SET acknowledged=1 WHERE task_id=?1 AND consumer=?2 AND dataset_id=?3",
+        guard.as_ref().ok_or("Database not initialized")?.execute("UPDATE app_bound_receipts SET acknowledged=1 WHERE task_id=?1 AND consumer=?2 AND dataset_id=?3 AND acknowledged=0",
             params![receipt.task_id,receipt.consumer.bit(),receipt.dataset_id]).map(|_|()).map_err(|e|e.to_string())
     }
 
@@ -550,9 +550,11 @@ impl StorageState {
             user_revision.is_none_or(|expected| expected == 0 && expected == current_user_revision)
         });
         if let Some(category) = category {
-            tx.execute("UPDATE screenshots SET category=?2,category_confidence=?3 WHERE id=?1 AND is_deleted=0",params![receipt.screenshot_id,category,confidence]).map_err(|e|e.to_string())?;
+            tx.execute("UPDATE screenshots SET category=?2,category_confidence=?3 WHERE id=?1 AND is_deleted=0
+                AND (category IS NOT ?2 OR category_confidence IS NOT ?3)",params![receipt.screenshot_id,category,confidence]).map_err(|e|e.to_string())?;
         }
-        tx.execute("UPDATE screenshot_ocr_status SET postprocess_status='completed',postprocess_error=NULL WHERE screenshot_id=?1",[receipt.screenshot_id]).map_err(|e|e.to_string())?;
+        tx.execute("UPDATE screenshot_ocr_status SET postprocess_status='completed',postprocess_error=NULL WHERE screenshot_id=?1
+            AND (postprocess_status IS NOT 'completed' OR postprocess_error IS NOT NULL)",[receipt.screenshot_id]).map_err(|e|e.to_string())?;
         Self::record_staged_receipt_on_conn(&tx, receipt)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(true)

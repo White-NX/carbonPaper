@@ -335,7 +335,7 @@ impl Ledger {
     }
 
     pub(super) fn retire_recap(conn: &Connection, sid: &str, dataset: Option<&str>) -> Result<()> {
-        db(conn.execute("UPDATE recap_objects SET state='retired',key_blob=NULL WHERE owner=?1 AND (?2 IS NULL OR dataset=?2)",params![sid,dataset]))?;
+        db(conn.execute("UPDATE recap_objects SET state='retired',key_blob=NULL WHERE owner=?1 AND (?2 IS NULL OR dataset=?2) AND (state!='retired' OR key_blob IS NOT NULL)",params![sid,dataset]))?;
         Ok(())
     }
 

@@ -2107,6 +2107,12 @@ pub(crate) async fn process_ocr_inner(
             screenshot_id,
             error
         );
+        // Preserve the recovery path when recording the OCR telemetry failed.
+        if let Err(error) = storage.set_ocr_postprocess_status(screenshot_id, "pending", None) {
+            tracing::warn!(
+                "Postprocess initialization failed screenshot_id={screenshot_id}: {error}"
+            );
+        }
     }
     finish_ocr_processing(
         app,
@@ -2151,13 +2157,6 @@ pub(crate) async fn finish_ocr_processing(
         || !storage.screenshot_image_is_current(screenshot_id, image_hash)?
     {
         return Ok(());
-    }
-    if let Err(error) = storage.set_ocr_postprocess_status(screenshot_id, "pending", None) {
-        tracing::warn!(
-            "Rust OCR data was committed but postprocess status initialization failed screenshot_id={}: {}",
-            screenshot_id,
-            error
-        );
     }
     // M2.5 step 5: record the semantic-index debt now, encode it later. The
     // ledger row is what makes a missed capture observable; the encoding itself
@@ -2265,7 +2264,7 @@ pub(crate) async fn finish_ocr_processing(
         }
         stage_storage
             .processing_stage
-            .stage(screenshot_id, &input, consumers)
+            .stage(screenshot_id, input, consumers)
     })
     .await
     .unwrap_or_else(|error| Err(error.to_string()));
@@ -2322,11 +2321,15 @@ pub(crate) async fn finish_ocr_processing(
                 false,
             );
         }
-        let _ = scheduler.enqueue(
-            app,
-            crate::background_scheduler::BackgroundTaskKind::ClipIndex,
-            false,
-        );
+        // Empty OCR sources already have a terminal exclusion. Don't
+        // enqueue an empty slice and write scheduler state for that frame.
+        if has_ocr_text {
+            let _ = scheduler.enqueue(
+                app,
+                crate::background_scheduler::BackgroundTaskKind::ClipIndex,
+                false,
+            );
+        }
     }
     if staged {
         return Ok(());

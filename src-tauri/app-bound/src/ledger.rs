@@ -317,7 +317,7 @@ impl Ledger {
         }
         let now = wall_time.max(clock);
         db(tx.execute(
-            "UPDATE owners SET clock=?2 WHERE sid=?1",
+            "UPDATE owners SET clock=?2 WHERE sid=?1 AND clock<?2",
             params![principal.sid, now],
         ))?;
         let limits = Limits {
@@ -402,10 +402,11 @@ impl Ledger {
             }
             Request::SetPolicy { enabled, limits } => {
                 limits.validate()?;
-                db(conn.execute("UPDATE recap_objects SET expires=MIN(expires,created+?2) WHERE owner=?1 AND slot!='config'",
+                db(conn.execute("UPDATE recap_objects SET expires=created+?2 WHERE owner=?1 AND slot!='config' AND expires>created+?2",
                     params![who.sid,i64::from(limits.retention_days)*DAY_SECS]))?;
                 db(conn.execute(
-                    "UPDATE owners SET enabled=?2,retention_days=?3,capacity_bytes=?4 WHERE sid=?1",
+                    "UPDATE owners SET enabled=?2,retention_days=?3,capacity_bytes=?4 WHERE sid=?1
+                     AND (enabled!=?2 OR retention_days!=?3 OR capacity_bytes!=?4)",
                     params![
                         who.sid,
                         enabled,
@@ -417,7 +418,7 @@ impl Ledger {
                     Self::retire_where(conn, &who.sid, None)?;
                 }
                 // Never extend an existing grant when a user raises the limit.
-                db(conn.execute("UPDATE tasks SET expires=MIN(expires,created+?2) WHERE owner=?1 AND state!='retired'",
+                db(conn.execute("UPDATE tasks SET expires=created+?2 WHERE owner=?1 AND state!='retired' AND expires>created+?2",
                     params![who.sid, i64::from(limits.retention_days)*DAY_SECS]))?;
                 Self::reap(conn, &who.sid, now, limits)?;
                 return Ok(Response::Status(Self::status(conn, who)?));
@@ -810,7 +811,7 @@ impl Ledger {
     fn retire_where(conn: &Connection, sid: &str, dataset: Option<&str>) -> Result<()> {
         Self::retire_storage_keys(conn, sid, dataset)?;
         Self::retire_recap(conn, sid, dataset)?;
-        db(conn.execute("UPDATE tasks SET state='retired',key_blob=NULL WHERE owner=?1 AND (?2 IS NULL OR dataset=?2)", params![sid,dataset]))?;
+        db(conn.execute("UPDATE tasks SET state='retired',key_blob=NULL WHERE owner=?1 AND (?2 IS NULL OR dataset=?2) AND (state!='retired' OR key_blob IS NOT NULL)", params![sid,dataset]))?;
         db(conn.execute("DELETE FROM leases WHERE task IN (SELECT id FROM tasks WHERE owner=?1 AND (?2 IS NULL OR dataset=?2))", params![sid,dataset]))?;
         Ok(())
     }
@@ -844,7 +845,7 @@ impl Ledger {
         let tx = db(self.conn.transaction())?;
         for (sid, days, bytes, clock) in owners {
             db(tx.execute(
-                "UPDATE owners SET clock=?2 WHERE sid=?1",
+                "UPDATE owners SET clock=?2 WHERE sid=?1 AND clock<?2",
                 params![sid, wall_time.max(clock)],
             ))?;
             Self::reap(
@@ -1111,6 +1112,42 @@ mod tests {
             )
             .unwrap();
         (ledger, who, dataset)
+    }
+
+    #[test]
+    fn repeated_disabled_policy_and_status_do_not_dirty_the_ledger_or_rewind_its_clock() {
+        let (mut ledger, who, ds) = fixture();
+        let _task = prepare(&mut ledger, &who, &ds, 1, 1);
+        let disable = || Request::SetPolicy {
+            enabled: false,
+            limits: Limits::default(),
+        };
+        ledger
+            .handle(&who, disable(), 120, &TestProtection)
+            .unwrap();
+        let changes = ledger.conn.total_changes();
+        for now in [120, 115] {
+            ledger
+                .handle(&who, Request::Status {}, now, &TestProtection)
+                .unwrap();
+            ledger
+                .handle(&who, disable(), now, &TestProtection)
+                .unwrap();
+        }
+        assert_eq!(ledger.conn.total_changes(), changes);
+        let clock = |ledger: &Ledger| {
+            ledger
+                .conn
+                .query_row("SELECT clock FROM owners WHERE sid=?1", [&who.sid], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(clock(&ledger), 120);
+        ledger
+            .handle(&who, Request::Status {}, 121, &TestProtection)
+            .unwrap();
+        assert_eq!(clock(&ledger), 121);
     }
 
     #[test]

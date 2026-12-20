@@ -162,11 +162,18 @@ impl ProcessingStaging {
         {
             return Ok(());
         }
+        // Hash the original JSON for deduplication across codec upgrades.
+        // Keep provider settings separate from compression of captured evidence.
+        let bytes = if slot == "config" {
+            bytes
+        } else {
+            super::payload::pack(bytes)?
+        };
         // A later value must supersede any interrupted earlier prepare.
         self.with_store(|s| {
             s.connection
                 .execute(
-                    "DELETE FROM recap_objects WHERE slot=?1 AND state='preparing'",
+                    "DELETE FROM recap_objects WHERE slot=?1 AND state IN ('staged','preparing')",
                     [slot],
                 )
                 .map(|_| ())
@@ -218,7 +225,7 @@ impl ProcessingStaging {
             }
             s.connection
                 .execute(
-                    "INSERT INTO recap_objects VALUES(?1,?2,?3,?4,?5,?6,?7,'preparing',?8)",
+                    "INSERT INTO recap_objects VALUES(?1,?2,?3,?4,?5,?6,?7,'staged',?8)",
                     params![
                         binding.object_id,
                         dataset,
@@ -288,7 +295,7 @@ impl ProcessingStaging {
                 .unchecked_transaction()
                 .map_err(|e| e.to_string())?;
             tx.execute(
-                "UPDATE recap_objects SET state='active' WHERE object_id=?1",
+                "UPDATE recap_objects SET state='active' WHERE object_id=?1 AND state IN ('staged','preparing')",
                 [id],
             )
             .map_err(|e| e.to_string())?;
@@ -349,7 +356,7 @@ impl ProcessingStaging {
         }
         let bytes =
             crypto::decrypt_recap(&key.key, &local, &encrypted).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&bytes)
+        super::payload::decode(&bytes)
             .map(Some)
             .map_err(|_| "RECAP_INVALID_CACHE".into())
     }

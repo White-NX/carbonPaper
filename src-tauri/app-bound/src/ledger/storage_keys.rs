@@ -181,7 +181,7 @@ impl Ledger {
         dataset: Option<&str>,
     ) -> Result<()> {
         db(conn.execute(
-            "UPDATE storage_keys SET key_blob=NULL WHERE owner=?1 AND (?2 IS NULL OR dataset=?2)",
+            "UPDATE storage_keys SET key_blob=NULL WHERE owner=?1 AND (?2 IS NULL OR dataset=?2) AND key_blob IS NOT NULL",
             params![sid, dataset],
         ))?;
         Ok(())

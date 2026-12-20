@@ -41,6 +41,13 @@ const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const EXTERNAL_HANDOFF_BUDGET: Duration = Duration::from_millis(500);
 const COLD_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+/// Use the same cooldown in the durable scheduler and staged consumers so
+/// neither repeatedly leases a job whose model cannot yet be loaded.
+pub(crate) fn model_retry_delay(reason: &str) -> Option<Duration> {
+    matches!(reason, "waiting_for_memory" | "waiting_for_resident_model")
+        .then_some(COLD_RETRY_DELAY)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestPhase {
     Prepare,
@@ -1060,6 +1067,13 @@ impl SemanticRuntimeState {
                 ..
             }) if response_id == request_id => {
                 let error = semantic_worker_error(&kind, message.clone());
+                if phase == RequestPhase::Prepare
+                    && matches!(error, TaskError::Paused("waiting_for_memory"))
+                {
+                    if let Some(session) = request_session {
+                        self.defer_cold_retry(provider, session);
+                    }
+                }
                 if !error.is_pause() {
                     self.record_failure(&kind, &message, elapsed_ms);
                 }
@@ -1099,10 +1113,11 @@ impl SemanticRuntimeState {
         session: MlSemanticSession,
         watch: &RequestWatch,
     ) -> Result<(), TaskError> {
-        if watch
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.profile != ExecutionProfile::Manual)
+        if watch.capture_power.is_some()
+            || watch
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.profile != ExecutionProfile::Manual)
         {
             let now = Instant::now();
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

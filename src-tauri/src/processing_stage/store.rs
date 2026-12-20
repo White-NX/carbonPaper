@@ -2,18 +2,32 @@
 use super::{recap, Store};
 use rusqlite::Connection;
 
+// "staged" and "active" have the same encoded length, so activation
+// doesn't relocate the ciphertext overflow chain in a rollback-journal DB.
+// "preparing" was used by earlier versions and must still recover on startup.
 pub(super) const PREPARING_INPUTS_SQL: &str =
-    "SELECT task_id,digest FROM staged_inputs INDEXED BY staged_inputs_preparing
-     WHERE state='preparing' LIMIT 32";
+    "SELECT task_id,digest FROM staged_inputs INDEXED BY staged_inputs_awaiting_activation
+     WHERE state IN ('staged','preparing') LIMIT 32";
 pub(super) const LIVE_INPUTS_SQL: &str =
-    "SELECT task_id,screenshot_id FROM staged_inputs INDEXED BY staged_inputs_live
+    "SELECT task_id,screenshot_id FROM staged_inputs INDEXED BY staged_inputs_live_ready
      WHERE state!='retired' AND task_id>?1 ORDER BY task_id LIMIT 64";
-pub(super) const HAS_READY_SQL: &str = "SELECT EXISTS(SELECT 1 FROM staged_work w
-     JOIN staged_inputs i INDEXED BY staged_inputs_ready USING(task_id)
+// Use the indexed boolean as a single expression: fetching state from
+// the row would also cross all overflow pages of the preceding payload.
+pub(super) const HAS_READY_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM staged_work w INDEXED BY staged_work_due
+     CROSS JOIN staged_inputs i INDEXED BY staged_inputs_live_ready USING(task_id)
      WHERE w.consumer=?1 AND w.state='pending' AND w.next_attempt<=?2
-       AND i.state='active' AND i.payload IS NOT NULL)";
-pub(super) const READY_SCREENSHOT_PAGE_SQL: &str = "SELECT i.screenshot_id FROM staged_work w
-     JOIN staged_inputs i INDEXED BY staged_inputs_ready USING(task_id)
+       AND i.state!='retired' AND (i.state='active' AND i.payload IS NOT NULL)=1)";
+pub(super) const OWNED_SCREENSHOTS_SQL: &str = "SELECT i.screenshot_id
+     FROM (
+        SELECT task_id FROM staged_work INDEXED BY staged_work_due WHERE consumer=?1 AND state='pending'
+        UNION ALL
+        SELECT task_id FROM staged_work INDEXED BY staged_work_processing_deadline WHERE consumer=?1 AND state='processing'
+     ) w CROSS JOIN staged_inputs i INDEXED BY staged_inputs_live_ready USING(task_id)
+     WHERE i.state!='retired' AND i.state IN ('active','staged','preparing')";
+pub(super) const READY_SCREENSHOT_PAGE_SQL: &str = "SELECT i.screenshot_id
+     FROM staged_inputs i INDEXED BY staged_inputs_ready_order
+     CROSS JOIN staged_work w INDEXED BY staged_work_pending_claim USING(task_id)
      WHERE w.consumer=?1 AND w.state='pending' AND w.next_attempt<=?2
        AND i.state='active' AND i.payload IS NOT NULL AND i.screenshot_id>?3
      ORDER BY i.screenshot_id LIMIT ?4";
@@ -24,13 +38,21 @@ pub(super) const CLAIM_INPUT_SQL: &str = "WITH candidate AS MATERIALIZED (
          CROSS JOIN staged_work w INDEXED BY staged_work_pending_claim
          WHERE w.task_id=i.task_id AND w.consumer=?1 AND w.state='pending'
            AND w.next_attempt<=?2 AND i.state='active'
-           AND (?4 IS NULL OR i.screenshot_id=?4)
          ORDER BY i.created,i.task_id LIMIT 1
      )
      SELECT i.task_id,CASE WHEN length(i.binding)<=4096 THEN i.binding ELSE '' END,
          CASE WHEN length(i.payload) BETWEEN 28 AND ?3 THEN i.payload ELSE NULL END,
          i.digest,i.screenshot_id
      FROM candidate c JOIN staged_inputs i ON i.task_id=c.task_id";
+// A targeted claim has no FIFO competition. Start from the unique
+// (dataset_id, screenshot_id) entry, including when its payload is damaged.
+pub(super) const CLAIM_SCREENSHOT_SQL: &str =
+    "SELECT i.task_id,CASE WHEN length(i.binding)<=4096 THEN i.binding ELSE '' END,
+         CASE WHEN length(i.payload) BETWEEN 28 AND ?3 THEN i.payload ELSE NULL END,
+         i.digest,i.screenshot_id
+     FROM staged_inputs i CROSS JOIN staged_work w USING(task_id)
+     WHERE i.dataset_id=?5 AND i.screenshot_id=?4 AND i.state='active'
+       AND w.consumer=?1 AND w.state='pending' AND w.next_attempt<=?2";
 pub(super) const PAYLOAD_TASKS_SQL: &str =
     "SELECT task_id,length(payload) FROM staged_inputs INDEXED BY staged_inputs_payload_order
      WHERE payload IS NOT NULL ORDER BY created,task_id LIMIT 128";
@@ -38,8 +60,8 @@ pub(super) const RECAP_EVICT_SQL: &str =
     "SELECT object_id FROM recap_objects INDEXED BY recap_objects_evict_order
      WHERE slot!='config' ORDER BY created,object_id LIMIT 1";
 pub(super) const RECAP_PREPARING_SQL: &str =
-    "SELECT object_id,digest,slot FROM recap_objects INDEXED BY recap_objects_preparing
-     WHERE state='preparing' ORDER BY created LIMIT 32";
+    "SELECT object_id,digest,slot FROM recap_objects INDEXED BY recap_objects_awaiting_activation
+     WHERE state IN ('staged','preparing') ORDER BY created LIMIT 32";
 
 // Bound both ordered streams before merging. A revoke_pending task is due even
 // with a future expiry, and the disjoint second stream avoids selecting it twice.
@@ -58,6 +80,18 @@ pub(super) const EXPIRED_INPUTS_SQL: &str = "SELECT task_id FROM (
      )";
 
 impl Store {
+    pub(super) fn drained(&self) -> Result<bool, String> {
+        self.connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM staged_inputs INDEXED BY staged_inputs_live_ready WHERE state!='retired')
+                AND NOT EXISTS(SELECT 1 FROM staged_inputs INDEXED BY staged_inputs_payload_order WHERE payload IS NOT NULL)
+                AND NOT EXISTS(SELECT 1 FROM staged_work INDEXED BY staged_work_pending_claim WHERE state='pending')
+                AND NOT EXISTS(SELECT 1 FROM staged_work INDEXED BY staged_work_processing_deadline WHERE state='processing')
+                AND NOT EXISTS(SELECT 1 FROM recap_objects)",
+            [],
+            |row| row.get(0),
+        ).map_err(|e| e.to_string())
+    }
+
     pub(super) fn payload_bytes(&self) -> Result<u64, String> {
         let bytes: i64 = self
             .connection
@@ -92,15 +126,21 @@ pub(super) fn initialize(conn: &Connection, dataset: &str) -> Result<(), String>
             next_attempt INTEGER NOT NULL DEFAULT 0,error_code TEXT,
             PRIMARY KEY(task_id,consumer)
          );
-         CREATE INDEX IF NOT EXISTS staged_work_ready ON staged_work(consumer,state,next_attempt);
+         DROP INDEX IF EXISTS staged_work_ready;
+         CREATE INDEX IF NOT EXISTS staged_work_due
+            ON staged_work(consumer,next_attempt,task_id) WHERE state='pending';
          CREATE INDEX IF NOT EXISTS staged_work_pending_claim
             ON staged_work(task_id,consumer,next_attempt) WHERE state='pending';
-         CREATE INDEX IF NOT EXISTS staged_inputs_preparing
-            ON staged_inputs(task_id,digest) WHERE state='preparing';
-         CREATE INDEX IF NOT EXISTS staged_inputs_live
-            ON staged_inputs(task_id,screenshot_id) WHERE state!='retired';
-         CREATE INDEX IF NOT EXISTS staged_inputs_ready
-            ON staged_inputs(task_id,screenshot_id) WHERE state='active' AND payload IS NOT NULL;
+         DROP INDEX IF EXISTS staged_inputs_preparing;
+         CREATE INDEX IF NOT EXISTS staged_inputs_awaiting_activation
+            ON staged_inputs(task_id,digest) WHERE state IN ('staged','preparing');
+         DROP INDEX IF EXISTS staged_inputs_live;
+         CREATE INDEX IF NOT EXISTS staged_inputs_live_ready
+            ON staged_inputs(task_id,screenshot_id,state,(state='active' AND payload IS NOT NULL))
+            WHERE state!='retired';
+         DROP INDEX IF EXISTS staged_inputs_ready;
+         CREATE INDEX IF NOT EXISTS staged_inputs_ready_order
+            ON staged_inputs(screenshot_id,task_id) WHERE state='active' AND payload IS NOT NULL;
          CREATE INDEX IF NOT EXISTS staged_inputs_claim_order
             ON staged_inputs(created,task_id,screenshot_id) WHERE state='active';
          CREATE INDEX IF NOT EXISTS staged_inputs_revoke_order
@@ -125,8 +165,9 @@ pub(super) fn initialize(conn: &Connection, dataset: &str) -> Result<(), String>
             ON recap_objects(dataset_id);
          CREATE INDEX IF NOT EXISTS recap_objects_config_size
             ON recap_objects(length(payload)) WHERE slot='config';
-         CREATE INDEX IF NOT EXISTS recap_objects_preparing
-            ON recap_objects(created,object_id,digest,slot) WHERE state='preparing';
+         DROP INDEX IF EXISTS recap_objects_preparing;
+         CREATE INDEX IF NOT EXISTS recap_objects_awaiting_activation
+            ON recap_objects(created,object_id,digest,slot) WHERE state IN ('staged','preparing');
          CREATE TABLE IF NOT EXISTS staging_usage (
             id INTEGER PRIMARY KEY CHECK(id=1),
             payload_bytes INTEGER NOT NULL

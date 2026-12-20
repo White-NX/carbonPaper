@@ -204,20 +204,45 @@ fn empty_and_live_queue_probes_do_not_walk_retired_history() {
 }
 
 fn cache_misses(conn: &Connection) -> u32 {
+    cache_stat(conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS)
+}
+
+fn cache_stat(conn: &Connection, op: i32) -> u32 {
     let (mut current, mut highwater) = (0, 0);
     // SAFETY: this test exclusively owns the live connection, and both output
     // pointers remain valid for the call. Other diagnostics keep their counters.
     let result = unsafe {
-        rusqlite::ffi::sqlite3_db_status(
-            conn.handle(),
-            rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
-            &mut current,
-            &mut highwater,
-            0,
-        )
+        rusqlite::ffi::sqlite3_db_status(conn.handle(), op, &mut current, &mut highwater, 0)
     };
     assert_eq!(result, rusqlite::ffi::SQLITE_OK);
     current as u32
+}
+
+#[test]
+fn activating_a_large_input_preserves_overflow_pages_and_recovers_both_prepare_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Connection::open(dir.path().join("stage.db")).unwrap();
+    conn.execute_batch(
+        "PRAGMA secure_delete=ON;PRAGMA journal_mode=DELETE;PRAGMA synchronous=FULL;",
+    )
+    .unwrap();
+    initialize(&conn, "current").unwrap();
+    input(&conn, 1, 256 * 1024, "preparing", 1000, 1);
+    input(&conn, 2, 256 * 1024, "staged", 1000, 2);
+    let (ids, _) = selected(&conn, PREPARING_INPUTS_SQL, []);
+    assert_eq!(ids.len(), 2);
+    let before = cache_stat(&conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE);
+    conn.execute(
+        "UPDATE staged_inputs SET state='active' WHERE task_id=?1",
+        [format!("{:064x}", 2)],
+    )
+    .unwrap();
+    let written = cache_stat(&conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE) - before;
+    assert!(written < 16, "activation rewrote {written} pages");
+    assert_eq!(
+        selected(&conn, PREPARING_INPUTS_SQL, []).0,
+        [format!("{:064x}", 1)]
+    );
 }
 
 #[test]
@@ -269,6 +294,17 @@ fn ready_probes_preserve_eligibility_and_order_without_loading_input_payloads() 
         let reads = cache_misses(&conn).wrapping_sub(before);
         assert!(reads < 32, "ready check loaded payload pages: {reads}");
     }
+    let before = cache_misses(&conn);
+    let mut owned = conn.prepare(OWNED_SCREENSHOTS_SQL).unwrap();
+    let mut ids = owned
+        .query_map([2], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=22).chain([24, 25]).collect::<Vec<_>>());
+    let reads = cache_misses(&conn).wrapping_sub(before);
+    assert!(reads < 32, "ownership check loaded payload pages: {reads}");
     for (consumer, after, limit, expected) in [
         (2, 0, 64, (1..=20).collect::<Vec<i64>>()),
         (2, 3, 5, (4..=8).collect::<Vec<i64>>()),
@@ -343,18 +379,20 @@ fn claim_reads_only_the_selected_payload_and_preserves_fifo_targeting_and_invali
         let conn =
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let before = cache_misses(&conn);
+        let args = params![consumer, 1000, 307200, target, "current"];
+        let (sql, args) = if target.is_some() {
+            (CLAIM_SCREENSHOT_SQL, args)
+        } else {
+            (CLAIM_INPUT_SQL, &args[..3])
+        };
         let row = conn
-            .query_row(
-                CLAIM_INPUT_SQL,
-                params![consumer, 1000, 300 * 1024, target],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<Vec<u8>>>(2)?,
-                    ))
-                },
-            )
+            .query_row(sql, args, |r| {
+                Ok((
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })
             .optional()
             .unwrap();
         assert_eq!(row.as_ref().map(|r| r.0), expected);
@@ -368,6 +406,39 @@ fn claim_reads_only_the_selected_payload_and_preserves_fifo_targeting_and_invali
         let reads = cache_misses(&conn).wrapping_sub(before);
         assert!(reads < 160, "claim loaded unselected payloads: {reads}");
     }
+}
+
+#[test]
+fn ordered_ready_pages_and_targeted_claims_seek_through_large_queues() {
+    let conn = connection();
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<16384)
+            INSERT INTO staged_inputs
+            SELECT printf('%064x',i),'current',i,'{}',zeroblob(32),'',2000,'active',i FROM n;
+            INSERT INTO staged_work(task_id,consumer) SELECT task_id,1 FROM staged_inputs;",
+    )
+    .unwrap();
+    let mut page = conn.prepare(READY_SCREENSHOT_PAGE_SQL).unwrap();
+    let ids = page
+        .query_map([1, 1000, 16000, 64], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ids, (16001..=16064).collect::<Vec<_>>());
+    assert_eq!(page.get_status(rusqlite::StatementStatus::Sort), 0);
+    assert!(page.get_status(rusqlite::StatementStatus::VmStep) < 2500);
+    let mut claim = conn.prepare(CLAIM_SCREENSHOT_SQL).unwrap();
+    let found: i64 = claim
+        .query_row(params![1, 1000, 1000, 16384, "current"], |r| r.get(4))
+        .unwrap();
+    assert_eq!(found, 16384);
+    assert!(claim.get_status(rusqlite::StatementStatus::VmStep) < 128);
+    let mut owned = conn.prepare(OWNED_SCREENSHOTS_SQL).unwrap();
+    assert!(owned.query([2]).unwrap().next().unwrap().is_none());
+    assert!(
+        owned.get_status(rusqlite::StatementStatus::VmStep) < 256,
+        "ownership scanned unrelated work"
+    );
 }
 
 #[test]

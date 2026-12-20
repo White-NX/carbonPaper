@@ -229,7 +229,7 @@ fn insert_input(storage: &StorageState, id: i64, consumers: u8) -> ProcessingInp
     };
     assert!(storage
         .processing_stage
-        .stage(id, &input, consumers)
+        .stage(id, input.clone(), consumers)
         .unwrap());
     input
 }
@@ -282,7 +282,7 @@ fn a_new_image_revision_replaces_staged_input_and_rejects_inflight_old_results()
     revised.source_revision = storage.staged_source_revision(7).unwrap();
     assert!(storage
         .processing_stage
-        .stage(7, &revised, Consumer::Classification.bit())
+        .stage(7, revised.clone(), Consumer::Classification.bit())
         .unwrap());
     assert!(storage
         .commit_staged_category(&old.receipt, Some("Old category"), Some(0.9))

@@ -30,6 +30,7 @@ const CLIP_SIZE: u32 = 224;
 const MAX_ATTEMPTS: i64 = 5;
 const ABANDON_PROTECTION_PENDING: &str = "abandon_protection_pending";
 
+mod payload;
 pub(crate) mod recap;
 mod store;
 
@@ -196,6 +197,8 @@ pub(crate) struct ProcessingStaging {
     store: Mutex<Option<Store>>,
     status: Mutex<ProcessingStatus>,
     available: AtomicBool,
+    // A status probe alone does not establish that keys were revoked.
+    disable_confirmed: AtomicBool,
     supported_consumers: AtomicU8,
     supported_storage_keys: AtomicBool,
     supported_task_revisions: AtomicBool,
@@ -215,6 +218,7 @@ impl ProcessingStaging {
             store: Mutex::new(None),
             status: Mutex::new(ProcessingStatus::default()),
             available: AtomicBool::new(false),
+            disable_confirmed: AtomicBool::new(false),
             supported_consumers: AtomicU8::new(Consumer::LEGACY_MASK),
             supported_storage_keys: AtomicBool::new(false),
             supported_task_revisions: AtomicBool::new(false),
@@ -250,6 +254,7 @@ impl ProcessingStaging {
             .lock()
             .map_err(|_| "staging lock poisoned")?
             .clear();
+        self.disable_confirmed.store(false, Ordering::Release);
         let connection =
             Connection::open(directory.join(STAGING_FILE)).map_err(|e| e.to_string())?;
         connection
@@ -444,12 +449,15 @@ impl ProcessingStaging {
                     broker.supported_consumers & Consumer::ALL_MASK,
                     Ordering::Release,
                 );
+                if broker.enabled {
+                    self.disable_confirmed.store(false, Ordering::Release);
+                }
                 self.available.store(broker.enabled, Ordering::Release);
                 let waiting = self
                     .with_store(|s| {
                         s.connection
                             .query_row(
-                                "SELECT COUNT(*) FROM staged_work WHERE state='waiting_for_auth'",
+                                "SELECT COUNT(*) FROM staged_work INDEXED BY staged_work_waiting_retry WHERE state='waiting_for_auth'",
                                 [],
                                 |r| r.get::<_, i64>(0),
                             )
@@ -490,6 +498,7 @@ impl ProcessingStaging {
         if !enabled {
             self.available.store(false, Ordering::Release);
         }
+        self.disable_confirmed.store(false, Ordering::Release);
         self.call_broker_logged(Request::SetPolicy { enabled, limits }, None)
             .map_err(|e| e.to_string())?;
         if !enabled {
@@ -497,12 +506,20 @@ impl ProcessingStaging {
                 .lock()
                 .map_err(|_| "staging lock poisoned")?
                 .clear();
-            self.with_store(|s|s.connection.execute_batch("UPDATE staged_work SET state='waiting_for_auth',lease_id=NULL WHERE state!='completed';
-                UPDATE staged_inputs SET payload=NULL,state='retired'; DELETE FROM recap_objects;").map_err(|e|e.to_string()))?;
+            self.with_store(|s| {
+                let tx = s.connection.unchecked_transaction().map_err(|e| e.to_string())?;
+                tx.execute_batch("UPDATE staged_work SET state='waiting_for_auth',lease_id=NULL
+                        WHERE state!='completed' AND (state!='waiting_for_auth' OR lease_id IS NOT NULL);
+                    UPDATE staged_inputs SET payload=NULL,state='retired' WHERE state!='retired' OR payload IS NOT NULL;
+                    DELETE FROM recap_objects;").map_err(|e|e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())
+            })?;
         }
         self.refresh()?;
         if enabled {
             self.make_local_room(0)?;
+        } else if !self.available() {
+            self.disable_confirmed.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -520,6 +537,20 @@ impl ProcessingStaging {
             else {
                 return Err(BrokerError::Integrity.to_string());
             };
+            // The first disable clears even interrupted local prepares. Once
+            // both sides are empty a periodic check must not revisit tombstones.
+            if self.disable_confirmed.load(Ordering::Acquire)
+                && !status.enabled
+                && status.active_tasks == 0
+                && status.active_bytes == 0
+                && self.with_store(Store::drained).unwrap_or(false)
+            {
+                let mut cached = self.status.lock().map_err(|_| "staging lock poisoned")?;
+                if cached.installed && cached.reason.as_deref() == Some("disabled") {
+                    cached.limits = status.limits;
+                    return Ok(());
+                }
+            }
             self.set_policy(false, status.limits)?;
         }
         Ok(())
@@ -565,7 +596,7 @@ impl ProcessingStaging {
     pub fn stage(
         &self,
         screenshot_id: i64,
-        input: &ProcessingInput,
+        input: ProcessingInput,
         consumers: u8,
     ) -> Result<bool, String> {
         let _capture = self
@@ -581,16 +612,13 @@ impl ProcessingStaging {
         }
         let (dataset, generation) =
             self.with_store(|s| Ok((s.dataset_id.clone(), s.generation)))?;
-        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(input).map_err(|e| e.to_string())?);
-        if bytes.len() as u64 > protocol::MAX_INPUT_BYTES {
-            return Err(BrokerError::LimitExceeded.to_string());
-        }
-        self.make_local_room(bytes.len() as u64 + 28)?;
         let source_revision = if self.supported_task_revisions.load(Ordering::Acquire) {
             input.source_revision
         } else {
             0
         };
+        let bytes = payload::encode_input(input)?;
+        self.make_local_room(bytes.len() as u64 + 28)?;
         let Response::Prepared(prepared) = self
             .call_broker_logged(
                 Request::PrepareTask {
@@ -621,7 +649,7 @@ impl ProcessingStaging {
             let tx=s.connection.unchecked_transaction().map_err(|e|e.to_string())?;
             tx.execute("DELETE FROM staged_inputs WHERE dataset_id=?1 AND screenshot_id=?2",params![dataset,screenshot_id]).map_err(|e|e.to_string())?;
             tx.execute("INSERT INTO staged_inputs(task_id,dataset_id,screenshot_id,binding,payload,digest,expires,state,created)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,'preparing',?8)",params![prepared.task.task_id,dataset,screenshot_id,binding,encrypted,digest,prepared.task.expires_at,protocol::now_secs()]).map_err(|e|e.to_string())?;
+                VALUES(?1,?2,?3,?4,?5,?6,?7,'staged',?8)",params![prepared.task.task_id,dataset,screenshot_id,binding,encrypted,digest,prepared.task.expires_at,protocol::now_secs()]).map_err(|e|e.to_string())?;
             for consumer in Consumer::ALL { if consumers&consumer.bit()!=0 {
                 tx.execute("INSERT INTO staged_work(task_id,consumer) VALUES(?1,?2)",params![prepared.task.task_id,consumer.bit()]).map_err(|e|e.to_string())?;
             }}
@@ -696,7 +724,7 @@ impl ProcessingStaging {
         self.with_store(|s| {
             s.connection
                 .execute(
-                    "UPDATE staged_inputs SET state='active' WHERE task_id=?1",
+                    "UPDATE staged_inputs SET state='active' WHERE task_id=?1 AND state IN ('staged','preparing')",
                     [id],
                 )
                 .map(|_| ())
@@ -721,8 +749,8 @@ impl ProcessingStaging {
 
     pub fn owns_screenshot(&self, id: i64, consumer: Consumer) -> bool {
         self.supports(consumer) && self.with_store(|s|s.connection.query_row("SELECT EXISTS(SELECT 1 FROM staged_inputs i JOIN staged_work w USING(task_id)
-            WHERE i.screenshot_id=?1 AND w.consumer=?2 AND w.state IN ('pending','processing') AND i.state IN ('active','preparing'))",
-            params![id,consumer.bit()],|r|r.get(0)).map_err(|e|e.to_string())).unwrap_or(false)
+            WHERE i.dataset_id=?3 AND i.screenshot_id=?1 AND w.consumer=?2 AND w.state IN ('pending','processing') AND i.state IN ('active','staged','preparing'))",
+            params![id,consumer.bit(),s.dataset_id],|r|r.get(0)).map_err(|e|e.to_string())).unwrap_or(false)
     }
 
     /// Metadata only. Selected rows still require AcquireTask and binding checks.
@@ -736,17 +764,42 @@ impl ProcessingStaging {
             return Ok(Vec::new());
         }
         self.with_store(|s| {
+            let now = protocol::now_secs();
+            // Avoid walking other consumers' entire screenshot-ordered queue
+            // when this consumer has no due work.
+            if after == 0
+                && !s
+                    .connection
+                    .query_row(store::HAS_READY_SQL, params![consumer.bit(), now], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(Vec::new());
+            }
             let mut stmt = s
                 .connection
                 .prepare(store::READY_SCREENSHOT_PAGE_SQL)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(
-                    params![consumer.bit(), protocol::now_secs(), after, limit],
-                    |r| r.get(0),
-                )
+                .query_map(params![consumer.bit(), now, after, limit], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    pub(crate) fn has_owned_screenshot(&self, consumer: Consumer) -> Result<bool, String> {
+        if !self.supports(consumer) {
+            return Ok(false);
+        }
+        self.with_store(|s| {
+            s.connection
+                .query_row(
+                    &format!("SELECT EXISTS({})", store::OWNED_SCREENSHOTS_SQL),
+                    [consumer.bit()],
+                    |r| r.get(0),
+                )
                 .map_err(|e| e.to_string())
         })
     }
@@ -761,11 +814,7 @@ impl ProcessingStaging {
         self.with_store(|s| {
             let mut stmt = s
                 .connection
-                .prepare(
-                    "SELECT i.screenshot_id FROM staged_inputs i JOIN staged_work w USING(task_id)
-                 WHERE w.consumer=?1 AND w.state IN ('pending','processing')
-                   AND i.state IN ('active','preparing')",
-                )
+                .prepare(store::OWNED_SCREENSHOTS_SQL)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([consumer.bit()], |r| r.get(0))
@@ -810,26 +859,26 @@ impl ProcessingStaging {
         storage.finish_staged_deletions()?;
         for _ in 0..8 {
             let (row, dataset, generation) = self.with_store(|s| {
+                let now = protocol::now_secs();
+                let limit = protocol::MAX_INPUT_BYTES as i64 + 28;
+                let bit = consumer.bit();
+                let args = params![bit, now, limit, screenshot_id, s.dataset_id];
+                let (sql, args) = if screenshot_id.is_some() {
+                    (store::CLAIM_SCREENSHOT_SQL, args)
+                } else {
+                    (store::CLAIM_INPUT_SQL, &args[..3])
+                };
                 let row = s
                     .connection
-                    .query_row(
-                        store::CLAIM_INPUT_SQL,
-                        params![
-                            consumer.bit(),
-                            protocol::now_secs(),
-                            protocol::MAX_INPUT_BYTES as i64 + 28,
-                            screenshot_id
-                        ],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, Option<Vec<u8>>>(2)?,
-                                r.get::<_, String>(3)?,
-                                r.get::<_, i64>(4)?,
-                            ))
-                        },
-                    )
+                    .query_row(sql, args, |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<Vec<u8>>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
                     .optional()
                     .map_err(|e| e.to_string())?;
                 Ok((row, s.dataset_id.clone(), s.generation))
@@ -887,8 +936,7 @@ impl ProcessingStaging {
                     return Err(BrokerError::Integrity);
                 }
                 let bytes = crypto::decrypt_input(&lease.key, &lease.task, &encrypted)?;
-                let input = serde_json::from_slice::<ProcessingInput>(&bytes)
-                    .map_err(|_| BrokerError::Integrity)?;
+                let input = payload::decode_input(&bytes)?;
                 if lease.task.source_revision != 0
                     && lease.task.source_revision != input.source_revision
                 {
@@ -1085,6 +1133,15 @@ impl ProcessingStaging {
     }
 
     pub fn release(&self, receipt: &TaskReceipt, failed: bool) -> Result<(), String> {
+        self.release_after(receipt, failed, 5)
+    }
+
+    pub(crate) fn release_after(
+        &self,
+        receipt: &TaskReceipt,
+        failed: bool,
+        delay_secs: i64,
+    ) -> Result<(), String> {
         self.check_receipt(receipt)?;
         let exhausted=self.with_store(|s|s.connection.query_row("SELECT attempts FROM staged_work WHERE task_id=?1 AND consumer=?2 AND lease_id=?3",
             params![receipt.task_id,receipt.consumer.bit(),receipt.lease_id],|r|r.get::<_,i64>(0)).map(|attempts|attempts+i64::from(failed)>=MAX_ATTEMPTS).map_err(|e|e.to_string()))?;
@@ -1110,7 +1167,7 @@ impl ProcessingStaging {
             s.connection.execute("UPDATE staged_work SET state=?4,lease_id=NULL,attempts=?5,next_attempt=?6,error_code=?7
                 WHERE task_id=?1 AND consumer=?2 AND lease_id=?3",params![receipt.task_id,receipt.consumer.bit(),receipt.lease_id,
                 if attempts>=MAX_ATTEMPTS { "waiting_for_auth" } else { "pending" },attempts,
-                protocol::now_secs()+if failed { 60*(1i64<<attempts.min(6)) } else { 5 },if failed { "processing_failed" } else { "deferred" }]).map_err(|e|e.to_string())?;
+                protocol::now_secs()+if failed { 60*(1i64<<attempts.min(6)) } else { delay_secs },if failed { "processing_failed" } else { "deferred" }]).map_err(|e|e.to_string())?;
             Ok(())
         })?;
         self.issued
@@ -1169,7 +1226,7 @@ impl ProcessingStaging {
             }) {
                 Ok(Response::Deadline(deadline)) => {
                     let deadline = deadline.min(maximum);
-                    self.with_store(|s|s.connection.execute("UPDATE staged_work SET deadline=?4 WHERE task_id=?1 AND consumer=?2 AND lease_id=?3 AND state='processing'",
+                    self.with_store(|s|s.connection.execute("UPDATE staged_work SET deadline=?4 WHERE task_id=?1 AND consumer=?2 AND lease_id=?3 AND state='processing' AND deadline!=?4",
                         params![receipt.task_id,receipt.consumer.bit(),receipt.lease_id,deadline]).map(|_|()).map_err(|e|e.to_string()))?;
                     if let Some(issued) = self
                         .issued
@@ -1225,11 +1282,14 @@ impl ProcessingStaging {
         )
         .map_err(|e| e.to_string())?;
         self.with_store(|s| {
-            s.connection.execute("UPDATE staged_work SET state='completed',lease_id=NULL WHERE task_id=?1 AND consumer=?2",
+            let tx = s.connection.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute("UPDATE staged_work SET state='completed',lease_id=NULL WHERE task_id=?1 AND consumer=?2
+                AND (state!='completed' OR lease_id IS NOT NULL)",
                 params![receipt.task_id,receipt.consumer.bit()]).map_err(|e|e.to_string())?;
-            s.connection.execute("UPDATE staged_inputs SET payload=NULL,state='retired' WHERE task_id=?1 AND NOT EXISTS
+            tx.execute("UPDATE staged_inputs SET payload=NULL,state='retired' WHERE task_id=?1
+                AND (payload IS NOT NULL OR state!='retired') AND NOT EXISTS
                 (SELECT 1 FROM staged_work WHERE task_id=?1 AND state NOT IN ('completed','waiting_for_auth'))",[&receipt.task_id]).map_err(|e|e.to_string())?;
-            Ok(())
+            tx.commit().map_err(|e| e.to_string())
         })?;
         self.issued
             .lock()
@@ -1243,20 +1303,23 @@ impl ProcessingStaging {
     }
 
     fn retire_tasks(&self, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         self.issued
             .lock()
             .map_err(|_| "staging lock poisoned")?
             .retain(|_, value| !ids.contains(&value.receipt.task_id));
         self.with_store(|s| {
+            let tx = s.connection.unchecked_transaction().map_err(|e| e.to_string())?;
             for id in ids {
-                s.connection
-                    .execute(
-                        "UPDATE staged_inputs SET state='revoke_pending' WHERE task_id=?1",
+                tx.execute(
+                        "UPDATE staged_inputs SET state='revoke_pending' WHERE task_id=?1 AND state!='revoke_pending'",
                         [id],
                     )
                     .map_err(|e| e.to_string())?;
             }
-            Ok(())
+            tx.commit().map_err(|e| e.to_string())
         })?;
         for chunk in ids.chunks(128) {
             let valid = chunk
@@ -1333,8 +1396,9 @@ impl ProcessingStaging {
         }
         let tasks=self.with_store(|s| {
             let placeholders=ids.iter().map(|_|"?").collect::<Vec<_>>().join(",");
-            let mut stmt=s.connection.prepare(&format!("SELECT task_id FROM staged_inputs WHERE state!='retired' AND screenshot_id IN ({placeholders})")).map_err(|e|e.to_string())?;
-            let rows=stmt.query_map(rusqlite::params_from_iter(ids),|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+            let mut stmt=s.connection.prepare(&format!("SELECT task_id FROM staged_inputs WHERE dataset_id=? AND state!='retired' AND screenshot_id IN ({placeholders})")).map_err(|e|e.to_string())?;
+            let args=std::iter::once(&s.dataset_id as &dyn rusqlite::ToSql).chain(ids.iter().map(|id|id as &dyn rusqlite::ToSql));
+            let rows=stmt.query_map(rusqlite::params_from_iter(args),|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())
         })?;
         // Service revocation above already covered tasks absent from this DB.
@@ -1737,12 +1801,14 @@ pub(crate) async fn run_model_slice(
             }
             Err(error) => {
                 let deferred = error.is_pause();
+                let delay = crate::semantic_runtime::model_retry_delay(error.message())
+                    .map_or(5, |d| d.as_secs() as i64);
                 let release_storage = storage.clone();
                 let receipt = work.receipt.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     release_storage
                         .processing_stage
-                        .release(&receipt, !deferred)
+                        .release_after(&receipt, !deferred, delay)
                 })
                 .await;
                 if !deferred {
