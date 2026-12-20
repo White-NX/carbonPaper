@@ -23,7 +23,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -33,6 +33,7 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
@@ -52,14 +53,24 @@ pub(crate) fn model_retry_delay(reason: &str) -> Option<Duration> {
 enum RequestPhase {
     Prepare,
     Inference,
+    Reclaim,
 }
 
 impl RequestPhase {
     fn unit_budget(self) -> Duration {
-        Duration::from_millis(match self {
-            Self::Prepare => background_policy::COLD_P95_MS as u64,
-            Self::Inference => background_policy::UNIT_P95_MS as u64,
-        })
+        match self {
+            Self::Prepare => Duration::from_millis(background_policy::COLD_P95_MS as u64),
+            Self::Inference => Duration::from_millis(background_policy::UNIT_P95_MS as u64),
+            Self::Reclaim => UNLOAD_TIMEOUT,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prepare => "cold_load",
+            Self::Inference => "inference",
+            Self::Reclaim => "reclaim",
+        }
     }
 }
 /// Deadline for releasing the resident model. Short on purpose: the worker only
@@ -114,6 +125,9 @@ pub struct SemanticRuntimeStatus {
     pub last_error: Option<String>,
     pub last_elapsed_ms: Option<f64>,
     pub directml_disabled_for_session: bool,
+    pub memory_recovery: bool,
+    pub reclaiming: bool,
+    pub last_reclaim_elapsed_ms: Option<f64>,
     /// Rust semantic retrieval health and local index backlog.
     pub backend: crate::semantic_query::SemanticBackendStatus,
     /// Chinese-CLIP retrieval, image-index, and ANN health.
@@ -255,6 +269,14 @@ impl SemanticMlChild {
         let child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         process_usage(HANDLE(child.as_raw_handle()))
     }
+
+    fn logical_read_bytes(&self) -> Option<u64> {
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counters = IO_COUNTERS::default();
+        // SAFETY: child retains its process handle, and counters is writable.
+        unsafe { GetProcessIoCounters(HANDLE(child.as_raw_handle()), &mut counters) }.ok()?;
+        Some(counters.ReadTransferCount)
+    }
 }
 
 /// This guard lives inside the request gate, including the cancel grace period.
@@ -303,6 +325,7 @@ struct RequestWatch {
     deadline: Instant,
     lease: Option<Arc<ExecutionLease>>,
     capture_power: Option<Arc<crate::power::PowerState>>,
+    reclaim: bool,
 }
 impl RequestWatch {
     fn new(deadline: Instant) -> Self {
@@ -310,7 +333,26 @@ impl RequestWatch {
             deadline,
             lease: background_policy::current_execution(),
             capture_power: crate::power::current_capture_power(),
+            reclaim: false,
         }
+    }
+
+    fn reclamation(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            lease: None,
+            capture_power: None,
+            reclaim: true,
+        }
+    }
+
+    fn bulk_background(&self) -> bool {
+        self.lease.as_ref().is_some_and(|lease| {
+            matches!(
+                lease.profile,
+                ExecutionProfile::Idle | ExecutionProfile::Background
+            )
+        })
     }
 
     fn check(&self, runtime: &SemanticRuntimeState) -> Result<(), TaskError> {
@@ -322,6 +364,14 @@ impl RequestWatch {
         runtime: &SemanticRuntimeState,
         finish_short_unit: bool,
     ) -> Result<(), TaskError> {
+        if self.reclaim {
+            if runtime.foreground_waiting() || runtime.priority_waiting.load(Ordering::SeqCst) > 0 {
+                return Err(TaskError::Paused("foreground_request"));
+            }
+            if runtime.external_background_waiting() {
+                return Err(TaskError::Paused("external_background_request"));
+            }
+        }
         if self
             .capture_power
             .as_ref()
@@ -366,12 +416,17 @@ struct SemanticRuntimeInner {
     directml_disabled_for_session: bool,
     last_used: Instant,
     cold_retry_after: Vec<(MlProvider, MlSemanticSession, Instant)>,
+    last_reclaim_elapsed_ms: Option<f64>,
 }
 
 pub struct SemanticRuntimeState {
     inner: Mutex<SemanticRuntimeInner>,
     lifecycle_lock: Mutex<()>,
-    request_gate: tokio::sync::Mutex<()>,
+    request_gate: Arc<tokio::sync::Mutex<()>>,
+    memory_recovery: Mutex<crate::semantic_metrics::MemoryRecovery>,
+    memory_clock: Instant,
+    reclaiming: AtomicBool,
+    priority_waiting: AtomicUsize,
     next_request_id: AtomicU64,
     /// Foreground semantic requests currently queued for, or executing on, the
     /// worker. Read by background callers as the signal to stand down; see
@@ -382,6 +437,22 @@ pub struct SemanticRuntimeState {
     /// this to ask a long automatic model quantum to stop at its next request
     /// boundary without becoming a durable scheduler task itself.
     external_background_waiting: AtomicUsize,
+}
+
+struct PriorityRequestWaiter(Arc<SemanticRuntimeState>);
+
+impl Drop for PriorityRequestWaiter {
+    fn drop(&mut self) {
+        self.0.priority_waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ReclamationGuard(Arc<SemanticRuntimeState>);
+
+impl Drop for ReclamationGuard {
+    fn drop(&mut self) {
+        self.0.reclaiming.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Default for SemanticRuntimeState {
@@ -411,9 +482,14 @@ impl SemanticRuntimeState {
                 directml_disabled_for_session: false,
                 last_used: Instant::now(),
                 cold_retry_after: Vec::new(),
+                last_reclaim_elapsed_ms: None,
             }),
             lifecycle_lock: Mutex::new(()),
-            request_gate: tokio::sync::Mutex::new(()),
+            request_gate: Arc::new(tokio::sync::Mutex::new(())),
+            memory_recovery: Mutex::new(crate::semantic_metrics::MemoryRecovery::default()),
+            memory_clock: Instant::now(),
+            reclaiming: AtomicBool::new(false),
+            priority_waiting: AtomicUsize::new(0),
             next_request_id: AtomicU64::new(1),
             foreground_waiting: AtomicUsize::new(0),
             external_background_waiting: AtomicUsize::new(0),
@@ -460,6 +536,75 @@ impl SemanticRuntimeState {
 
     pub(crate) fn external_background_waiting(&self) -> bool {
         self.external_background_waiting.load(Ordering::SeqCst) > 0
+    }
+
+    fn memory_now_ms(&self) -> u64 {
+        self.memory_clock
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+
+    pub(crate) fn observe_memory(&self, memory: Option<crate::semantic_metrics::AvailableMemory>) {
+        self.memory_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(self.memory_now_ms(), memory);
+    }
+
+    fn defer_memory_recovery(&self) {
+        self.memory_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .defer(self.memory_now_ms());
+    }
+
+    pub(crate) fn private_memory_bytes(&self) -> Option<u64> {
+        let process = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process
+            .clone()?;
+        process.usage().map(|usage| usage.private_bytes)
+    }
+
+    pub(crate) fn resident_sessions(&self) -> Vec<MlSemanticSession> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident_sessions
+            .clone()
+    }
+
+    pub(crate) fn is_reclaiming(&self) -> bool {
+        self.reclaiming.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn background_model_wait_reason(
+        &self,
+        session: MlSemanticSession,
+    ) -> Option<&'static str> {
+        let recovering = self
+            .memory_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_active();
+        if self.reclaiming.load(Ordering::SeqCst) {
+            Some("semantic_worker_busy")
+        } else if recovering && !self.resident_sessions().contains(&session) {
+            Some("waiting_for_memory")
+        } else {
+            None
+        }
+    }
+
+    fn priority_waiter(self: &Arc<Self>, watch: &RequestWatch) -> Option<PriorityRequestWaiter> {
+        if watch.bulk_background() {
+            return None;
+        }
+        self.priority_waiting.fetch_add(1, Ordering::SeqCst);
+        Some(PriorityRequestWaiter(self.clone()))
     }
 
     pub async fn embed_text(
@@ -594,8 +739,10 @@ impl SemanticRuntimeState {
             request_id: self.next_request_id.fetch_add(1, Ordering::Relaxed),
         };
         let deadline = Instant::now() + UNLOAD_TIMEOUT;
+        let waiter = self.priority_waiter(&RequestWatch::new(deadline));
         let _request_guard =
             acquire_request_slot(&self.request_gate, deadline, request.request_id()).await?;
+        drop(waiter);
         // No provider negotiation and no DirectML fallback: unloading is
         // whatever the running worker already is, and a worker that cannot be
         // reached has nothing resident to free anyway.
@@ -636,12 +783,14 @@ impl SemanticRuntimeState {
         let mut watch = RequestWatch::new(started + timeout.warm);
         watch.check(self)?;
         background_policy::check_current()?;
+        let waiter = self.priority_waiter(&watch);
         let _request_guard = acquire_request_slot(
             &self.request_gate,
             started + timeout.warm,
             request.request_id(),
         )
         .await?;
+        drop(waiter);
         // Re-read game mode after waiting for the single request slot. A BGE
         // chunk can queue while another model is running, and suppression may
         // begin during that wait. Using the earlier value here could start a
@@ -813,7 +962,7 @@ impl SemanticRuntimeState {
                 self.check_cold_retry(provider, session, &watch)?;
                 self.check_initial_model_memory(
                     session,
-                    crate::semantic_metrics::available_memory_bytes(),
+                    crate::semantic_metrics::available_memory(),
                 )?;
             }
         }
@@ -887,7 +1036,7 @@ impl SemanticRuntimeState {
                 };
                 let response = self
                     .exchange_request(
-                        app,
+                        scheduler.as_ref().map(|scheduler| scheduler.inner()),
                         process.clone(),
                         prepare,
                         Arc::new(Vec::new()),
@@ -915,7 +1064,7 @@ impl SemanticRuntimeState {
         }
         let mut response = self
             .exchange_request(
-                app,
+                scheduler.as_ref().map(|scheduler| scheduler.inner()),
                 process,
                 request,
                 body,
@@ -932,7 +1081,7 @@ impl SemanticRuntimeState {
 
     async fn exchange_request(
         self: &Arc<Self>,
-        app: &AppHandle,
+        scheduler: Option<&Arc<BackgroundSchedulerState>>,
         process: Arc<SemanticMlChild>,
         mut request: MlRequest,
         body: Arc<Vec<u8>>,
@@ -950,7 +1099,6 @@ impl SemanticRuntimeState {
         let provider = process.provider;
         let request_model = request_model(&request);
         let request_session = request_session(&request);
-        let scheduler = app.try_state::<Arc<BackgroundSchedulerState>>();
         let remaining = watch.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TaskError::worker(
@@ -965,6 +1113,24 @@ impl SemanticRuntimeState {
         let started = Instant::now();
         let process_for_request = process.clone();
         let usage_before = process.usage();
+        let read_before = (phase == RequestPhase::Prepare)
+            .then(|| process.logical_read_bytes())
+            .flatten();
+        if phase == RequestPhase::Prepare {
+            let memory = crate::semantic_metrics::available_memory();
+            tracing::info!(request_id, session = ?request_session, provider = ?provider,
+                task = watch.lease.as_ref().map_or("unscheduled", |lease| lease.task.as_str()),
+                profile = ?watch.lease.as_ref().map(|lease| lease.profile),
+                available_physical_bytes = ?memory.map(|memory| memory.physical_bytes),
+                available_commit_bytes = ?memory.map(|memory| memory.commit_bytes),
+                resident_sessions = ?self.resident_sessions(),
+                "[ML:SEMANTIC] Cold model preparation started");
+        }
+        let mut memory_progress = background_policy::AdditionalMemoryBudget::default();
+        memory_progress.begin(usage_before.map(|usage| usage.private_bytes));
+        if let (Some(scheduler), Some(lease)) = (&scheduler, &watch.lease) {
+            scheduler.begin_operation_memory(lease, usage_before.map(|usage| usage.private_bytes));
+        }
         let mut in_flight = InFlightSemanticRequest {
             process: process.clone(),
             completed: false,
@@ -980,7 +1146,14 @@ impl SemanticRuntimeState {
                     break result.map_err(|e| TaskError::worker(MlErrorKind::WorkerStopped, format!("semantic request task failed: {e}")))?;
                 }
                 _ = probe.tick() => {
-                    if let Some(usage) = process.usage() { peak_private = peak_private.max(usage.peak_since(usage_before)); }
+                    if let Some(usage) = process.usage() {
+                        peak_private = peak_private.max(usage.peak_since(usage_before));
+                        memory_progress.observe(Some(usage.private_bytes));
+                        memory_progress.observe_peak(usage.peak_since(usage_before));
+                        if let (Some(scheduler), Some(lease)) = (&scheduler, &watch.lease) {
+                            scheduler.observe_operation_memory(lease, Some(usage.private_bytes));
+                        }
+                    }
                     if cancellation.is_none() {
                         let overrun = watch.lease.as_ref().is_some_and(|lease| lease.profile == ExecutionProfile::Background)
                             && started.elapsed() > phase.unit_budget() + Duration::from_millis(500);
@@ -1006,8 +1179,10 @@ impl SemanticRuntimeState {
                             if let Some(session) = request_session {
                                 self.defer_cold_retry(provider, session);
                             }
+                        } else if phase == RequestPhase::Reclaim {
+                            self.defer_memory_recovery();
                         }
-                        tracing::info!(request_id, phase = if phase == RequestPhase::Prepare { "cold_load" } else { "inference" }, "[ML:SEMANTIC] Cancel grace expired; worker stopped");
+                        tracing::info!(request_id, phase = phase.label(), "[ML:SEMANTIC] Cancel grace expired; worker stopped");
                         // Drain the exact request's reader before releasing the
                         // slot. Late cancellation never owns a later request.
                         let _ = (&mut task).await;
@@ -1019,6 +1194,8 @@ impl SemanticRuntimeState {
         in_flight.completed = true;
         if let Some(usage) = process.usage() {
             peak_private = peak_private.max(usage.peak_since(usage_before));
+            memory_progress.observe(Some(usage.private_bytes));
+            memory_progress.observe_peak(usage.peak_since(usage_before));
         }
         // Even a cancelled request may have loaded or evicted a session.
         // Publish the exact worker's response before returning cancellation.
@@ -1028,6 +1205,23 @@ impl SemanticRuntimeState {
             }
         } else {
             self.clear_residency(&process);
+        }
+        if phase == RequestPhase::Prepare {
+            let logical_read_bytes = process
+                .logical_read_bytes()
+                .zip(read_before)
+                .map(|(after, before)| after.saturating_sub(before));
+            tracing::info!(request_id, session = ?request_session, provider = ?provider,
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                logical_read_bytes = ?logical_read_bytes,
+                resident_sessions = ?self.resident_sessions(),
+                cancelled = cancellation.is_some(),
+                outcome = match &response {
+                    Ok(MlResponse::Error { .. }) => "worker_error",
+                    Ok(_) => "completed",
+                    Err(_) => "transport_error",
+                },
+                "[ML:SEMANTIC] Cold model preparation finished");
         }
         if let Some((_, error)) = cancellation {
             return Err(error);
@@ -1042,8 +1236,7 @@ impl SemanticRuntimeState {
                     elapsed_ms: (timings.request_total_ms - timings.model_load_ms).max(0.001),
                     cpu_ms: (timings.cpu_ms - timings.model_load_cpu_ms).max(0.0),
                     peak_private_bytes: peak_private,
-                    additional_peak_bytes: peak_private
-                        .saturating_sub(usage_before.map_or(0, |u| u.private_bytes)),
+                    additional_peak_bytes: memory_progress.peak_allocated_bytes(),
                     cpu_rate_percent: CPU_RATE_PERCENT,
                 };
                 let sample = if phase == RequestPhase::Prepare {
@@ -1113,6 +1306,17 @@ impl SemanticRuntimeState {
         session: MlSemanticSession,
         watch: &RequestWatch,
     ) -> Result<(), TaskError> {
+        if watch.bulk_background() {
+            self.observe_memory(crate::semantic_metrics::available_memory());
+            if self
+                .memory_recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_active()
+            {
+                return Err(TaskError::Paused("waiting_for_memory"));
+            }
+        }
         if watch.capture_power.is_some()
             || watch
                 .lease
@@ -1136,7 +1340,7 @@ impl SemanticRuntimeState {
     fn check_initial_model_memory(
         &self,
         session: MlSemanticSession,
-        available: Option<u64>,
+        available: Option<crate::semantic_metrics::AvailableMemory>,
     ) -> Result<(), TaskError> {
         // An existing worker can selectively free cold sessions before loading.
         // With no resident models, avoid even spawning a worker that lacks
@@ -1147,11 +1351,8 @@ impl SemanticRuntimeState {
             .unwrap_or_else(|e| e.into_inner())
             .resident_sessions
             .is_empty()
-            && !available.is_some_and(|bytes| {
-                crate::semantic_metrics::memory_admits(
-                    bytes,
-                    crate::semantic_models::estimated_cold_peak(session),
-                )
+            && !available.is_some_and(|memory| {
+                memory.admits(crate::semantic_models::estimated_cold_peak(session))
             })
         {
             return Err(TaskError::Paused("waiting_for_memory"));
@@ -1228,6 +1429,13 @@ impl SemanticRuntimeState {
             last_error: inner.last_error.clone(),
             last_elapsed_ms: inner.last_elapsed_ms,
             directml_disabled_for_session: inner.directml_disabled_for_session,
+            memory_recovery: self
+                .memory_recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_active(),
+            reclaiming: self.reclaiming.load(Ordering::SeqCst),
+            last_reclaim_elapsed_ms: inner.last_reclaim_elapsed_ms,
             backend: crate::semantic_query::backend_status(None),
             clip_backend: crate::clip_query::backend_status(None, None),
             classification_backend: crate::classification_runtime::backend_status(),
@@ -1594,8 +1802,11 @@ impl SemanticRuntimeState {
         }
     }
 
-    pub async fn reclaim_idle_model(self: &Arc<Self>, app: AppHandle, memory_pressure: bool) {
-        if self.foreground_waiting() || self.external_background_waiting() {
+    pub async fn reclaim_idle_model(self: &Arc<Self>, memory_pressure: bool) {
+        if self.foreground_waiting()
+            || self.external_background_waiting()
+            || self.priority_waiting.load(Ordering::SeqCst) > 0
+        {
             return;
         }
         let process = {
@@ -1615,31 +1826,56 @@ impl SemanticRuntimeState {
         // Reclamation never queues behind active inference. The worker drops
         // least-recently-used sessions against fresh RAM readings and reports
         // exactly what remains; ordinary idle periods keep common models.
-        let Ok(_guard) = self.request_gate.try_lock() else {
+        let Ok(request_guard) = self.request_gate.clone().try_lock_owned() else {
             return;
         };
-        let watch = RequestWatch::new(Instant::now() + CANCEL_GRACE);
-        let request = MlRequest::ReclaimSemantic {
-            request_id: self.next_request_id.fetch_add(1, Ordering::Relaxed),
-        };
-        let result = tokio::time::timeout(
-            CANCEL_GRACE,
-            self.exchange_request(
-                &app,
-                process.clone(),
-                request,
-                Arc::new(Vec::new()),
-                &watch,
-                None,
-                RequestPhase::Inference,
-            ),
-        )
-        .await;
-        if result.is_err() {
-            process.kill();
-            self.clear_cancelled_process(&process);
-            tracing::info!("[ML:SEMANTIC] Memory reclamation timed out; worker stopped");
+        if !self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &process))
+        {
+            return;
         }
+        if memory_pressure {
+            self.defer_memory_recovery();
+        }
+        self.reclaiming.store(true, Ordering::SeqCst);
+        let state = self.clone();
+        // Cleanup owns its request slot and reader, but never holds up the
+        // scheduler loop. Priority waiters revoke it with the usual 500 ms grace;
+        // ordinary ORT destruction has its own, longer deadline.
+        tokio::spawn(async move {
+            let _request_guard = request_guard;
+            let _reclamation = ReclamationGuard(state.clone());
+            let started = Instant::now();
+            let watch = RequestWatch::reclamation(started + UNLOAD_TIMEOUT);
+            let request = MlRequest::ReclaimSemantic {
+                request_id: state.next_request_id.fetch_add(1, Ordering::Relaxed),
+            };
+            let result = state
+                .exchange_request(
+                    None,
+                    process,
+                    request,
+                    Arc::new(Vec::new()),
+                    &watch,
+                    None,
+                    RequestPhase::Reclaim,
+                )
+                .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            state
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_reclaim_elapsed_ms = Some(elapsed_ms);
+            tracing::info!(elapsed_ms, memory_pressure, remaining_sessions = ?state.resident_sessions(),
+                outcome = if result.is_ok() { "completed" } else { "interrupted" },
+                "[ML:SEMANTIC] Model reclamation finished");
+        });
     }
 
     fn record_failure(&self, kind: &str, message: &str, elapsed_ms: f64) {
@@ -1752,20 +1988,10 @@ pub const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Serializes every background pass that drives the semantic worker.
 ///
-/// The worker executes one request at a time and the engine keeps exactly one
-/// model resident (`SemanticEngine::ensure_loaded`, in the separate
-/// `semantic-worker` crate, drops the current session before building the next
-/// one), so two background passes wanting different models do not run twice as
-/// fast — they take turns evicting each other. Each eviction costs a re-read of
-/// the model file, a full SHA-256 of it
-/// (`semantic_models.rs::verify_model_files`), and a fresh ONNX session; for
-/// the cross-encoder that file is 570 MB, about 1.2 s on a warm page cache
-/// against roughly 2.5 s of scoring in a foreground rerank chunk.
-///
-/// **This paragraph is where that cost is stated.** Chunk sizes, wait budgets,
-/// and the question of which passes may keep submitting all turn on it, and
-/// they point here rather than restating it — so an engine that one day caches
-/// two models invalidates one paragraph instead of seven.
+/// The worker executes one request at a time. Common sessions share a bounded
+/// cache, while the large cross-encoder remains exclusive. Model replacement
+/// rereads pinned files, verifies SHA-256 and builds an ONNX session; serialized
+/// requests and resident-task preference keep this cost out of ordinary turns.
 ///
 /// Every individual background model request therefore claims this before
 /// touching the worker: MiniLM capture indexing, CLIP image indexing, BGE

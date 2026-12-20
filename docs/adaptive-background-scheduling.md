@@ -31,8 +31,8 @@ switch has priority over either setting.
 | A | AC power, valid authorization, no protected game/fullscreen session or maintenance, at least 60 seconds without input |
 | B admission | Total CPU below 30% for 10 seconds; no core at 85% in two consecutive samples |
 | B retreat | Total CPU at least 50%, or a core at least 95% in two consecutive samples |
-| B memory | `available_bytes >= ceil(expected_additional_peak_bytes * 1.15) + ceil(0.8 * 2^30)` |
-| Recovery | 15-second pressure cooldown, then 10 new seconds of low CPU |
+| Automatic memory | Both available physical RAM and system commit headroom must cover `ceil(expected_additional_peak_bytes * 1.15) + ceil(0.8 * 2^30)`; A retains its own input and CPU rules |
+| Recovery | 15-second pressure cooldown, then 10 new seconds of stable memory; B also requires its low-CPU window |
 | Worker CPU | Windows Job Object hard cap of 5% of the machine during automatic requests |
 | Duty | Starts at 20%, increases by 10 points per stable minute, maximum 50%; a pause resets it |
 | Short-request CPU bursts | Additional rest accounts for measured CPU time, so resetting a request's job limit cannot accumulate excess CPU |
@@ -84,6 +84,14 @@ without overwriting its newer vector. Every fourth automatic
 turn reserves service for authorized archive debt. Completion timestamps change
 only when a task finishes its remaining work, not when it pauses or rotates.
 
+Among runnable automatic tasks that have not reached the ten-minute aging bound,
+the scheduler prefers the exact model branch already resident. Manual priority,
+aging and record-level cancellation still apply. Memory admission credits the
+operation's current private allocation against its remaining peak, including a
+new baseline after releasing an older model. Resource counters and this credit
+are sampled together; host preparation and semantic inference use their own
+processes. The budget-v3 runtime identity invalidates earlier qualifications.
+
 ## Cancellation and model ownership
 
 ML protocol **4** includes an out-of-band `cancel` control carrying the target
@@ -96,8 +104,28 @@ instance after a 500 ms cancellation grace. Intentional cancellation requeues
 unfinished records without model-failure backoff or consuming item attempts.
 The request gate encloses both budget restoration and cancellation cleanup;
 foreground and immediate-classification successors receive the normal budget.
-An idle model can remain resident for five minutes and is reclaimed under memory
-pressure. ANN workers have the same retention boundary for paused in-memory work.
+Common semantic sessions remain warm within the bounded cache. The exclusive
+large reranker expires after five minutes without reuse. A cold admission first
+checks whether all allowed replacements could meet both memory reserves; an
+impossible request preserves the useful sessions. Real available memory is
+checked after each release, so an allocator retaining freed pages cannot cause
+further pointless evictions. Smart Cluster records without rerank candidates
+can still finish while their large model waits.
+
+Idle reclamation takes an available request slot and runs independently of the
+scheduler loop. It has a ten-second cleanup deadline, while foreground and
+immediate-classification waiters retain the 500 ms cancellation grace. After
+memory retreat or terminating a stuck cleanup, automatic cold loading waits
+for a 15-second cooldown and ten fresh seconds above the reserve plus 256 MiB.
+The requested model must also meet its cold peak at admission. This state
+survives worker replacement; user requests retain their priority and hard
+memory checks. Reconciliation uses fresh system memory even while the resource
+sampler is parked. ANN workers retain their paused-builder retention boundary.
+
+Cold preparation logs its model branch, task/profile, memory headroom, elapsed
+time, logical read delta and actual resident sessions. Reclamation logs its
+duration and outcome. These transition events add no per-sample disk logging or
+new persistent resource tables.
 
 ## ANN recovery
 

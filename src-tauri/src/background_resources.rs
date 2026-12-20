@@ -36,7 +36,7 @@ impl ResourceSampler {
             logical_cores: self.system.cpus().len(),
             physical_memory_bytes: self.system.total_memory(),
             runtime: format!(
-                "{}:{}:{}:ml{}:ort1.24.2:budget-v2:spin0:{}:{}:{}",
+                "{}:{}:{}:ml{}:ort1.24.2:budget-v3-memory:spin0:{}:{}:{}",
                 std::env::consts::OS,
                 std::env::consts::ARCH,
                 sysinfo::System::os_version().unwrap_or_default(),
@@ -54,7 +54,7 @@ impl ResourceSampler {
 
     pub fn sample(&mut self, at_ms: u64) -> ResourceSample {
         self.system.refresh_cpu();
-        self.system.refresh_memory();
+        let memory = crate::semantic_metrics::available_memory();
         ResourceSample {
             at_ms,
             total_cpu_percent: (!self.system.cpus().is_empty())
@@ -65,8 +65,8 @@ impl ResourceSampler {
                 .iter()
                 .map(|c| c.cpu_usage())
                 .max_by(f32::total_cmp),
-            available_memory_bytes: (self.system.total_memory() > 0)
-                .then(|| self.system.available_memory()),
+            available_memory_bytes: memory.map(|memory| memory.physical_bytes),
+            available_commit_bytes: memory.map(|memory| memory.commit_bytes),
             disk_latency_ms: self.disk.as_mut().and_then(DiskCounter::sample),
         }
     }
