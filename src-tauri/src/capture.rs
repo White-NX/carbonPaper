@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::Manager;
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -60,7 +61,7 @@ pub struct CaptureConfig {
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
-            interval_secs: 10,
+            interval_secs: 30,
             polling_rate_ms: 500,
             max_side: 1600,
             jpeg_quality: 65,
@@ -123,6 +124,64 @@ pub struct WgcCaptureSession {
 unsafe impl Send for WgcCaptureSession {}
 
 impl WgcCaptureSession {
+    /// The single-buffer pool stalls while its first frame is held. Copy it
+    /// before releasing it: a window that changed just once may never send a
+    /// successor. An updated frame can reuse this same staging texture.
+    fn stage_frame(
+        &self,
+        frame: Direct3D11CaptureFrame,
+        staging: Option<ID3D11Texture2D>,
+    ) -> Result<(ID3D11Texture2D, Instant), String> {
+        let observed_at = crate::usage::frame_observed_at(&frame);
+        let size = frame.ContentSize().map_err(|e| e.to_string())?;
+        let surface = frame.Surface().map_err(|e| e.to_string())?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| e.to_string())?;
+        // SAFETY: The session guard serializes the immediate context. Both
+        // copies use the same device, fixed pool format and validated size.
+        unsafe {
+            let source: ID3D11Texture2D = access.GetInterface().map_err(|e| e.to_string())?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            source.GetDesc(&mut desc);
+            if size != self.current_size
+                || size.Width as u32 != desc.Width
+                || size.Height as u32 != desc.Height
+            {
+                return Err("WGC window size changed during capture".into());
+            }
+            let texture = match staging {
+                Some(texture) => texture,
+                None => {
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.BindFlags = 0;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    desc.MiscFlags = 0;
+                    let mut texture = None;
+                    self.d3d_device
+                        .CreateTexture2D(&desc, None, Some(&mut texture))
+                        .map_err(|e| e.to_string())?;
+                    texture.ok_or("Missing WGC staging texture")?
+                }
+            };
+            self.d3d_context.CopyResource(&texture, &source);
+            Ok((texture, observed_at))
+        }
+    }
+
+    fn stage_latest_frame(
+        &self,
+        frame: Direct3D11CaptureFrame,
+    ) -> Result<(ID3D11Texture2D, Instant), String> {
+        let (texture, observed_at) = self.stage_frame(frame, None)?;
+        // On a changing window a pending update arrives as soon as the pool
+        // is free. Bound the wait and read back/encode just one image.
+        if observed_at.elapsed() >= Duration::from_millis(500) {
+            if let Ok(newer) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                return self.stage_frame(newer, Some(texture));
+            }
+        }
+        Ok((texture, observed_at))
+    }
+
     fn teardown(&mut self) {
         if let Some(token) = self.frame_arrived_token.take() {
             if let Err(e) = self.frame_pool.RemoveFrameArrived(token) {
@@ -1028,7 +1087,7 @@ pub(crate) fn encode_rgb_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, 
 
 fn capture_foreground_window(
     hwnd_raw: isize,
-    _rect: &RECT, // Not used strictly because WGC directly captures window
+    focus_changed: bool,
     max_side: u32,
     jpeg_quality: u8,
     wgc_state: &Mutex<Option<WgcCaptureSession>>,
@@ -1041,7 +1100,9 @@ fn capture_foreground_window(
 
         let need_create = match session_guard.as_ref() {
             Some(s) => {
-                if s.hwnd != hwnd_raw {
+                // A document switch may reuse the root HWND. Never reuse a
+                // frame or cached image from the previous document.
+                if focus_changed || s.hwnd != hwnd_raw {
                     true
                 } else if let Ok(size) = s.item.Size() {
                     size.Width != s.current_size.Width || size.Height != s.current_size.Height
@@ -1260,93 +1321,17 @@ fn capture_foreground_window(
             }
         };
 
-        let content_size = match frame.ContentSize() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("Failed to get frame ContentSize: {:?}", e);
+        // 5. Resolve any pending update before reading pixels to the CPU.
+        let (staging_texture, observed_at) = match session.stage_latest_frame(frame) {
+            Ok(staged) => staged,
+            Err(error) => {
+                tracing::warn!("WGC: failed to stage frame: {error}");
                 *session_guard = None;
                 return None;
             }
         };
-
-        let width = content_size.Width as u32;
-        let height = content_size.Height as u32;
-
-        if width == 0 || height == 0 {
-            tracing::warn!("WGC frame has 0x0 resolution");
-            *session_guard = None;
-            return None;
-        }
-
-        let surface = match frame.Surface() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("Failed to get frame Surface: {:?}", e);
-                *session_guard = None;
-                return None;
-            }
-        };
-
-        let dxgi_interface: IDirect3DDxgiInterfaceAccess = match surface.cast() {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to cast surface to IDirect3DDxgiInterfaceAccess: {:?}",
-                    e
-                );
-                *session_guard = None;
-                return None;
-            }
-        };
-
-        let source_texture: ID3D11Texture2D = match dxgi_interface.GetInterface() {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!("Failed to get ID3D11Texture2D: {:?}", e);
-                *session_guard = None;
-                return None;
-            }
-        };
-
-        // 5. Create staging texture to read pixels to CPU
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        source_texture.GetDesc(&mut desc);
-
-        // The canonical pattern to handle window resizing:
-        // Verification that ContentSize matches our locally allocated texture bounds.
-        // If the window grew or shrunk, ContentSize differs from the Surface (desc) dimension.
-        if width != desc.Width || height != desc.Height {
-            tracing::info!(
-                "WGC: Window content size changed ({}x{} -> {}x{}), invalidating session to force recreation.",
-                desc.Width,
-                desc.Height,
-                width,
-                height
-            );
-            *session_guard = None;
-            return None;
-        }
-
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        desc.MiscFlags = 0;
-
-        let mut staging_texture: Option<ID3D11Texture2D> = None;
-        if let Err(e) = session
-            .d3d_device
-            .CreateTexture2D(&desc, None, Some(&mut staging_texture))
-        {
-            tracing::warn!("Failed to create staging texture: {:?}", e);
-            *session_guard = None;
-            return None;
-        }
-        let staging_texture = staging_texture.unwrap();
-
-        // Copy resource from GPU to staging
-        session
-            .d3d_context
-            .CopyResource(&staging_texture, &source_texture);
+        let width = session.current_size.Width as u32;
+        let height = session.current_size.Height as u32;
 
         // 6. Map and extract pixels
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1424,7 +1409,7 @@ fn capture_foreground_window(
             width: final_w,
             height: final_h,
             rgb_image: Arc::new(rgb_image),
-            observed_at: crate::usage::frame_observed_at(&frame),
+            observed_at,
         };
 
         session.last_image = Some(captured.clone());
@@ -1439,6 +1424,9 @@ pub(crate) use process_icon::extract_process_icon_base64;
 
 // ==================== Main Capture Loop ====================
 
+mod schedule;
+use schedule::CaptureSchedule;
+
 /// Main loop that periodically captures screenshots of the active window,
 /// deduplicates via dHash, and dispatches raw RGB frames to the Rust ML worker.
 pub async fn run_capture_loop(
@@ -1450,11 +1438,6 @@ pub async fn run_capture_loop(
     tracing::info!("Rust capture loop started");
 
     let mut last_window_fingerprint: Option<ActiveWindowFingerprint> = None;
-    // Use checked_sub to avoid panic when system uptime < 999s (Instant can't go before boot)
-    let mut last_capture_time = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_secs(999))
-        .unwrap_or(std::time::Instant::now());
-    let mut force_first_capture = true;
     let mut history_hashes: Vec<DHash> = Vec::new();
     let mut icon_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut current_process_identity: Option<ProcessIdentity> = None;
@@ -1485,6 +1468,7 @@ pub async fn run_capture_loop(
     };
 
     let polling_duration = tokio::time::Duration::from_millis(polling_rate_ms);
+    let mut schedule = CaptureSchedule::new(Duration::from_secs(interval_secs));
 
     loop {
         tokio::time::sleep(polling_duration).await;
@@ -1497,8 +1481,10 @@ pub async fn run_capture_loop(
 
         let power_saving = crate::power::is_saving_power(&app);
         if !capture_state.accepts_frames(true, power_saving) {
+            // A frame produced while suspended must not become the fallback
+            // when the same window is eligible again.
+            capture_state.clear_wgc_session("capture_suspended");
             if power_saving {
-                capture_state.clear_wgc_session("power_saving");
                 // The policy monitor normally stops this loop. If maintenance
                 // owns control, stay suspended without hot polling or WGC.
                 tokio::time::sleep(crate::power::POLL_INTERVAL).await;
@@ -1526,20 +1512,15 @@ pub async fn run_capture_loop(
             Some(info) => info,
             None => continue,
         };
-        let base_window_fingerprint = ActiveWindowFingerprint::new(&window_info, None);
 
-        // Recording the resident panel would replace its preview with itself.
-        if crate::tray_panel::is_panel_window(&app, window_info.hwnd_raw) {
-            last_window_fingerprint = Some(base_window_fingerprint);
-            continue;
-        }
-
-        // Exclusion check
-        if capture_state
-            .with_capture_filters(&data_dir, |settings| !is_excluded(&window_info, settings))
-            != Some(true)
+        // A title exclusion can begin and end on the same HWND. Require a
+        // fresh, stabilized session when the window becomes eligible again.
+        if crate::tray_panel::is_panel_window(&app, window_info.hwnd_raw)
+            || capture_state
+                .with_capture_filters(&data_dir, |settings| !is_excluded(&window_info, settings))
+                != Some(true)
         {
-            last_window_fingerprint = Some(base_window_fingerprint);
+            last_window_fingerprint = None;
             continue;
         }
 
@@ -1570,29 +1551,15 @@ pub async fn run_capture_loop(
             continue;
         }
 
-        let mut should_capture = false;
-        let mut scan_reason = "";
-
-        // Focus change detection
-        if last_window_fingerprint.as_ref() != Some(&current_window_fingerprint) {
-            should_capture = true;
-            scan_reason = "focus_change";
-        }
-        // Interval trigger
-        else if force_first_capture || last_capture_time.elapsed().as_secs() >= interval_secs {
-            should_capture = true;
-            scan_reason = "interval";
-        }
-
-        if !should_capture {
-            last_window_fingerprint = Some(current_window_fingerprint);
+        let focus_changed = last_window_fingerprint.as_ref() != Some(&current_window_fingerprint);
+        if !schedule.due(Instant::now(), focus_changed) {
+            // Leave the last fingerprint intact. A deferred switch must still
+            // stabilize and pass the filters for the window active at that poll.
             continue;
         }
 
-        force_first_capture = false;
-
         // Focus change: wait for window to stabilize
-        if scan_reason == "focus_change" {
+        if focus_changed {
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
             // Re-check that we haven't been stopped/paused during the wait
@@ -1617,7 +1584,7 @@ pub async fn run_capture_loop(
                 .with_capture_filters(&data_dir, |settings| !is_excluded(&stabilized, settings))
                 != Some(true)
             {
-                last_window_fingerprint = Some(current_window_fingerprint);
+                last_window_fingerprint = None;
                 continue;
             }
             window_info = stabilized;
@@ -1648,10 +1615,12 @@ pub async fn run_capture_loop(
         if !capture_state.accepts_frames(true, crate::power::is_saving_power(&app)) {
             continue;
         }
-        // Capture screenshot
+        // Time the scan itself so resizing, encoding and storage latency do
+        // not accumulate on top of the requested interval.
+        let scan_at = Instant::now();
         let captured = match capture_foreground_window(
             window_info.hwnd_raw,
-            &window_info.rect,
+            focus_changed,
             max_side,
             jpeg_quality,
             &capture_state.wgc_state,
@@ -1663,6 +1632,8 @@ pub async fn run_capture_loop(
             }
         };
 
+        schedule.record_scan(scan_at, focus_changed);
+
         // dHash dedup
         if let Some(usage) = app.try_state::<Arc<crate::usage::UsageRuntime>>() {
             usage.observe_normal(
@@ -1673,11 +1644,10 @@ pub async fn run_capture_loop(
             );
         }
         let current_hash = compute_dhash(&captured.rgb_image, 16);
-        let preserve_office_context = scan_reason == "focus_change"
-            && current_window_fingerprint.office_document_hwnd.is_some();
+        let preserve_office_context =
+            focus_changed && current_window_fingerprint.office_document_hwnd.is_some();
         if !preserve_office_context && is_redundant(&current_hash, &history_hashes, dhash_threshold)
         {
-            last_capture_time = std::time::Instant::now();
             last_window_fingerprint = Some(current_window_fingerprint);
             continue;
         }
@@ -1712,7 +1682,7 @@ pub async fn run_capture_loop(
                 Ok(()) => {
                     // Extension confirmed it received the capture request;
                     // skip normal capture for this frame.
-                    last_capture_time = std::time::Instant::now();
+                    schedule.record_capture();
                     last_window_fingerprint = Some(current_window_fingerprint);
                     continue;
                 }
@@ -1765,7 +1735,11 @@ pub async fn run_capture_loop(
         tracing::info!(
             "[{}] Captured ({}): {} bytes, {}x{} - {} ({})",
             ts_str,
-            scan_reason,
+            if focus_changed {
+                "focus_change"
+            } else {
+                "interval"
+            },
             captured.jpeg_bytes.len(),
             captured.width,
             captured.height,
@@ -1795,14 +1769,14 @@ pub async fn run_capture_loop(
             !usage_window_excluded(&window_info, settings, &process_name)
         }) != Some(true)
         {
+            last_window_fingerprint = None;
             continue;
         }
+        last_window_fingerprint = Some(current_window_fingerprint);
         let Some(ocr_slot) = capture_state.try_reserve_ocr_slot() else {
             tracing::debug!(
                 "OCR slot was claimed while capture was being prepared; dropping frame"
             );
-            last_capture_time = std::time::Instant::now();
-            last_window_fingerprint = Some(current_window_fingerprint);
             continue;
         };
 
@@ -1832,27 +1806,22 @@ pub async fn run_capture_loop(
                 Ok(resp) => {
                     if resp.status == "duplicate" {
                         tracing::debug!("Duplicate screenshot, skipping OCR");
-                        last_capture_time = std::time::Instant::now();
-                        last_window_fingerprint = Some(current_window_fingerprint);
                         continue;
                     }
                     match resp.screenshot_id {
                         Some(id) => id,
                         None => {
                             tracing::error!("save_screenshot_temp_bytes returned no ID");
-                            last_capture_time = std::time::Instant::now();
-                            last_window_fingerprint = Some(current_window_fingerprint);
                             continue;
                         }
                     }
                 }
                 Err(e) => {
                     tracing::error!("save_screenshot_temp_bytes failed: {}", e);
-                    last_capture_time = std::time::Instant::now();
-                    last_window_fingerprint = Some(current_window_fingerprint);
                     continue;
                 }
             };
+        schedule.record_capture();
         crate::tray_panel::records_changed(&app);
         if let Some(context) = office_context {
             office_runtime.associate_screenshot(
@@ -1893,9 +1862,6 @@ pub async fn run_capture_loop(
             )
             .await;
         });
-
-        last_capture_time = std::time::Instant::now();
-        last_window_fingerprint = Some(current_window_fingerprint);
     }
 
     capture_state.clear_wgc_session("capture_loop_ended");
