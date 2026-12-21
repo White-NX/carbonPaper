@@ -1,11 +1,209 @@
 use super::*;
 
 #[test]
+fn delta_input_seeks_the_change_cursor_and_skips_tombstones_and_newer_writes() {
+    let (_temp, storage) = test_storage();
+    for key in ["a", "b", "c"] {
+        commit_vector(
+            &storage,
+            job(DerivedIndexKind::ClipImage, key),
+            ann_vector(0),
+        )
+        .unwrap();
+    }
+    let mut base = ann_manifest(current_epoch(&storage));
+    base.row_count = 30;
+    base.dimensions = 512;
+    storage.record_derived_ann_generation(&base).unwrap();
+    storage
+        .delete_derived_index_subject(DerivedIndexKind::ClipImage, "b")
+        .unwrap();
+    for key in ["new-z", "new-a"] {
+        commit_vector(
+            &storage,
+            job(DerivedIndexKind::ClipImage, key),
+            ann_vector(1),
+        )
+        .unwrap();
+    }
+    let (delta, epoch, rows, bytes) = storage.plan_ann_delta(&base).unwrap().unwrap();
+    assert_eq!((rows, bytes), (2, 10));
+    let mut checkpoint = ann_checkpoint(&storage, 88);
+    checkpoint.input = crate::storage::AnnInput::Delta(delta);
+    checkpoint.covered_epoch = epoch;
+    storage.begin_ann_build(&mut checkpoint).unwrap();
+    let first = storage.stream_ann_page(&mut checkpoint, 1).unwrap();
+    assert_eq!(first[0].subject_key, "new-z");
+    storage.save_ann_build_checkpoint(&checkpoint).unwrap();
+    commit_vector(
+        &storage,
+        job(DerivedIndexKind::ClipImage, "later"),
+        ann_vector(2),
+    )
+    .unwrap();
+    let mut restored = storage.ann_build_checkpoint().unwrap().unwrap();
+    let second = storage.stream_ann_page(&mut restored, 64).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].subject_key, "new-a");
+    assert_eq!(second[0].vector_f32[4..8], 1.0f32.to_le_bytes());
+    let keys = storage.ann_delta_keys(base.covered_epoch, epoch).unwrap();
+    assert!(keys.contains("b") && !keys.contains("later"));
+    let mut published = ann_manifest(epoch);
+    published.generation = 88;
+    storage
+        .publish_ann_generation(&published, Some(base.generation))
+        .unwrap();
+    assert_eq!(
+        storage
+            .ann_manifests(DerivedIndexKind::ClipImage)
+            .unwrap()
+            .unwrap()
+            .base
+            .generation,
+        base.generation
+    );
+    let head = storage
+        .get_derived_ann_generation(DerivedIndexKind::ClipImage)
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.generation, published.generation);
+    // Readers using only the base still see all changes, including deletions.
+    assert_eq!(
+        storage
+            .derived_ann_tail_count(DerivedIndexKind::ClipImage, base.covered_epoch)
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        storage
+            .derived_ann_tail_count(DerivedIndexKind::ClipImage, head.covered_epoch)
+            .unwrap(),
+        1
+    );
+    let mut replacement = ann_manifest(current_epoch(&storage));
+    replacement.generation = 99;
+    storage.record_derived_ann_generation(&replacement).unwrap();
+    assert!(storage
+        .publish_ann_generation(&published, Some(base.generation))
+        .is_err());
+    assert_eq!(
+        storage
+            .get_derived_ann_generation(DerivedIndexKind::ClipImage)
+            .unwrap()
+            .unwrap()
+            .generation,
+        99
+    );
+    assert!(storage.ann_delta_keys(0, epoch).unwrap().is_empty());
+}
+
+#[test]
+fn delta_query_seeks_the_change_cursor_without_scanning_or_sorting() {
+    let (_temp, storage) = test_storage();
+    let guard = storage.db.lock().unwrap();
+    let conn = guard.as_ref().unwrap();
+    let sql = crate::storage::ann_build::delta_page_sql();
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(params!["clip_image", 1, "", 42, 64], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan[0].contains("COVERING INDEX idx_derived_ann_changes_epoch")
+            && plan[0].contains("(change_epoch,subject_key)>"),
+        "{plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.contains("TEMP B-TREE") || step.starts_with("SCAN ")),
+        "{plan:?}"
+    );
+    // The full stream has the reverse join direction. Check the epoch
+    // fence by key so it cannot rescan the entire change log per vector.
+    let sql = crate::storage::ann_build::input_page_sql(true);
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(params!["clip_image", "a", 64, "z", 42], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.starts_with("SEARCH c ") && step.contains("subject_key=?")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn streamed_snapshot_ignores_insertions_inside_its_key_range_and_detects_a_lost_row() {
+    let (_temp, storage) = test_storage();
+    for key in ["a", "m", "z"] {
+        commit_vector(
+            &storage,
+            job(DerivedIndexKind::ClipImage, key),
+            ann_vector(0),
+        )
+        .unwrap();
+    }
+    let mut checkpoint = ann_checkpoint(&storage, 77);
+    checkpoint.input = crate::storage::AnnInput::Snapshot;
+    storage.begin_ann_build(&mut checkpoint).unwrap();
+    assert_eq!(
+        storage.stream_ann_page(&mut checkpoint, 1).unwrap()[0].subject_key,
+        "a"
+    );
+    storage.save_ann_build_checkpoint(&checkpoint).unwrap();
+    commit_vector(
+        &storage,
+        job(DerivedIndexKind::ClipImage, "b"),
+        ann_vector(1),
+    )
+    .unwrap();
+    let mut resumed = storage.ann_build_checkpoint().unwrap().unwrap();
+    let page = storage.stream_ann_page(&mut resumed, 64).unwrap();
+    assert_eq!(
+        page.iter()
+            .map(|r| r.subject_key.as_str())
+            .collect::<Vec<_>>(),
+        ["m", "z"]
+    );
+    let mut changed = job(DerivedIndexKind::ClipImage, "m");
+    changed.source_fingerprint = "updated".into();
+    commit_vector(&storage, changed, ann_vector(2)).unwrap();
+    let page = storage.stream_ann_page(&mut checkpoint, 64).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].subject_key, "z");
+    checkpoint.dataset_id = "another-dataset".into();
+    assert!(storage
+        .stream_ann_page(&mut checkpoint, 1)
+        .unwrap_err()
+        .is_pause());
+    checkpoint.dataset_id = storage.processing_dataset_id().unwrap();
+    storage.bump_db_generation();
+    assert!(storage
+        .stream_ann_page(&mut checkpoint, 1)
+        .unwrap_err()
+        .is_pause());
+}
+
+#[test]
 fn frozen_input_cursor_bounds_keep_the_job_join_on_a_covering_point_lookup() {
     let (_temp, storage) = test_storage();
     let guard = storage.db.lock().unwrap();
     let conn = guard.as_ref().unwrap();
-    let sql = crate::storage::ann_build::frozen_input_page_sql();
+    let sql = crate::storage::ann_build::input_page_sql(false);
     let plan = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .unwrap()

@@ -15,6 +15,24 @@ use std::time::Instant;
 
 type DerivedAnnSnapshot = (u64, u64, u64, u32, String, String, u32);
 
+// Keep the original manifest and its change log usable by older readers.
+// A replacement of that base (even by an older binary) makes its secondary
+// slot unreachable. Both slots participate in normal sidecar retention.
+fn delta_slot(base_generation: u64) -> String {
+    format!("clip_image:delta:{base_generation}")
+}
+
+pub(crate) struct AnnManifests {
+    pub base: DerivedAnnGeneration,
+    pub delta: Option<DerivedAnnGeneration>,
+}
+
+impl AnnManifests {
+    pub(crate) fn current(&self) -> &DerivedAnnGeneration {
+        self.delta.as_ref().unwrap_or(&self.base)
+    }
+}
+
 pub(super) const ANN_TAIL_UPDATES_SQL: &str = r#"
     SELECT c.subject_key,
            CASE WHEN j.status = 'completed'
@@ -164,9 +182,36 @@ impl StorageState {
         &self,
         index_kind: DerivedIndexKind,
     ) -> Result<Option<DerivedAnnGeneration>, String> {
+        Ok(self
+            .ann_manifests(index_kind)?
+            .map(|pair| pair.delta.unwrap_or(pair.base)))
+    }
+
+    /// Fetch both references under one publication boundary. A caller must
+    /// never combine one generation's delta with a newly published base.
+    pub(crate) fn ann_manifests(
+        &self,
+        index_kind: DerivedIndexKind,
+    ) -> Result<Option<AnnManifests>, String> {
         let guard = self.get_connection_named("get_derived_ann_generation")?;
         let conn = guard.as_ref().ok_or("Database not initialized")?;
-        conn.query_row(
+        let Some(base) = Self::read_ann_slot(conn, index_kind, index_kind.as_str())? else {
+            return Ok(None);
+        };
+        let delta = if index_kind == DerivedIndexKind::ClipImage {
+            Self::read_ann_slot(conn, index_kind, &delta_slot(base.generation))?
+        } else {
+            None
+        };
+        Ok(Some(AnnManifests { base, delta }))
+    }
+
+    fn read_ann_slot(
+        conn: &rusqlite::Connection,
+        index_kind: DerivedIndexKind,
+        slot: &str,
+    ) -> Result<Option<DerivedAnnGeneration>, String> {
+        conn.prepare_cached(
             r#"
             SELECT generation, covered_epoch, flat_file_name, flat_checksum_sha256,
                    ann_file_name, ann_checksum_sha256, row_count, dimensions,
@@ -177,33 +222,33 @@ impl StorageState {
             FROM derived_ann_generations
             WHERE index_kind = ?1 AND status = 'ready'
             "#,
-            [index_kind.as_str()],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, i64>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, String>(13)?,
-                    row.get::<_, String>(14)?,
-                    row.get::<_, String>(15)?,
-                    row.get::<_, String>(16)?,
-                    row.get::<_, i64>(17)?,
-                    row.get::<_, i64>(18)?,
-                    row.get::<_, i64>(19)?,
-                    row.get::<_, String>(20)?,
-                ))
-            },
         )
+        .map_err(|error| error.to_string())?
+        .query_row([slot], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, i64>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, String>(15)?,
+                row.get::<_, String>(16)?,
+                row.get::<_, i64>(17)?,
+                row.get::<_, i64>(18)?,
+                row.get::<_, i64>(19)?,
+                row.get::<_, String>(20)?,
+            ))
+        })
         .optional()
         .map_err(|error| format!("Failed to read ANN generation: {error}"))?
         .map(|raw| decode_ann_generation(index_kind, raw))
@@ -452,6 +497,14 @@ impl StorageState {
         &self,
         generation: &DerivedAnnGeneration,
     ) -> Result<(), String> {
+        self.publish_ann_generation(generation, None)
+    }
+
+    pub(crate) fn publish_ann_generation(
+        &self,
+        generation: &DerivedAnnGeneration,
+        base_generation: Option<u64>,
+    ) -> Result<(), String> {
         let mut guard = self.get_connection_named("record_derived_ann_generation")?;
         let conn = guard.as_mut().ok_or("Database not initialized")?;
         let tx = conn
@@ -472,6 +525,32 @@ impl StorageState {
         let generation_id = sqlite_i64(generation.generation, "ANN generation")?;
         let covered_epoch = sqlite_i64(generation.covered_epoch, "ANN covered epoch")?;
         let row_count = sqlite_i64(generation.row_count, "ANN row count")?;
+        let slot = if let Some(expected) = base_generation {
+            let base = Self::read_ann_slot(&tx, DerivedIndexKind::ClipImage, "clip_image")?
+                .ok_or("ANN base disappeared before publication")?;
+            if generation.index_kind != DerivedIndexKind::ClipImage
+                || base.generation != expected
+                || base.covered_epoch >= generation.covered_epoch
+                || base.generation == generation.generation
+            {
+                return Err("ANN base changed before publication".into());
+            }
+            let slot = delta_slot(expected);
+            if Self::read_ann_slot(&tx, generation.index_kind, &slot)?
+                .is_some_and(|prior| prior.covered_epoch > generation.covered_epoch)
+            {
+                return Err("ANN change epoch regressed before publication".into());
+            }
+            slot
+        } else {
+            generation.index_kind.as_str().to_owned()
+        };
+        if generation.index_kind == DerivedIndexKind::ClipImage {
+            tx.execute(
+                "DELETE FROM derived_ann_generations WHERE index_kind GLOB 'clip_image:delta:*' AND index_kind<>?1",
+                [&slot],
+            ).map_err(|error| error.to_string())?;
+        }
         tx.execute(
             r#"
             INSERT INTO derived_ann_generations (
@@ -510,7 +589,7 @@ impl StorageState {
                 created_at = CURRENT_TIMESTAMP
             "#,
             params![
-                generation.index_kind.as_str(),
+                slot,
                 generation_id,
                 covered_epoch,
                 generation.flat_file_name,
@@ -534,14 +613,15 @@ impl StorageState {
             ],
         )
         .map_err(|error| format!("Failed to record ANN generation: {error}"))?;
-        tx.execute(
-            r#"
-            DELETE FROM derived_ann_changes
-            WHERE index_kind = ?1 AND change_epoch <= ?2
-            "#,
-            params![generation.index_kind.as_str(), covered_epoch],
-        )
-        .map_err(|error| format!("Failed to prune covered ANN changes: {error}"))?;
+        // The small graph contains only live rows. Changes since the base
+        // also identify deletions and superseded keys in that older graph.
+        if base_generation.is_none() {
+            tx.execute(
+                "DELETE FROM derived_ann_changes WHERE index_kind = ?1 AND change_epoch <= ?2",
+                params![generation.index_kind.as_str(), covered_epoch],
+            )
+            .map_err(|error| format!("Failed to prune covered ANN changes: {error}"))?;
+        }
         tx.execute(
             "DELETE FROM derived_ann_build_state WHERE index_kind = ?1",
             [generation.index_kind.as_str()],
@@ -744,7 +824,11 @@ impl StorageState {
         index_kind: DerivedIndexKind,
     ) -> Result<DerivedAnnSnapshot, String> {
         self.with_vector_scan_connection("derived_index_snapshot_for_ann", |conn| {
-            let snapshot = derived_index_snapshot_metadata_from_conn(conn, index_kind)?;
+            // Header shape and epoch must describe the same WAL snapshot.
+            // Release the transaction before reading any vector payloads.
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let snapshot = derived_index_snapshot_metadata_from_conn(&tx, index_kind)?;
+            drop(tx);
             let contract = snapshot
                 .model_contract
                 .ok_or_else(|| "Cannot build ANN from an empty derived index".to_string())?;

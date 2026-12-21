@@ -133,12 +133,29 @@ new persistent resource tables.
 Construction has no capture-pause or global-maintenance window. An existing
 queryable generation stays available until the final publication boundary.
 
-`ann_build_checkpoints` persists the dataset, model/format contract, original
-data epoch, fixed keyset upper bound, scan cursor, flat-file cursor, and the two
-latest complete graph checkpoints. `ann_build_inputs` freezes paged raw vectors
-inside the existing encrypted database. Each input page and its cursor commit
-in one short transaction. Concurrent writes stay in `derived_ann_changes` and
-overlay the eventual generation, including deletions.
+Automatic maintenance keeps the existing immutable base and builds at most
+one secondary graph over all changes since that base. This path is limited to
+one third of the base row count and 20,000 changed subjects, including
+deletions. A larger range, an empty replacement graph, initial construction,
+manual rebuilds and recovery from damaged generations use a full build.
+The secondary manifest is keyed by the base generation. Its publication keeps
+the base and change log intact. A full publication retires the secondary
+manifest and prunes the changes it covers.
+
+Queries suppress replaced and deleted base keys before merging both graphs.
+The two graphs share the existing candidate decryption budget. The exact
+tail covers writes after the newest graph, including changes made during
+construction. Exact scans apply the same visibility rules. Readers pinned
+before publication retain their own graph and tail snapshots.
+
+`ann_build_checkpoints` persists the dataset, model and format contract, input
+mode, original data epoch, scan and file cursors, and complete graph checkpoints.
+The builder reads a bounded page at a time through an independent connection,
+writes directly to the encrypted flat file and syncs before committing its
+cursor. New subjects stay in the exact tail. If an unread subject changes and
+the planned input shrinks, construction restarts using the durable SQLite
+freeze path. That path also resumes older builds whose pages and cursors
+were committed together in `ann_build_inputs` and `ann_build_checkpoints`.
 
 The isolated `carbonpaper-ml --ann-session` builder checks cancellation before
 every insertion. After 5000 new insertions or 30 seconds of build computation it
@@ -148,12 +165,15 @@ fsynced file can be renamed and recorded as the new durable cursor; the previous
 complete checkpoint remains available. Pause does not force a large save.
 Restart may replay the uncommitted suffix from the last complete checkpoint.
 
-Partial flat pages are overwritten from their committed cursor. Missing or
-invalid checkpoints fall back to the preceding checkpoint or frozen input.
-Dataset, database-generation and model/format changes fence stale work. Final
-files are checked before the short manifest transaction and reader switch.
-Frozen-input cleanup is paged and runs in A. Ready index formats, tombstone
-filtering and exact-query fallback are preserved.
+Partial flat pages are overwritten from their committed cursor. The final
+verified graph is renamed in its own directory. Restart recognizes a completed
+rename even if the cursor commit was interrupted. Missing or invalid checkpoints
+fall back to the preceding checkpoint or the input. Dataset, base generation,
+database generation and model or format changes fence stale work. Final files
+are checked before the short manifest transaction and reader switch.
+Frozen-input cleanup is paged and runs in A. Automatic slices share a scheduler
+claim for up to eight units and stop starting new units after 100 ms. Admission
+and cancellation are checked between units.
 
 B is limited to 20,000 vectors and 64 MiB each for frozen input and graph. It
 requires scale-specific insertion, serialization, restoration, checksum,

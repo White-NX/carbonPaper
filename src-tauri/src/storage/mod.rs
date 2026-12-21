@@ -63,7 +63,7 @@ mod vector_blocks;
 mod vector_query_metrics;
 pub(crate) mod wire_time;
 
-pub(crate) use ann_build::{AnnBuildCheckpoint, AnnCheckpointFile};
+pub(crate) use ann_build::{AnnBuildCheckpoint, AnnCheckpointFile, AnnInput};
 pub use background_scheduler::BackgroundTaskState;
 pub(crate) use classification::{ClassificationFeedback, ClassificationLease};
 pub(crate) use clip_chronological::{ClipChronologicalHit, ClipChronologicalRequest};

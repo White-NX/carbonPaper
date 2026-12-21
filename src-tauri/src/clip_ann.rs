@@ -1,8 +1,7 @@
 //! Persistent HNSW acceleration for CLIP image search.
 //!
-//! SQLite remains authoritative. A generation is an immutable mmap base at a
-//! covered data epoch; the latest changed subject per epoch is scanned exactly
-//! as a bounded tail, including tombstones that suppress stale base entries.
+//! SQLite remains authoritative. Queries search an immutable base and at most
+//! one smaller replacement graph for changes, then merge the exact live tail.
 
 use crate::ann_format::{
     validate_ann_recovered_probe, validate_ann_search_result, AnnReadError, FlatFileWriter, Header,
@@ -22,9 +21,7 @@ use carbonpaper_app_bound::payload::CipherKey;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::cmp::{Ordering as CmpOrdering, Reverse};
-use std::collections::BinaryHeap;
-#[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::os::windows::io::AsRawHandle;
@@ -278,6 +275,7 @@ enum ArmStatus {
 
 struct GenerationReader {
     manifest: DerivedAnnGeneration,
+    base: Option<MaskedBase>,
     flat: MappedFlatIndex,
     data_dir: PathBuf,
     tail_cache: query_snapshot::TailCache,
@@ -286,6 +284,11 @@ struct GenerationReader {
     _ann_bytes: Zeroizing<Vec<u8>>,
     _ann_file: fs::File,
     last_used: Mutex<Instant>,
+}
+
+struct MaskedBase {
+    reader: Arc<GenerationReader>,
+    changed: HashSet<String>,
 }
 
 struct PreparedGeneration {
@@ -409,6 +412,38 @@ impl BoundedTopK {
 }
 
 impl GenerationReader {
+    fn attach_base(
+        &mut self,
+        storage: &StorageState,
+        reader: Arc<GenerationReader>,
+    ) -> Result<(), String> {
+        if reader.base.is_some()
+            || reader.data_dir != self.data_dir
+            || reader.manifest.generation == self.manifest.generation
+            || reader.manifest.covered_epoch >= self.manifest.covered_epoch
+            || reader.manifest.dimensions != self.manifest.dimensions
+            || self.manifest.row_count > crate::background_policy::SMALL_ANN_ROWS
+        {
+            return Err("ANN delta does not match its base".into());
+        }
+        let changed =
+            storage.ann_delta_keys(reader.manifest.covered_epoch, self.manifest.covered_epoch)?;
+        self.base = Some(MaskedBase { reader, changed });
+        Ok(())
+    }
+
+    fn segments(&self) -> impl Iterator<Item = (&Self, Option<&HashSet<String>>)> {
+        std::iter::once((self, None)).chain(
+            self.base
+                .iter()
+                .map(|base| (base.reader.as_ref(), Some(&base.changed))),
+        )
+    }
+
+    fn total_rows(&self) -> usize {
+        self.segments().map(|(reader, _)| reader.flat.rows()).sum()
+    }
+
     fn touch(&self) {
         *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
@@ -545,7 +580,6 @@ impl ClipAnnState {
             .is_some()
     }
 
-    #[cfg(test)]
     fn pin_generation(&self) -> Option<Arc<GenerationReader>> {
         self.generation
             .read()
@@ -597,8 +631,10 @@ impl ClipAnnState {
         if memory_pressure {
             if let Ok(generation) = self.generation.try_read() {
                 if let Some(generation) = generation.as_ref() {
-                    generation.tail_cache.evict();
-                    generation.flat.clear_vector_cache();
+                    for (segment, _) in generation.segments() {
+                        segment.tail_cache.evict();
+                        segment.flat.clear_vector_cache();
+                    }
                 }
             }
         }
@@ -738,7 +774,16 @@ impl ClipAnnState {
         // Queries hold the read side through tail materialization, so this DB
         // transaction and the in-memory reader switch are one publication
         // boundary from their perspective.
-        storage.record_derived_ann_generation(&generation.reader().manifest)?;
+        let reader = generation.reader();
+        if let Some(base) = &reader.base {
+            storage
+                .publish_ann_generation(&reader.manifest, Some(base.reader.manifest.generation))?;
+            // Pinned queries own their tail snapshots. The reused base only
+            // supplies the immutable graph and vectors to future queries.
+            base.reader.tail_cache.evict();
+        } else {
+            storage.record_derived_ann_generation(&reader.manifest)?;
+        }
         *slot = Some(Arc::new(generation.into_reader()));
         *self
             .last_error
@@ -881,6 +926,41 @@ fn ann_candidates(
     )
 }
 
+fn search_graphs(
+    generation: &GenerationReader,
+    query: &[f32],
+    k: usize,
+    deadline: Option<Instant>,
+) -> Result<(usearch::ffi::Matches, Option<usearch::ffi::Matches>), String> {
+    let search = |segment: &GenerationReader| {
+        check_ann_deadline(deadline)?;
+        segment
+            .index
+            .search(query, ann_candidate_count(segment.flat.rows(), k))
+            .map_err(|error| format!("ann_search_failed:{error}"))
+    };
+    let Some(base) = &generation.base else {
+        return Ok((search(generation)?, None));
+    };
+    // Overlap the two independent CPU searches. At most one extra thread
+    // across all foreground queries; concurrent callers never queue for it.
+    static EXTRA_SEARCH: Mutex<()> = Mutex::new(());
+    if let Ok(_permit) = EXTRA_SEARCH.try_lock() {
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            return std::thread::scope(|scope| {
+                let delta = std::thread::Builder::new().spawn_scoped(scope, || search(generation));
+                let older = search(&base.reader);
+                let newer = match delta {
+                    Ok(handle) => handle.join().map_err(|_| "ANN search thread failed")?,
+                    Err(_) => search(generation),
+                };
+                Ok((newer?, Some(older?)))
+            });
+        }
+    }
+    Ok((search(generation)?, Some(search(&base.reader)?)))
+}
+
 fn ann_candidates_with_tail<'a>(
     generation: &GenerationReader,
     query: &[f32],
@@ -889,35 +969,56 @@ fn ann_candidates_with_tail<'a>(
     changed: impl Fn(&str) -> bool,
     tail_scores: impl Iterator<Item = (&'a str, f32)>,
 ) -> Result<Vec<ScoredSubject>, String> {
-    check_ann_deadline(deadline)?;
-    let candidate_count = ann_candidate_count(generation.manifest.row_count as usize, k);
-    let matches = generation
-        .index
-        .search(query, candidate_count)
-        .map_err(|error| format!("ann_search_failed:{error}"))?;
-    check_ann_deadline(deadline)?;
-
-    // Base keys are unique and every changed key is suppressed before merging
-    // the latest tail row. Keep only the best k scores instead of allocating
-    // and sorting all ANN candidates plus up to MAX_TAIL_ROWS changed vectors.
+    // Both graphs use the same CLIP space and I8 inner-product metric.
+    // Merge their nearest neighbors before opening any full-size vectors,
+    // retaining the single-graph bound on decryptions and cache churn.
     let mut top = BoundedTopK::new(k);
-    for (index, key) in matches.keys.into_iter().enumerate() {
+    let budget = ann_candidate_count(generation.total_rows(), k);
+    let mut neighbors = Vec::new();
+    let (head, base) = search_graphs(generation, query, k, deadline)?;
+    for ((segment, mask), matches) in generation.segments().zip(std::iter::once(head).chain(base)) {
+        check_ann_deadline(deadline)?;
+
+        for (index, key) in matches.keys.into_iter().enumerate() {
+            if index % 64 == 0 {
+                check_ann_deadline(deadline)?;
+            }
+            let Some(ordinal) = key
+                .checked_sub(1)
+                .and_then(|value| usize::try_from(value).ok())
+            else {
+                return Err("ann_search_returned_invalid_key".to_string());
+            };
+            let subject_key = segment.flat.key(ordinal)?;
+            if changed(subject_key) || mask.is_some_and(|keys| keys.contains(subject_key)) {
+                continue;
+            }
+            if generation.base.is_some() {
+                let distance = *matches
+                    .distances
+                    .get(index)
+                    .filter(|d| d.is_finite())
+                    .ok_or("ann_search_returned_invalid_distance")?;
+                neighbors.push((distance, subject_key, segment, ordinal));
+            } else {
+                top.push(
+                    dot_product(query, &segment.flat.vector(ordinal)?),
+                    subject_key,
+                );
+            }
+        }
+    }
+    if neighbors.len() > budget {
+        neighbors.select_nth_unstable_by(budget, |a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1))
+        });
+        neighbors.truncate(budget);
+    }
+    for (index, (_, key, segment, ordinal)) in neighbors.into_iter().enumerate() {
         if index % 64 == 0 {
             check_ann_deadline(deadline)?;
         }
-        let Some(ordinal) = key
-            .checked_sub(1)
-            .and_then(|value| usize::try_from(value).ok())
-        else {
-            return Err("ann_search_returned_invalid_key".to_string());
-        };
-        let subject_key = generation.flat.key(ordinal)?;
-        if !changed(subject_key) {
-            top.push(
-                dot_product(query, &generation.flat.vector(ordinal)?),
-                subject_key,
-            );
-        }
+        top.push(dot_product(query, &segment.flat.vector(ordinal)?), key);
     }
     for (index, (key, score)) in tail_scores.enumerate() {
         if index % 64 == 0 {
@@ -973,35 +1074,39 @@ fn exact_candidates_with_tail<'a>(
         metrics.update(|progress| {
             progress.mode = "flat_exact";
             progress.phase = "vector_scan";
-            progress.total_rows = Some(generation.flat.rows());
+            progress.total_rows = Some(generation.total_rows());
         });
     }
     let mut top = BoundedTopK::new(k);
-    for ordinal in 0..generation.flat.rows() {
-        if ordinal % 64 == 0 && cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err("query_cancelled".into());
-        }
-        if ordinal % 256 == 0 {
-            if let Some(metrics) = metrics {
-                metrics.update(|progress| {
-                    progress.rows_scanned = ordinal;
-                    progress.scan_ms = started.elapsed().as_secs_f64() * 1000.0;
-                });
+    let mut scanned = 0;
+    for (segment, mask) in generation.segments() {
+        for ordinal in 0..segment.flat.rows() {
+            if ordinal % 64 == 0 && cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err("query_cancelled".into());
+            }
+            if ordinal % 256 == 0 {
+                if let Some(metrics) = metrics {
+                    metrics.update(|progress| {
+                        progress.rows_scanned = scanned + ordinal;
+                        progress.scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    });
+                }
+            }
+            if ordinal % 4096 == 0
+                && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                return Err("query_deadline_exceeded_during_flat_exact".to_string());
+            }
+            let key = segment.flat.key(ordinal)?;
+            if !changed(key) && !mask.is_some_and(|keys| keys.contains(key)) {
+                top.push(dot_product(query, &segment.flat.vector(ordinal)?), key);
             }
         }
-        if ordinal % 4096 == 0
-            && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
-        {
-            return Err("query_deadline_exceeded_during_flat_exact".to_string());
-        }
-        let key = generation.flat.key(ordinal)?;
-        if !changed(key) {
-            top.push(dot_product(query, &generation.flat.vector(ordinal)?), key);
-        }
+        scanned += segment.flat.rows();
     }
     if let Some(metrics) = metrics {
         metrics.update(|progress| {
-            progress.rows_scanned = generation.flat.rows();
+            progress.rows_scanned = scanned;
             progress.phase = "tail_merge";
             progress.scan_ms = started.elapsed().as_secs_f64() * 1000.0;
         });
@@ -1083,7 +1188,7 @@ fn spawn_arm(app: AppHandle, state: Arc<ClipAnnState>, arm_token: u64) {
                 Some(reader) => {
                     let outcome = StartupArmOutcome::Installed {
                         generation: reader.manifest.generation,
-                        rows: reader.manifest.row_count,
+                        rows: reader.total_rows() as u64,
                         expansion_search: reader.manifest.expansion_search,
                     };
                     if load_state.install_from_arm(arm_token, &load_storage, reader) {
@@ -1234,11 +1339,12 @@ fn automatic_build_needed(storage: &StorageState) -> Result<bool, String> {
 }
 
 fn rebuild_needed(storage: &StorageState, force: bool) -> Result<bool, String> {
-    let existing = storage.get_derived_ann_generation(DerivedIndexKind::ClipImage)?;
-    if force || existing.is_none() {
+    let manifests = storage.ann_manifests(DerivedIndexKind::ClipImage)?;
+    if force || manifests.is_none() {
         return storage.has_query_visible_embeddings(DerivedIndexKind::ClipImage);
     }
-    let existing = existing.unwrap();
+    let manifests = manifests.unwrap();
+    let existing = manifests.current();
     // Each distinct tail row needs at least one epoch advance. A single
     // metadata read rules out a rebuild until even the minimum is possible.
     if !storage.ann_epoch_can_reach(existing.covered_epoch, REBUILD_TAIL_ROWS)? {
@@ -1258,7 +1364,7 @@ fn rebuild_needed(storage: &StorageState, force: bool) -> Result<bool, String> {
             .to_std()
             .ok()
     });
-    Ok(tail_rebuild_due(existing.row_count, tail, age))
+    Ok(tail_rebuild_due(manifests.base.row_count, tail, age))
 }
 
 fn tail_rebuild_due(base_rows: u64, tail_rows: u64, age: Option<Duration>) -> bool {
@@ -1378,9 +1484,22 @@ fn validate_generation_files(
 fn load_current_generation(
     storage: &StorageState,
 ) -> Result<Option<GenerationReader>, GenerationLoadError> {
-    let Some(manifest) = storage.get_derived_ann_generation(DerivedIndexKind::ClipImage)? else {
+    let Some(manifests) = storage.ann_manifests(DerivedIndexKind::ClipImage)? else {
         return Ok(None);
     };
+    let base = load_segment(storage, manifests.base)?;
+    let Some(delta) = manifests.delta else {
+        return Ok(Some(base));
+    };
+    let mut reader = load_segment(storage, delta)?;
+    reader.attach_base(storage, Arc::new(base))?;
+    Ok(Some(reader))
+}
+
+fn load_segment(
+    storage: &StorageState,
+    manifest: DerivedAnnGeneration,
+) -> Result<GenerationReader, GenerationLoadError> {
     let data_dir = storage
         .data_dir
         .lock()
@@ -1393,7 +1512,7 @@ fn load_current_generation(
             .join(&manifest.flat_file_name),
     )?;
     let encryption = storage.protected_ann_read_key(&key_id)?;
-    open_generation_validated(&data_dir, manifest, encryption).map(Some)
+    open_generation_validated(&data_dir, manifest, encryption)
 }
 
 fn open_generation_validated(
@@ -1498,6 +1617,7 @@ fn open_generation_validated(
     }
     Ok(GenerationReader {
         manifest,
+        base: None,
         flat,
         data_dir: data_dir.to_path_buf(),
         tail_cache: query_snapshot::TailCache::default(),
@@ -1858,6 +1978,7 @@ mod tests {
         manifest.ann_checksum_sha256 = sha256_file(&ann_path).unwrap();
         GenerationReader {
             manifest,
+            base: None,
             flat,
             data_dir: data_dir.to_path_buf(),
             tail_cache: query_snapshot::TailCache::default(),
@@ -2032,6 +2153,58 @@ mod tests {
             bounded.push(score, subject_key);
         }
         assert_eq!(bounded.into_sorted(), full);
+    }
+
+    #[test]
+    fn both_search_paths_mask_deletions_and_keep_the_latest_version_across_graphs() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = Arc::new(test_reader(
+            temp.path(),
+            30,
+            &["deleted", "updated", "untouched", "later"],
+            &[
+                vec![1.0, 0.0],
+                vec![1.0, 0.0],
+                vec![0.6, 0.8],
+                vec![1.0, 0.0],
+            ],
+        ));
+        let mut delta = test_reader(
+            temp.path(),
+            31,
+            &["updated", "added", "later"],
+            &[vec![0.0, 1.0], vec![0.8, 0.6], vec![1.0, 0.0]],
+        );
+        delta.base = Some(MaskedBase {
+            reader: Arc::clone(&base),
+            // A later mutation can move a key out of the loaded mask. The
+            // exact tail must still suppress both versions of that key.
+            changed: ["deleted", "updated", "added"].map(String::from).into(),
+        });
+        let tail = [
+            DerivedAnnTailRow {
+                subject_key: "later".into(),
+                vector: None,
+            },
+            DerivedAnnTailRow {
+                subject_key: "added".into(),
+                vector: Some(vec![1.0, 0.0]),
+            },
+        ];
+        let q = [1.0, 0.0];
+        let found = ann_candidates(&delta, &tail, &q, 10, None).unwrap();
+        assert_eq!(
+            found,
+            exact_candidates(&delta, &tail, &q, 10, None).unwrap()
+        );
+        assert_eq!(
+            found
+                .iter()
+                .map(|row| (row.subject_key.as_str(), row.score))
+                .collect::<Vec<_>>(),
+            [("added", 1.0), ("untouched", 0.6), ("updated", 0.0)]
+        );
+        assert_eq!(exact_candidates(&base, &[], &q, 10, None).unwrap().len(), 4);
     }
 
     #[test]
@@ -2358,6 +2531,7 @@ mod tests {
 
         let state = ClipAnnState::default();
         state.install_for_test(GenerationReader {
+            base: None,
             manifest: DerivedAnnGeneration {
                 index_kind: DerivedIndexKind::ClipImage,
                 generation: 1,
