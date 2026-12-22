@@ -781,6 +781,7 @@ dependencies = [
  "which",
  "window-vibrancy 0.5.3",
  "windows 0.58.0",
+ "windows-sys 0.59.0",
  "winreg 0.52.0",
  "zeroize",
  "zip",

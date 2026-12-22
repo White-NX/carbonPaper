@@ -290,6 +290,13 @@ impl Drop for CaptureTextGuard {
 }
 
 impl AgentWriter {
+    #[cfg(all(test, windows))]
+    pub(super) fn use_test_broker(&self, broker: Arc<dyn crate::processing_stage::Broker>) {
+        *self.authority.lock().unwrap() = Some(Arc::new(move |request| {
+            broker.call(request).map_err(|e| e.to_string())
+        }));
+    }
+
     fn request(&self, request: Request) -> Result<Response, String> {
         #[cfg(test)]
         if let Some(authority) = self

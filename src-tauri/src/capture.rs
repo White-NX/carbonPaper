@@ -1427,6 +1427,9 @@ pub(crate) use process_icon::extract_process_icon_base64;
 mod schedule;
 use schedule::CaptureSchedule;
 
+#[cfg(all(test, windows))]
+pub(crate) mod replay;
+
 /// Main loop that periodically captures screenshots of the active window,
 /// deduplicates via dHash, and dispatches raw RGB frames to the Rust ML worker.
 pub async fn run_capture_loop(

@@ -32,6 +32,28 @@ use std::{
 use tauri::{AppHandle, Manager};
 use types::*;
 
+#[cfg(all(test, windows))]
+pub(crate) struct ReplayRecorder(recorder::Recorder);
+
+#[cfg(all(test, windows))]
+impl ReplayRecorder {
+    pub(crate) fn new() -> Self {
+        Self(Recorder::new())
+    }
+    pub(crate) fn sample(&mut self, time: i64, identity: Option<Arc<UsageIdentity>>) {
+        let state = if identity.is_some() {
+            UsageState::Active
+        } else {
+            UsageState::Idle
+        };
+        self.0.observe(time, state, identity, None);
+    }
+    pub(crate) fn checkpoint(&mut self, writer: &mut UsageWriter, storage: &StorageState) {
+        writer.write(storage, &self.0.snapshot()).unwrap();
+        self.0.committed();
+    }
+}
+
 const IDLE_THRESHOLD_MS: u64 = 180_000;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 

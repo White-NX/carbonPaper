@@ -28,6 +28,8 @@ mod encryption;
 mod image_archive;
 mod image_io;
 mod initialization;
+#[cfg(all(test, windows))]
+mod io_benchmark;
 mod layout;
 mod link_scoring;
 pub mod migration;

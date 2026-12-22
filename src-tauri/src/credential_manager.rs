@@ -218,6 +218,14 @@ impl CredentialManagerState {
         let background_processing_enabled =
             crate::registry_config::get_bool(BACKGROUND_PROCESSING_ENABLED_KEY).unwrap_or(true);
 
+        Self::with_settings(data_dir, initial_timeout, background_processing_enabled)
+    }
+
+    fn with_settings(
+        data_dir: PathBuf,
+        initial_timeout: i64,
+        background_processing_enabled: bool,
+    ) -> Self {
         Self {
             verification: Arc::new(VerificationCoordinator::default()),
             cached_db_key: Mutex::new(None),
