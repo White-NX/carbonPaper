@@ -303,7 +303,71 @@ pub struct ResourceSample {
     pub total_cpu_percent: Option<f32>,
     pub busiest_core_percent: Option<f32>,
     pub available_memory_bytes: Option<u64>,
+    pub available_commit_bytes: Option<u64>,
     pub disk_latency_ms: Option<f64>,
+}
+
+impl ResourceSample {
+    pub fn available_memory(&self) -> Option<crate::semantic_metrics::AvailableMemory> {
+        Some(crate::semantic_metrics::AvailableMemory {
+            physical_bytes: self.available_memory_bytes?,
+            commit_bytes: self.available_commit_bytes?,
+        })
+    }
+}
+
+/// Credit only memory currently charged to this operation. A model replacement
+/// can lower private usage first; subsequent growth starts from that new floor.
+#[derive(Debug, Default)]
+pub struct AdditionalMemoryBudget {
+    expected_peak: u64,
+    private_floor: Option<u64>,
+    allocated_bytes: u64,
+    peak_allocated_bytes: u64,
+}
+
+impl AdditionalMemoryBudget {
+    pub fn new(expected_peak: u64) -> Self {
+        Self {
+            expected_peak,
+            ..Self::default()
+        }
+    }
+
+    pub fn begin(&mut self, private_bytes: Option<u64>) {
+        self.private_floor = private_bytes;
+        self.allocated_bytes = 0;
+        self.peak_allocated_bytes = 0;
+    }
+
+    pub fn observe(&mut self, private_bytes: Option<u64>) {
+        if let Some(bytes) = private_bytes {
+            let floor = self.private_floor.map_or(bytes, |floor| floor.min(bytes));
+            self.private_floor = Some(floor);
+            self.allocated_bytes = bytes.saturating_sub(floor);
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes);
+        }
+    }
+
+    pub fn remaining_peak(&self) -> u64 {
+        self.expected_peak.saturating_sub(self.allocated_bytes)
+    }
+
+    pub fn needs_tracking(&self) -> bool {
+        self.expected_peak > 0
+    }
+
+    pub fn observe_peak(&mut self, private_bytes: u64) {
+        if let Some(floor) = self.private_floor {
+            self.peak_allocated_bytes = self
+                .peak_allocated_bytes
+                .max(private_bytes.saturating_sub(floor));
+        }
+    }
+
+    pub fn peak_allocated_bytes(&self) -> u64 {
+        self.peak_allocated_bytes
+    }
 }
 
 pub fn memory_admits(available: u64, additional_peak: u64) -> bool {
@@ -317,6 +381,7 @@ pub struct ResourcePolicy {
     disk_low_since: Option<u64>,
     stable_since: Option<u64>,
     cooldown_until: u64,
+    memory_recovery: crate::semantic_metrics::MemoryRecovery,
     busy_core_samples: u8,
     saturated_core_samples: u8,
     slow_disk_samples: u8,
@@ -325,6 +390,7 @@ pub struct ResourcePolicy {
 impl ResourcePolicy {
     pub fn observe(&mut self, mut sample: ResourceSample) {
         let now = sample.at_ms;
+        self.memory_recovery.observe(now, sample.available_memory());
         if now.saturating_sub(self.latest.at_ms) > 2000 {
             self.low_since = None;
             self.disk_low_since = None;
@@ -417,6 +483,22 @@ impl ResourcePolicy {
         self.memory_and_disk(now, additional_peak, disk, false)
     }
 
+    /// A has the same memory safety boundary as B, with its own input/CPU rules.
+    pub fn retain_memory(&self, now: u64, additional_peak: u64) -> Option<&'static str> {
+        if now.saturating_sub(self.latest.at_ms) > 2000 {
+            return Some("resource_metrics_unavailable");
+        }
+        if self.memory_recovery.is_active()
+            || !self
+                .latest
+                .available_memory()
+                .is_some_and(|memory| memory.admits(additional_peak))
+        {
+            return Some("waiting_for_memory");
+        }
+        None
+    }
+
     fn memory_and_disk(
         &self,
         now: u64,
@@ -424,12 +506,8 @@ impl ResourcePolicy {
         disk: bool,
         admission: bool,
     ) -> Option<&'static str> {
-        if !self
-            .latest
-            .available_memory_bytes
-            .is_some_and(|bytes| memory_admits(bytes, peak))
-        {
-            return Some("waiting_for_memory");
+        if let Some(reason) = self.retain_memory(now, peak) {
+            return Some(reason);
         }
         if disk
             && (self.latest.disk_latency_ms.is_none()
@@ -501,6 +579,9 @@ pub fn choose_profile(
         return Err(reason);
     }
     if signals.idle_secs >= SHORT_IDLE_SECS {
+        if let Some(reason) = resources.retain_memory(now, 0) {
+            return Err(reason);
+        }
         return Ok(ExecutionProfile::Idle);
     }
     if mode == SchedulingMode::IdleOnly {
@@ -676,6 +757,7 @@ mod tests {
             total_cpu_percent: Some(cpu),
             busiest_core_percent: Some(core),
             available_memory_bytes: Some(4 << 30),
+            available_commit_bytes: Some(4 << 30),
             disk_latency_ms: Some(2.0),
         }
     }
@@ -891,5 +973,89 @@ mod tests {
         lease.revoke("input_resumed");
         assert!(lease.check().is_err());
         assert_eq!(lease.profile, ExecutionProfile::Idle);
+    }
+
+    #[test]
+    fn allocated_operation_memory_is_not_reserved_twice_but_external_pressure_still_revokes() {
+        let peak = 256 << 20;
+        let initial =
+            MEMORY_RESERVE_BYTES + ((u128::from(peak) * 115).div_ceil(100) as u64) + (32 << 20);
+        let mut resources = ResourcePolicy::default();
+        for second in 0..=10 {
+            let mut sample = sample_resources(second * 1000, 10.0, 25.0);
+            sample.available_memory_bytes = Some(initial);
+            resources.observe(sample);
+        }
+        assert_eq!(resources.admit(10_000, peak, true), None);
+        let mut budget = AdditionalMemoryBudget::new(peak);
+        budget.begin(Some(100 << 20));
+        budget.observe(Some((100 << 20) + peak));
+        let mut sample = sample_resources(11_000, 10.0, 25.0);
+        sample.available_memory_bytes = Some(initial - peak);
+        resources.observe(sample);
+        assert_eq!(
+            resources.retain(11_000, peak, true),
+            Some("waiting_for_memory")
+        );
+        assert_eq!(
+            resources.retain(11_000, budget.remaining_peak(), true),
+            None
+        );
+        let mut sample = sample_resources(12_000, 10.0, 25.0);
+        sample.available_commit_bytes = Some(MEMORY_RESERVE_BYTES - 1);
+        resources.observe(sample);
+        assert_eq!(
+            resources.retain(12_000, budget.remaining_peak(), true),
+            Some("waiting_for_memory")
+        );
+    }
+
+    #[test]
+    fn model_replacement_rebases_memory_credit_and_does_not_count_the_old_session() {
+        let mut budget = AdditionalMemoryBudget::new(256 << 20);
+        budget.begin(Some(640 << 20));
+        budget.observe(Some(40 << 20));
+        assert_eq!(budget.remaining_peak(), 256 << 20);
+        budget.observe(Some(168 << 20));
+        assert_eq!(budget.remaining_peak(), 128 << 20);
+        assert_eq!(budget.peak_allocated_bytes(), 128 << 20);
+        budget.observe(Some(40 << 20));
+        assert_eq!(budget.remaining_peak(), 256 << 20);
+        assert_eq!(budget.peak_allocated_bytes(), 128 << 20);
+    }
+
+    #[test]
+    fn idle_work_obeys_memory_recovery_without_acquiring_background_cpu_rules() {
+        let mut resources = ResourcePolicy::default();
+        let mut sample = sample_resources(10_000, 90.0, 99.0);
+        resources.observe(sample.clone());
+        assert_eq!(
+            choose_profile(signals(60), SchedulingMode::Auto, false, &resources, 10_000),
+            Ok(ExecutionProfile::Idle)
+        );
+        sample.available_commit_bytes = Some(MEMORY_RESERVE_BYTES - 1);
+        resources.observe(sample);
+        assert_eq!(
+            choose_profile(signals(60), SchedulingMode::Auto, false, &resources, 10_000),
+            Err("waiting_for_memory")
+        );
+        for second in 11..35 {
+            resources.observe(sample_resources(second * 1000, 90.0, 99.0));
+            assert_eq!(
+                choose_profile(
+                    signals(60),
+                    SchedulingMode::Auto,
+                    false,
+                    &resources,
+                    second * 1000
+                ),
+                Err("waiting_for_memory")
+            );
+        }
+        resources.observe(sample_resources(35_000, 90.0, 99.0));
+        assert_eq!(
+            choose_profile(signals(60), SchedulingMode::Auto, false, &resources, 35_000),
+            Ok(ExecutionProfile::Idle)
+        );
     }
 }

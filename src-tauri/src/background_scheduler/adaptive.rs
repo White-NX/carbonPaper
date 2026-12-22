@@ -3,13 +3,41 @@ use crate::background_policy::{self as policy, *};
 use crate::background_resources::ResourceSampler;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy)]
+enum OperationMemoryOwner {
+    Host,
+    Semantic,
+}
+
 struct ActiveExecution {
     lease: Arc<ExecutionLease>,
     staged: bool,
     db_generation: u64,
     manual_generation: u64,
-    additional_peak: u64,
+    memory_budget: AdditionalMemoryBudget,
+    memory_owner: Option<OperationMemoryOwner>,
+    memory_generation: u64,
     disk: bool,
+}
+
+impl ActiveExecution {
+    fn set_memory_budget(&mut self, peak: u64) {
+        self.memory_generation = self.memory_generation.wrapping_add(1);
+        self.memory_budget = AdditionalMemoryBudget::new(peak);
+        self.memory_owner = None;
+    }
+
+    fn begin_memory(&mut self, owner: OperationMemoryOwner, private_bytes: Option<u64>) {
+        self.memory_generation = self.memory_generation.wrapping_add(1);
+        self.memory_budget.begin(private_bytes);
+        self.memory_owner = Some(owner);
+    }
+
+    fn observe_memory_sample(&mut self, generation: u64, private_bytes: Option<u64>) {
+        if self.memory_generation == generation {
+            self.memory_budget.observe(private_bytes);
+        }
+    }
 }
 
 pub(super) struct AdaptiveRuntime {
@@ -125,6 +153,12 @@ impl AdaptiveRuntime {
                         && runtime.adaptive.pending.load(Ordering::Relaxed);
                     if sample_resources && sampled_at.elapsed() >= Duration::from_secs(1) {
                         let sample = sampler.sample(runtime.adaptive.now());
+                        app.state::<Arc<SemanticRuntimeState>>()
+                            .observe_memory(sample.available_memory());
+                        // Sample worker usage after the system reading so an
+                        // allocation is credited before that reading can revoke
+                        // the operation for needing the same memory twice.
+                        runtime.adaptive.refresh_operation_memory(&app);
                         runtime
                             .adaptive
                             .resources
@@ -228,7 +262,9 @@ impl AdaptiveRuntime {
             staged,
             db_generation: app.state::<Arc<StorageState>>().db_generation(),
             manual_generation,
-            additional_peak: 0,
+            memory_budget: AdditionalMemoryBudget::default(),
+            memory_owner: None,
+            memory_generation: 0,
             disk: false,
         });
         Ok(lease)
@@ -266,14 +302,63 @@ impl AdaptiveRuntime {
                         self.resources
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .retain(self.now(), active.additional_peak, active.disk)
+                            .retain(
+                                self.now(),
+                                active.memory_budget.remaining_peak(),
+                                active.disk,
+                            )
                     }
+                } else if active.lease.profile == ExecutionProfile::Idle {
+                    self.resources
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain_memory(self.now(), active.memory_budget.remaining_peak())
                 } else {
                     None
                 }
             });
         if let Some(reason) = reason {
             active.lease.revoke(reason);
+        }
+    }
+
+    fn refresh_operation_memory(&self, app: &AppHandle) {
+        let lease = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|active| active.memory_budget.needs_tracking())
+            .and_then(|active| {
+                active
+                    .memory_owner
+                    .map(|owner| (active.lease.clone(), owner, active.memory_generation))
+            });
+        let Some((lease, owner, generation)) = lease else {
+            return;
+        };
+        let private_bytes = match owner {
+            OperationMemoryOwner::Semantic => app
+                .state::<Arc<SemanticRuntimeState>>()
+                .private_memory_bytes(),
+            OperationMemoryOwner::Host => {
+                // SAFETY: process_usage only reads the borrowed pseudo-handle.
+                unsafe {
+                    crate::background_resources::process_usage(
+                        windows::Win32::System::Threading::GetCurrentProcess(),
+                    )
+                }
+                .map(|usage| usage.private_bytes)
+            }
+        };
+        if let Some(active) = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .filter(|active| Arc::ptr_eq(&active.lease, &lease))
+        {
+            active.observe_memory_sample(generation, private_bytes);
         }
     }
 
@@ -352,6 +437,20 @@ impl BackgroundSchedulerState {
                 windows::Win32::System::Threading::GetCurrentProcess(),
             )
         };
+        if let Some(active) = self
+            .runtime
+            .adaptive
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .filter(|active| Arc::ptr_eq(&active.lease, &lease))
+        {
+            active.begin_memory(
+                OperationMemoryOwner::Host,
+                usage.map(|usage| usage.private_bytes),
+            );
+        }
         Ok(Some(UnitMeasurement {
             scheduler: self.clone(),
             key,
@@ -418,6 +517,18 @@ impl BackgroundSchedulerState {
             if cold {
                 lease.allow_cold_load();
             }
+        } else if lease.profile == ExecutionProfile::Idle {
+            let reason = self
+                .runtime
+                .adaptive
+                .resources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain_memory(self.runtime.adaptive.now(), peak);
+            if let Some(reason) = reason {
+                lease.revoke(reason);
+                return lease.check();
+            }
         }
         drop(book);
         if let Some(active) = self
@@ -428,10 +539,46 @@ impl BackgroundSchedulerState {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            active.additional_peak = peak;
+            active.set_memory_budget(peak);
             active.disk = disk || cold;
         }
         Ok(())
+    }
+
+    pub(crate) fn begin_operation_memory(
+        &self,
+        lease: &Arc<ExecutionLease>,
+        private_bytes: Option<u64>,
+    ) {
+        if let Some(active) = self
+            .runtime
+            .adaptive
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .filter(|active| Arc::ptr_eq(&active.lease, lease))
+        {
+            active.begin_memory(OperationMemoryOwner::Semantic, private_bytes);
+        }
+    }
+
+    pub(crate) fn observe_operation_memory(
+        &self,
+        lease: &Arc<ExecutionLease>,
+        private_bytes: Option<u64>,
+    ) {
+        if let Some(active) = self
+            .runtime
+            .adaptive
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .filter(|active| Arc::ptr_eq(&active.lease, lease))
+        {
+            active.memory_budget.observe(private_bytes);
+        }
     }
 
     pub(crate) fn record_cost(&self, key: CostKey, sample: CostSample, profile: ExecutionProfile) {
@@ -551,5 +698,33 @@ impl Drop for UnitMeasurement {
             self.scheduler.revoke_cost(&self.key);
         }
         self.lease.limit_unit(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_host_samples_cannot_credit_the_next_semantic_operation() {
+        let mut active = ActiveExecution {
+            lease: ExecutionLease::new("semantic_index", ExecutionProfile::Idle, 100),
+            staged: false,
+            db_generation: 0,
+            manual_generation: 0,
+            memory_budget: AdditionalMemoryBudget::default(),
+            memory_owner: None,
+            memory_generation: 0,
+            disk: false,
+        };
+        active.set_memory_budget(256 << 20);
+        active.begin_memory(OperationMemoryOwner::Host, Some(100 << 20));
+        let sampled_generation = active.memory_generation;
+        active.set_memory_budget(256 << 20);
+        active.begin_memory(OperationMemoryOwner::Semantic, Some(40 << 20));
+        active.observe_memory_sample(sampled_generation, Some(640 << 20));
+        assert_eq!(active.memory_budget.remaining_peak(), 256 << 20);
+        active.observe_memory_sample(active.memory_generation, Some(168 << 20));
+        assert_eq!(active.memory_budget.remaining_peak(), 128 << 20);
     }
 }

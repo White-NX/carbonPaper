@@ -3,6 +3,48 @@ use super::{tests::TestProtection, *};
 const LIVE_OBJECTS: u64 = 16_384;
 
 #[test]
+fn clock_only_passes_share_wal_pages_but_each_clock_is_durable() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keys.db");
+    let mut ledger = Ledger::open(&path).unwrap();
+    ledger.register_owner("test", "test-runtime", true).unwrap();
+    ledger
+        .conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let snapshot = std::fs::read(&path).unwrap();
+    let reader = Connection::open(&path).unwrap();
+    for t in 1..=4 {
+        ledger.maintenance(t).unwrap();
+        let clock: i64 = reader
+            .query_row("SELECT clock FROM owners WHERE sid='test'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(clock, t);
+        if t < 4 {
+            // A full sync in the WAL makes each clock visible without
+            // writing the same main database page on every timer tick.
+            assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+        }
+    }
+    assert_ne!(std::fs::read(&path).unwrap(), snapshot);
+    ledger.maintenance(5).unwrap();
+    drop(reader);
+    drop(ledger);
+    let mut ledger = Ledger::open(&path).unwrap();
+    ledger.maintenance(1).unwrap();
+    assert_eq!(
+        ledger
+            .conn
+            .query_row("SELECT clock FROM owners WHERE sid='test'", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+}
+
+#[test]
 fn durable_clock_updates_share_the_log_and_survive_a_rollback_mode_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("keys.db");

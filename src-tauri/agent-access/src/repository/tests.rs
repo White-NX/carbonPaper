@@ -6,6 +6,65 @@ fn binding(path: &Path) -> AgentViewBinding {
         view_path: path.to_string_lossy().into_owned(),
     }
 }
+
+#[test]
+fn readers_observe_committed_revisions_between_view_checkpoints() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("agent-memory.db");
+    let binding = binding(&path);
+    let open = |read_only| AgentRepository::open(&path, &[7; 32], &binding, read_only).unwrap();
+    let event = |revision, change| ExportEvent {
+        dataset_id: binding.dataset_id.clone(),
+        generation: binding.generation.clone(),
+        revision,
+        change,
+    };
+    let snapshot = event(
+        1,
+        TextChange::Put {
+            record: TextRecord::Snapshot(SnapshotText {
+                screenshot_id: 42,
+                ..Default::default()
+            }),
+        },
+    );
+    drop(open(false));
+    let initial = std::fs::read(&path).unwrap();
+    {
+        let mut writer = open(false);
+        writer
+            .apply_outbox_batch(std::slice::from_ref(&snapshot), 1)
+            .unwrap();
+        writer.defer_close_checkpoint();
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+    {
+        let reader = open(true);
+        assert_eq!(reader.checkpoint().unwrap(), 1);
+        assert!(reader.snapshot(42).unwrap().is_some());
+    }
+    {
+        let mut writer = open(false);
+        let delete = event(
+            2,
+            TextChange::Delete {
+                kind: "snapshot".into(),
+                key: "42".into(),
+            },
+        );
+        writer.apply_outbox_batch(&[delete], 2).unwrap();
+        writer.defer_close_checkpoint();
+    }
+    // Deletes keep the default close-time checkpoint even when requested
+    // during a burst. A replay must not resurrect the snapshot.
+    assert_ne!(std::fs::read(&path).unwrap(), initial);
+    assert!(open(true).snapshot(42).unwrap().is_none());
+    open(false).apply_outbox_batch(&[snapshot], 1).unwrap();
+    let reader = open(true);
+    assert_eq!(reader.checkpoint().unwrap(), 2);
+    assert!(reader.snapshot(42).unwrap().is_none());
+}
+
 #[test]
 fn shared_links_and_retired_snapshot_ranges_follow_revision_fences() {
     let dir = tempfile::tempdir().unwrap();

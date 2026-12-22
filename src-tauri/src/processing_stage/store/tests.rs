@@ -18,6 +18,7 @@ fn connection() -> Connection {
 fn store(conn: Connection) -> Store {
     Store {
         connection: conn,
+        checkpoint: Default::default(),
         dataset_id: "current".into(),
         generation: 1,
     }
@@ -282,6 +283,93 @@ fn live_receipts_and_matching_expiry_do_not_load_ciphertext() {
     assert_eq!(
         conn.execute(SHORTEN_EXPIRY_SQL, params![id, 1000]).unwrap(),
         1
+    );
+}
+
+#[test]
+fn retiring_an_input_journals_the_relocated_pages_once_and_survives_rollback() {
+    fn writes(combine: bool) -> u32 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size=4096; PRAGMA auto_vacuum=INCREMENTAL;
+             PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+        )
+        .unwrap();
+        initialize(&conn, "current").unwrap();
+        input(&conn, 1, 384 * 1024, "active", 1000, 1);
+        input(&conn, 2, 512 * 1024, "active", 1000, 2);
+        conn.execute(
+            "UPDATE staged_inputs SET payload=randomblob(length(payload))",
+            [],
+        )
+        .unwrap();
+        let live: Vec<u8> = conn
+            .query_row(
+                "SELECT payload FROM staged_inputs WHERE screenshot_id=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Model a few pages freed by a preceding work or index update.
+        conn.execute_batch(
+            "CREATE TABLE previous(payload BLOB);
+             INSERT INTO previous VALUES(zeroblob(8192)); DELETE FROM previous;",
+        )
+        .unwrap();
+        let prior: i64 = conn
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap();
+        assert!((1..=4).contains(&prior));
+        let id = format!("{:064x}", 1);
+        let tx = conn.unchecked_transaction().unwrap();
+        retire_input(&tx, &id).unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(
+            conn.query_row("SELECT payload_bytes FROM staging_usage", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            896 * 1024
+        );
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        let before = cache_stat(&conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE);
+        if combine {
+            let tx = conn.unchecked_transaction().unwrap();
+            retire_input(&tx, &id).unwrap();
+            tx.commit().unwrap();
+        } else {
+            conn.execute(
+                "UPDATE staged_inputs SET payload=NULL,state='retired' WHERE task_id=?1",
+                [&id],
+            )
+            .unwrap();
+        }
+        reclaim_pages(&conn).unwrap();
+        let written = cache_stat(&conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE) - before;
+        drop(conn);
+        let reopened = store(Connection::open(path).unwrap());
+        assert_eq!(reopened.payload_bytes().unwrap(), 512 * 1024);
+        assert_eq!(
+            reopened
+                .connection
+                .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let intact: bool = reopened.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM staged_inputs WHERE screenshot_id=2 AND state='active' AND payload=?1)
+             AND EXISTS(SELECT 1 FROM staged_inputs WHERE screenshot_id=1 AND state='retired' AND payload IS NULL)",
+            [&live], |r| r.get(0)).unwrap();
+        assert!(intact);
+        written
+    }
+    let separate = writes(false);
+    let combined = writes(true);
+    assert!(
+        combined * 4 < separate * 3,
+        "combined={combined}, separate={separate}"
     );
 }
 

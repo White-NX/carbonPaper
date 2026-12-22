@@ -7,9 +7,16 @@ use std::borrow::Cow;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, Instant};
 
+#[path = "blind_index/recent.rs"]
+mod recent;
+
 const FORMAT_KEY: &str = "blind_bitmap_storage_format";
 const FORMAT_VERSION: &str = "2";
 const LEGACY_GUARD: &str = "carbonpaper_blind_index_v2_required";
+const RECENT_VERSION: &str = "3";
+const RECENT_GUARD: &str = "carbonpaper_blind_index_v3_required";
+const BUCKET_VERSION: &str = "4";
+const BUCKET_GUARD: &str = "carbonpaper_blind_index_v4_required";
 pub(super) const PROMOTION_BYTES: usize = 64 * 1024;
 // Multi-page OCR postings are rewritten on every new capture containing the
 // same bigram. Split those touched by additions earlier, within a per-batch
@@ -50,6 +57,7 @@ pub(super) struct Probe {
     pub bytes: usize,
     pub cardinality: Option<u64>,
     pub chunked: bool,
+    pub recent: Option<RoaringBitmap>,
 }
 
 pub(super) struct ProbeBatch {
@@ -99,7 +107,10 @@ pub(super) fn check_supported_format(conn: &Connection) -> Result<(), String> {
             .optional()
             .map_err(|e| error("format compatibility", e))?;
         if let Some(version) = version {
-            if version != FORMAT_VERSION {
+            if !matches!(
+                version.as_str(),
+                FORMAT_VERSION | RECENT_VERSION | BUCKET_VERSION
+            ) {
                 return Err(format!("Unsupported blind index storage format: {version}"));
             }
         }
@@ -119,10 +130,32 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| error("format version", e))?;
     let legacy = object(conn, "blind_bitmap_index")?;
     if let Some(version) = version {
-        if version != FORMAT_VERSION {
-            return Err(format!("Unsupported blind index storage format: {version}"));
+        let buckets = object(conn, "blind_bitmap_buckets")?;
+        if version != BUCKET_VERSION && buckets.is_some() {
+            return Err("Blind index buckets do not match the format marker".into());
         }
-        if !matches!(&legacy, Some((kind, sql)) if kind == "view" && sql.contains(LEGACY_GUARD)) {
+        let guard = if version == RECENT_VERSION || version == BUCKET_VERSION {
+            if !matches!(object(conn, "blind_bitmap_recent")?, Some((kind, _)) if kind=="table")
+                || !matches!(object(conn, "blind_recent_filter")?, Some((kind,_)) if kind=="index")
+            {
+                return Err("Blind index is missing recent postings".into());
+            }
+            if version == BUCKET_VERSION {
+                if !matches!(buckets, Some((kind,_)) if kind=="table")
+                    || !matches!(object(conn, "blind_bucket_bounds")?, Some((kind,_)) if kind=="index")
+                {
+                    return Err("Blind index is missing posting buckets".into());
+                }
+                BUCKET_GUARD
+            } else {
+                RECENT_GUARD
+            }
+        } else if version == FORMAT_VERSION && object(conn, "blind_bitmap_recent")?.is_none() {
+            LEGACY_GUARD
+        } else {
+            return Err("Unsupported or inconsistent blind index storage format".into());
+        };
+        if !matches!(&legacy, Some((kind, sql)) if kind == "view" && sql.contains(guard)) {
             return Err("Blind index format marker does not match its compatibility guard".into());
         }
         for table in [
@@ -143,6 +176,10 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
         "blind_bitmap_inline",
         "blind_bitmap_directory",
         "blind_bitmap_chunks",
+        "blind_bitmap_recent",
+        "blind_recent_filter",
+        "blind_bitmap_buckets",
+        "blind_bucket_bounds",
     ] {
         if object(conn, table)?.is_some() {
             return Err("Incomplete or unrecognized blind index format migration".into());
@@ -231,10 +268,26 @@ pub(super) fn ensure_recap_schema(conn: &Connection) -> Result<(), String> {
     ).map_err(|e| error("create recap postings", e))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecentLayout {
+    // Legacy tables, recaps and the exclusive repair scan have no delta.
+    Disabled,
+    Empty,
+    Pages,
+    Buckets,
+}
+
+impl RecentLayout {
+    fn has_pages(self) -> bool {
+        matches!(self, Self::Pages | Self::Buckets)
+    }
+}
+
 pub(super) struct BlindIndex<'a> {
     conn: &'a Connection,
     v2: bool,
     recap: bool,
+    recent: RecentLayout,
 }
 
 impl<'a> BlindIndex<'a> {
@@ -246,12 +299,25 @@ impl<'a> BlindIndex<'a> {
                 conn,
                 v2: false,
                 recap: false,
+                recent: RecentLayout::Disabled,
             }),
-            Some((kind, sql)) if kind == "view" && sql.contains(LEGACY_GUARD) => Ok(Self {
-                conn,
-                v2: true,
-                recap: false,
-            }),
+            Some((kind, sql)) if kind == "view" => {
+                let recent = if sql.contains(BUCKET_GUARD) {
+                    RecentLayout::Buckets
+                } else if sql.contains(RECENT_GUARD) {
+                    RecentLayout::Pages
+                } else if sql.contains(LEGACY_GUARD) {
+                    RecentLayout::Empty
+                } else {
+                    return Err("Unsupported blind index layout".into());
+                };
+                Ok(Self {
+                    conn,
+                    v2: true,
+                    recap: false,
+                    recent,
+                })
+            }
             _ => Err("Unsupported blind index layout".into()),
         }
     }
@@ -261,6 +327,7 @@ impl<'a> BlindIndex<'a> {
             conn,
             v2: true,
             recap: true,
+            recent: RecentLayout::Disabled,
         }
     }
 
@@ -289,7 +356,7 @@ impl<'a> BlindIndex<'a> {
         }
     }
 
-    pub fn probe(&self, hashes: &[String]) -> Result<ProbeBatch, String> {
+    fn probe_base(&self, hashes: &[String]) -> Result<ProbeBatch, String> {
         let mut result = ProbeBatch {
             postings: Vec::new(),
             statements: 0,
@@ -320,6 +387,7 @@ impl<'a> BlindIndex<'a> {
                         bytes: row.get::<_, i64>(1)?.max(0) as usize,
                         cardinality: cardinality.map(|n| n as u64),
                         chunked: row.get(3)?,
+                        recent: None,
                     })
                 })
                 .map_err(|e| error("probe", e))?;
@@ -335,10 +403,14 @@ impl<'a> BlindIndex<'a> {
         Ok(result)
     }
 
-    /// IDF needs only cardinalities. Fetch inline blobs in batches, retaining
-    /// the legacy scorer's bounded statement count; chunked postings need only
-    /// directory metadata, so their payload never leaves SQLite here.
-    pub fn cardinalities(&self, hashes: &[String]) -> Result<Vec<(String, u64)>, String> {
+    /// Fetch inline blobs in batches. Chunked postings with no recent
+    /// additions need only directory metadata. For overlapping results,
+    /// inspect only the affected shards to keep row counts exact.
+    fn base_cardinalities(
+        &self,
+        hashes: &[String],
+        recent: &mut std::collections::HashMap<String, RoaringBitmap>,
+    ) -> Result<Vec<(String, u64)>, String> {
         let mut result = Vec::new();
         for batch in hashes.chunks(SQL_CHUNK) {
             let placeholders = (1..=batch.len())
@@ -365,9 +437,18 @@ impl<'a> BlindIndex<'a> {
             for row in rows {
                 let (hash, bytes, cardinality) =
                     row.map_err(|e| error("decode cardinality row", e))?;
-                let count = match (bytes, cardinality) {
-                    (Some(bytes), None) => decode(&bytes)?.len(),
-                    (None, Some(count)) if count > 0 => count as u64,
+                let count = match (bytes, cardinality, recent.remove(&hash)) {
+                    (Some(bytes), None, extra) => {
+                        let mut bitmap = decode(&bytes)?;
+                        if let Some(ids) = extra {
+                            bitmap |= ids;
+                        }
+                        bitmap.len()
+                    }
+                    (None, Some(count), None) if count > 0 => count as u64,
+                    (None, Some(count), Some(ids)) if count > 0 => {
+                        self.merged_metrics(&hash, &ids)?.0.cardinality as u64
+                    }
                     _ => return Err("Invalid blind index cardinality representation".into()),
                 };
                 result.push((hash, count));
@@ -403,6 +484,18 @@ impl<'a> BlindIndex<'a> {
         }).map_err(|e| error("read directory", e))
     }
 
+    fn shard_blob(&self, hash: &str, shard: u32) -> Result<Option<Vec<u8>>, String> {
+        self.conn
+            .prepare_cached(&self.sql(
+                "SELECT postings_blob FROM blind_bitmap_chunks WHERE token_hash=?1 AND shard_id=?2",
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_row(params![hash, shard], |r| r.get(0))
+                    .optional()
+            })
+            .map_err(|e| error("read posting shard", e))
+    }
+
     fn chunks(&self, hash: &str) -> Result<Option<Posting>, String> {
         if !self.v2 {
             return Ok(None);
@@ -428,7 +521,7 @@ impl<'a> BlindIndex<'a> {
         Ok((posting.fragments > 0).then_some(posting))
     }
 
-    pub fn read(&self, hash: &str, chunked_hint: bool) -> Result<Option<Posting>, String> {
+    fn read_base(&self, hash: &str, chunked_hint: bool) -> Result<Option<Posting>, String> {
         // Hints avoid an extra lookup for the common path. A token may have
         // been promoted or deleted/recreated after probe. An absent hinted
         // representation is resolved in one SQLite statement snapshot below.
@@ -690,10 +783,7 @@ impl<'a> BlindIndex<'a> {
         stats.existing_tokens += 1;
         let mut changed = false;
         for (shard, delta) in split(ids) {
-            let old: Option<Vec<u8>> = timed(&mut stats.read, || {
-                self.conn.prepare_cached(&self.sql("SELECT postings_blob FROM blind_bitmap_chunks WHERE token_hash=?1 AND shard_id=?2"))?.query_row(params![hash,shard], |r| r.get(0)).optional()
-            })
-            .map_err(|e| error("read writable chunk", e))?;
+            let old = timed(&mut stats.read, || self.shard_blob(hash, shard))?;
             if remove && old.is_none() {
                 continue;
             }

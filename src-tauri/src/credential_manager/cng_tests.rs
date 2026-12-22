@@ -157,9 +157,11 @@ fn public_blob(key: &CngKeyHandle) -> Vec<u8> {
 }
 
 pub(crate) fn storage_credentials(directory: &std::path::Path) -> Arc<CredentialManagerState> {
-    let state = Arc::new(CredentialManagerState::new(directory.into()));
-    state.set_session_timeout(-1);
-    state.background_enabled_for_tests(false);
+    let state = Arc::new(CredentialManagerState::with_settings(
+        directory.into(),
+        -1,
+        false,
+    ));
     let key = ephemeral_key();
     let public = public_blob(&key);
     state.fixture_public_key(&public);

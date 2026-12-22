@@ -9,16 +9,24 @@ use crate::background_policy::{
 };
 use crate::background_resources::{process_usage, set_cpu_rate};
 use crate::background_scheduler::{BackgroundSchedulerState, ScheduledSliceResult, TASK_ANN_BUILD};
-use crate::storage::{AnnBuildCheckpoint, AnnCheckpointFile};
+use crate::storage::{AnnBuildCheckpoint, AnnCheckpointFile, AnnInput};
 use crate::task_error::TaskError;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::process::ChildStdin;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 pub(super) fn model_fingerprint() -> String {
     format!("{CLIP_VECTOR_SPACE_REVISION}:{ANN_IMPLEMENTATION_VERSION}:{FORMAT_VERSION}:{ANN_WORKER_PROTOCOL}")
+}
+
+// Older executables must never resume streamed input as a full frozen build.
+pub(super) fn build_contract(input: &AnnInput) -> String {
+    match input {
+        AnnInput::Frozen => model_fingerprint(),
+        AnnInput::Snapshot => format!("{}:snapshot-v1", model_fingerprint()),
+        AnnInput::Delta(_) => format!("{}:delta-v1", model_fingerprint()),
+    }
 }
 
 pub(super) struct BuildWorker {
@@ -289,6 +297,20 @@ async fn io_rest(bytes: u64) -> Result<(), TaskError> {
     policy::check_current()
 }
 
+fn rewind_flat(state: &mut AnnBuildCheckpoint) {
+    state.phase = "materialize".into();
+    state.materialized_rows = 0;
+    state.materialized_key_bytes = 0;
+    state.copy_offset = 0;
+    state.flat_checksum = None;
+    if let AnnInput::Delta(delta) = &mut state.input {
+        delta.cursor_epoch = (delta.base_epoch as i64).saturating_add(1);
+    }
+    if !matches!(state.input, AnnInput::Frozen) {
+        state.scan_cursor.clear();
+    }
+}
+
 fn materialize_page(
     storage: &StorageState,
     state: &mut AnnBuildCheckpoint,
@@ -299,8 +321,7 @@ fn materialize_page(
     let h = header(state, &encryption)?;
     if state.materialized_rows > 0 && !path.exists() {
         // Replay after a crash between final rename and cursor commit.
-        state.materialized_rows = 0;
-        state.materialized_key_bytes = 0;
+        rewind_flat(state);
         storage.save_ann_build_checkpoint(state)?;
     }
     let mut writer = if state.materialized_rows == 0 {
@@ -320,15 +341,40 @@ fn materialize_page(
             Err(error) if error == "ANN partial flat checkpoint mismatch" => {
                 // A truncated or incompatible scratch page is disposable; the
                 // frozen database input remains the authoritative restart point.
-                state.materialized_rows = 0;
-                state.materialized_key_bytes = 0;
+                rewind_flat(state);
                 storage.save_ann_build_checkpoint(state)?;
                 return Ok(0);
             }
             Err(error) => return Err(error.into()),
         }
     };
-    let page = storage.frozen_ann_page(state, state.materialized_rows, 64)?;
+    let mut next = state.clone();
+    let page = if matches!(state.input, AnnInput::Frozen) {
+        storage.frozen_ann_page(state, state.materialized_rows, 64)?
+    } else {
+        // The bounded epoch range is the replay source. Do not copy all
+        // vectors through the main DB, its WAL and secure deletion first.
+        storage.stream_ann_page(&mut next, 64)?
+    };
+    next.materialized_key_bytes += page.iter().map(|r| r.subject_key.len() as u64).sum::<u64>();
+    let expected = 64.min(state.frozen_rows.saturating_sub(state.materialized_rows));
+    if page.len() as u64 != expected
+        || next.materialized_key_bytes > state.key_bytes
+        || (state.materialized_rows + expected == state.frozen_rows
+            && next.materialized_key_bytes != state.key_bytes)
+    {
+        if matches!(state.input, AnnInput::Frozen) {
+            return Err("ANN frozen input no longer matches its checkpoint".into());
+        }
+        // Only a change to an unread subject can shrink the planned range.
+        // Never publish a short file or reuse a graph against shifted ordinals.
+        // Use the stable freeze path if the planned range is changing.
+        state.phase = "retry_full".into();
+        storage.save_ann_build_checkpoint(state)?;
+        drop(writer);
+        let _ = fs::remove_file(path);
+        return Ok(0);
+    }
     let bytes = page
         .iter()
         .map(|r| {
@@ -340,10 +386,7 @@ fn materialize_page(
         .sum();
     let mut written = state.materialized_rows;
     write_ann_snapshot_page(&mut writer, CLIP_DIMENSIONS as u32, &mut written, &page)?;
-    writer.sync_checkpoint()?;
-    let mut next = state.clone();
     next.materialized_rows = written;
-    next.materialized_key_bytes += page.iter().map(|r| r.subject_key.len() as u64).sum::<u64>();
     if next.materialized_rows == state.frozen_rows {
         writer.finish()?;
         let final_path = directory.join(state.flat_name());
@@ -352,6 +395,8 @@ fn materialize_page(
         }
         fs::rename(path, final_path).map_err(|e| e.to_string())?;
         next.phase = "hash_flat".into();
+    } else {
+        writer.sync_checkpoint()?;
     }
     storage.save_ann_build_checkpoint(&next)?;
     *state = next;
@@ -381,8 +426,29 @@ async fn digest_matches(path: &Path, expected: Option<&str>) -> Result<bool, Tas
     Ok(Some(hash_file(path).await?.as_str()) == expected)
 }
 
-/// Repair unpublished copies without replacing either the ready generation or
-/// a complete checkpoint. The caller persists the returned restart phase.
+/// The worker has already synced, read back and restored this exact graph.
+/// Promote it within its own directory. A crash between rename and cursor
+/// commit leaves a complete final file; check that case before the source.
+async fn promote_graph(state: &mut AnnBuildCheckpoint, directory: &Path) -> Result<(), TaskError> {
+    let complete = state.complete.as_ref().ok_or("ANN checkpoint missing")?;
+    let target = directory.join(state.ann_name());
+    if !digest_matches(&target, Some(&complete.checksum)).await? {
+        let source = directory.join(&complete.name);
+        if !source.is_file() {
+            state.complete = state.previous.take();
+            state.phase = "build".into();
+            state.copy_offset = 0;
+            return Ok(());
+        }
+        policy::check_current()?;
+        fs::rename(source, target).map_err(|e| e.to_string())?;
+    }
+    state.copy_offset = state.graph_bytes;
+    state.phase = "publish".into();
+    Ok(())
+}
+
+/// Repair unpublished files, including partial copies left by older builds.
 async fn recover_publication(
     state: &mut AnnBuildCheckpoint,
     directory: &Path,
@@ -393,11 +459,7 @@ async fn recover_publication(
     )
     .await?
     {
-        state.phase = "materialize".into();
-        state.materialized_rows = 0;
-        state.materialized_key_bytes = 0;
-        state.copy_offset = 0;
-        state.flat_checksum = None;
+        rewind_flat(state);
         return Ok(true);
     }
     let complete = state
@@ -456,16 +518,30 @@ pub(crate) async fn run_scheduled_slice(
     app: &AppHandle,
     manual: bool,
 ) -> Result<ScheduledSliceResult, TaskError> {
-    let deadline = Instant::now() + Duration::from_secs(1800);
+    // Sharing a scheduler claim avoids two durable scheduler writes per IPC
+    // chunk. Each unit retains its own admission, cancellation and recovery
+    // boundaries. Yield before starting another unit after a short burst.
+    let deadline = Instant::now()
+        + if manual {
+            Duration::from_secs(1800)
+        } else {
+            Duration::from_millis(100)
+        };
+    let mut units = 0;
     loop {
+        policy::check_current()?;
         let result = run_unit(app, manual).await?;
-        if !manual || !result.has_more || result.skipped_reason.is_some() {
+        units += 1;
+        if !result.has_more || result.skipped_reason.is_some() {
             return Ok(result);
         }
-        if Instant::now() >= deadline {
+        if !manual {
+            if units >= 8 || result.processed > 0 || Instant::now() >= deadline {
+                return Ok(result);
+            }
+        } else if Instant::now() >= deadline {
             return Ok(ScheduledSliceResult::skipped("manual_deadline"));
-        }
-        if let Some(reason) = crate::background_scheduler::gate_reason(app, true) {
+        } else if let Some(reason) = crate::background_scheduler::gate_reason(app, true) {
             return Ok(ScheduledSliceResult::skipped(reason));
         }
         tokio::task::yield_now().await;
@@ -477,6 +553,63 @@ fn wait_for_idle() -> ScheduledSliceResult {
         lease.revoke("waiting_for_idle");
     }
     ScheduledSliceResult::skipped("waiting_for_idle")
+}
+
+fn begin_build(
+    storage: &StorageState,
+    db_generation: u64,
+    dataset: String,
+    base: Option<&DerivedAnnGeneration>,
+    freeze: bool,
+) -> Result<AnnBuildCheckpoint, TaskError> {
+    let plan = base
+        .map(|base| storage.plan_ann_delta(base))
+        .transpose()?
+        .flatten();
+    let (input, epoch, rows, key_bytes) = if let Some((delta, epoch, rows, key_bytes)) = plan {
+        (AnnInput::Delta(delta), epoch, rows, key_bytes)
+    } else {
+        let (epoch, rows, bytes, dimensions, model, revision, version) =
+            storage.derived_index_snapshot_for_ann(DerivedIndexKind::ClipImage)?;
+        if dimensions as usize != CLIP_DIMENSIONS
+            || model != CLIP_MODEL_ID
+            || revision != CLIP_VECTOR_SPACE_REVISION
+            || version != CLIP_EMBEDDING_VERSION
+        {
+            return Err("ANN source model contract does not match current CLIP".into());
+        }
+        if freeze {
+            (AnnInput::Frozen, epoch, rows, 0)
+        } else {
+            (AnnInput::Snapshot, epoch, rows, bytes)
+        }
+    };
+    let direct = !matches!(input, AnnInput::Frozen);
+    let mut state = AnnBuildCheckpoint {
+        runtime_generation: Some(db_generation),
+        model_fingerprint: build_contract(&input),
+        input,
+        generation: next_generation_id()?,
+        dataset_id: dataset,
+        encryption_key_id: storage.protected_ann_write_key()?.id.clone(),
+        snapshot_id: hex::encode(rand::random::<[u8; 16]>()),
+        covered_epoch: epoch,
+        scan_upper: String::new(),
+        scan_cursor: String::new(),
+        expected_rows: rows,
+        frozen_rows: if direct { rows } else { 0 },
+        key_bytes,
+        phase: if direct { "materialize" } else { "freeze" }.into(),
+        materialized_rows: 0,
+        materialized_key_bytes: 0,
+        flat_checksum: None,
+        graph_bytes: 0,
+        complete: None,
+        previous: None,
+        copy_offset: 0,
+    };
+    storage.begin_ann_build(&mut state)?;
+    Ok(state)
 }
 
 async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult, TaskError> {
@@ -500,7 +633,7 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
     let lifecycle = ann.lifecycle_token();
     let db_generation = storage.db_generation();
     let dataset = storage.processing_dataset_id()?;
-    let persistent = storage.get_derived_ann_generation(DerivedIndexKind::ClipImage)?;
+    let persistent = storage.ann_manifests(DerivedIndexKind::ClipImage)?;
     if persistent.is_none() {
         ann.require_rebuild(lifecycle);
     }
@@ -508,10 +641,9 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
         Err(TaskError::InvalidCheckpoint(_)) => None,
         result => result?,
     };
-    let contract = model_fingerprint();
     if state
         .as_ref()
-        .is_some_and(|s| s.dataset_id != dataset || s.model_fingerprint != contract)
+        .is_some_and(|s| s.dataset_id != dataset || s.model_fingerprint != build_contract(&s.input))
     {
         ann.resumable_worker.lock().await.take();
         state = None;
@@ -520,7 +652,7 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
         && persistent
             .as_ref()
             .zip(state.as_ref())
-            .is_some_and(|(ready, checkpoint)| ready.generation == checkpoint.generation)
+            .is_some_and(|(ready, checkpoint)| ready.current().generation == checkpoint.generation)
     {
         // A ready manifest can outlive missing/corrupt files. Its published
         // checkpoint must not skip reconstruction or merely clean up inputs.
@@ -537,7 +669,21 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
         ann.resumable_worker.lock().await.take();
         state = None;
     }
-    if state.as_ref().is_none_or(|s| s.phase == "complete") {
+    if let Some(delta) = state.as_ref().and_then(AnnBuildCheckpoint::delta) {
+        if ann.rebuild_required()
+            || persistent.as_ref().is_none_or(|pair| {
+                pair.base.generation != delta.base_generation
+                    || pair.base.covered_epoch != delta.base_epoch
+            })
+        {
+            ann.resumable_worker.lock().await.take();
+            state = None;
+        }
+    }
+    if state
+        .as_ref()
+        .is_none_or(|s| matches!(s.phase.as_str(), "complete" | "retry_full"))
+    {
         if !ann_retry_due(
             storage
                 .get_derived_ann_build_state(DerivedIndexKind::ClipImage)?
@@ -561,42 +707,13 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
             ensure_reader_loaded(app);
             return Ok(ScheduledSliceResult::skipped("ann_reader_loading"));
         }
-        let (epoch, rows, key_bytes, dimensions, model, revision, version) =
-            storage.derived_index_snapshot_for_ann(DerivedIndexKind::ClipImage)?;
-        if dimensions as usize != CLIP_DIMENSIONS
-            || model != CLIP_MODEL_ID
-            || revision != CLIP_VECTOR_SPACE_REVISION
-            || version != CLIP_EMBEDDING_VERSION
-        {
-            return Err("ANN source model contract does not match current CLIP".into());
-        }
-        let mut new = AnnBuildCheckpoint {
-            runtime_generation: Some(db_generation),
-            generation: next_generation_id()?,
-            dataset_id: dataset,
-            encryption_key_id: storage.protected_ann_write_key()?.id.clone(),
-            snapshot_id: hex::encode(rand::random::<[u8; 16]>()),
-            model_fingerprint: contract,
-            covered_epoch: epoch,
-            scan_upper: String::new(),
-            scan_cursor: String::new(),
-            expected_rows: rows,
-            frozen_rows: 0,
-            key_bytes: 0,
-            phase: "freeze".into(),
-            materialized_rows: 0,
-            materialized_key_bytes: 0,
-            flat_checksum: None,
-            graph_bytes: 0,
-            complete: None,
-            previous: None,
-            copy_offset: 0,
+        let freeze = state.as_ref().is_some_and(|s| s.phase == "retry_full");
+        let base = if manual || ann.rebuild_required() || freeze {
+            None
+        } else {
+            persistent.as_ref().map(|pair| &pair.base)
         };
-        // Metadata estimates are used only for memory/size admission. Frozen
-        // counts are established by the paged durable input, not the live DB.
-        let _ = key_bytes;
-        storage.begin_ann_build(&mut new)?;
-        state = Some(new);
+        state = Some(begin_build(&storage, db_generation, dataset, base, freeze)?);
     }
     let mut state = state.unwrap();
     state.runtime_generation = Some(db_generation);
@@ -657,7 +774,13 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
                 io_rest(bytes).await?;
             }
             "hash_flat" => {
-                state.flat_checksum = Some(hash_file(&directory.join(state.flat_name())).await?);
+                let path = directory.join(state.flat_name());
+                if !path.try_exists().map_err(|e| e.to_string())? {
+                    rewind_flat(&mut state);
+                    storage.save_ann_build_checkpoint(&state)?;
+                    return Ok(ScheduledSliceResult::skipped("checkpoint_recovery"));
+                }
+                state.flat_checksum = Some(hash_file(&path).await?);
                 state.phase = if state
                     .complete
                     .as_ref()
@@ -682,9 +805,7 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
                 if slot.is_none() {
                     let flat = directory.join(state.flat_name());
                     if !flat.is_file() || Some(hash_file(&flat).await?) != state.flat_checksum {
-                        state.phase = "materialize".into();
-                        state.materialized_rows = 0;
-                        state.materialized_key_bytes = 0;
+                        rewind_flat(&mut state);
                         storage.save_ann_build_checkpoint(&state)?;
                         return Ok(ScheduledSliceResult::skipped("checkpoint_recovery"));
                     }
@@ -785,55 +906,8 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
                 }
             }
             "copy_ann" => {
-                let complete = state.complete.as_ref().ok_or("ANN checkpoint missing")?;
-                if !directory.join(&complete.name).is_file() {
-                    state.complete = state.previous.take();
-                    state.phase = "build".into();
-                    state.copy_offset = 0;
-                    storage.save_ann_build_checkpoint(&state)?;
-                    return Ok(ScheduledSliceResult::skipped("checkpoint_recovery"));
-                }
-                let final_path = directory.join(state.ann_name());
-                if final_path.exists() && hash_file(&final_path).await? == complete.checksum {
-                    state.phase = "publish".into();
-                    storage.save_ann_build_checkpoint(&state)?;
-                    return Ok(ScheduledSliceResult::complete(true));
-                }
-                let mut source =
-                    File::open(directory.join(&complete.name)).map_err(|e| e.to_string())?;
-                let target = directory.join(format!(".{}.partial", state.ann_name()));
-                if state.copy_offset > source.metadata().map_err(|e| e.to_string())?.len()
-                    || fs::metadata(&target).map_or(true, |m| m.len() < state.copy_offset)
-                {
-                    state.copy_offset = 0;
-                }
-                let mut output = fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(state.copy_offset == 0)
-                    .open(&target)
-                    .map_err(|e| e.to_string())?;
-                source
-                    .seek(SeekFrom::Start(state.copy_offset))
-                    .map_err(|e| e.to_string())?;
-                output
-                    .seek(SeekFrom::Start(state.copy_offset))
-                    .map_err(|e| e.to_string())?;
-                let mut buffer = vec![0u8; IO_CHUNK_BYTES];
-                let count = source.read(&mut buffer).map_err(|e| e.to_string())?;
-                output
-                    .write_all(&buffer[..count])
-                    .and_then(|_| output.sync_all())
-                    .map_err(|e| e.to_string())?;
-                state.copy_offset += count as u64;
-                if count == 0 {
-                    drop(output);
-                    fs::rename(target, directory.join(state.ann_name()))
-                        .map_err(|e| e.to_string())?;
-                    state.phase = "publish".into();
-                }
+                promote_graph(&mut state, &directory).await?;
                 storage.save_ann_build_checkpoint(&state)?;
-                io_rest(count as u64).await?;
             }
             "publish" => {
                 if storage
@@ -852,12 +926,28 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
                 policy::check_current()?;
                 // Validation and all large I/O have finished. Only mmap setup,
                 // the manifest transaction and reader switch enter this guard.
-                let reader = open_generation_validated(
+                let mut reader = open_generation_validated(
                     &data_dir,
                     manifest,
                     storage.protected_ann_resume_key(&state.encryption_key_id)?,
                 )
                 .map_err(|error| error.into_parts().0)?;
+                if let Some(delta) = state.delta() {
+                    let Some(current) = ann.pin_generation() else {
+                        ensure_reader_loaded(app);
+                        return Ok(ScheduledSliceResult::skipped("ann_reader_loading"));
+                    };
+                    let base = current
+                        .base
+                        .as_ref()
+                        .map_or_else(|| Arc::clone(&current), |b| Arc::clone(&b.reader));
+                    if base.manifest.generation != delta.base_generation
+                        || base.manifest.covered_epoch != delta.base_epoch
+                    {
+                        return Err(TaskError::Paused("ANN_base_changed"));
+                    }
+                    reader.attach_base(&storage, base)?;
+                }
                 let _publish = storage.derived_generation_publish_guard();
                 policy::check_current()?;
                 if storage.db_generation() != db_generation
@@ -880,6 +970,16 @@ async fn run_unit(app: &AppHandle, manual: bool) -> Result<ScheduledSliceResult,
                 if !storage.cleanup_ann_inputs(&state)? {
                     state.phase = "complete".into();
                     storage.save_ann_build_checkpoint(&state)?;
+                    // The manifest is durable and queryable. These are private
+                    // scratch names, never the active or pinned reader files.
+                    for file in [state.complete.as_ref(), state.previous.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if check_checkpoint_name(&state, &file.name) {
+                            let _ = fs::remove_file(directory.join(&file.name));
+                        }
+                    }
                     return Ok(ScheduledSliceResult::complete(false));
                 }
             }
@@ -903,6 +1003,7 @@ mod tests {
 
     fn state() -> AnnBuildCheckpoint {
         AnnBuildCheckpoint {
+            input: AnnInput::Frozen,
             runtime_generation: Some(0),
             generation: 7,
             dataset_id: "test".into(),
@@ -932,6 +1033,44 @@ mod tests {
             }),
             copy_offset: 5,
         }
+    }
+
+    #[test]
+    fn interrupted_stream_restarts_with_frozen_input_instead_of_publishing_a_short_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::test_storage_with_schema(dir.path().into());
+        let mut planned = state();
+        planned.dataset_id = storage.processing_dataset_id().unwrap();
+        planned.encryption_key_id = storage.protected_ann_write_key().unwrap().id.clone();
+        planned.input = AnnInput::Snapshot;
+        rewind_flat(&mut planned);
+        storage.begin_ann_build(&mut planned).unwrap();
+        // All planned subjects have disappeared before the next page.
+        materialize_page(&storage, &mut planned, dir.path()).unwrap();
+        let restored = storage.ann_build_checkpoint().unwrap().unwrap();
+        assert_eq!(restored.phase, "retry_full");
+        assert!(!dir.path().join(restored.flat_name()).exists());
+        assert!(!dir
+            .path()
+            .join(format!(".{}.partial", restored.flat_name()))
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn graph_promotion_resumes_after_rename_without_writing_a_second_graph() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let mut state = state();
+        state.phase = "copy_ann".into();
+        let source = dir.join(&state.complete.as_ref().unwrap().name);
+        fs::write(&source, b"graph").unwrap();
+        let mut interrupted = state.clone();
+        promote_graph(&mut state, dir).await.unwrap();
+        assert_eq!(state.phase, "publish");
+        assert!(!source.exists());
+        promote_graph(&mut interrupted, dir).await.unwrap();
+        assert_eq!(interrupted.phase, "publish");
+        assert_eq!(fs::read(dir.join(state.ann_name())).unwrap(), b"graph");
     }
 
     #[tokio::test]

@@ -41,6 +41,57 @@ fn config(storage: &StorageState) -> RecapConfig {
 }
 
 #[test]
+fn recap_cleanup_retries_failed_batches_and_preserves_live_and_prepared_rows() {
+    let mut fixture = fixture();
+    let (dir, storage, broker) = fixture.parts();
+    let stage = &storage.processing_stage;
+    stage
+        .put_recap(storage, "config", &json!({"live":true}), &[])
+        .unwrap();
+    let conn = Connection::open(dir.join(STAGING_FILE)).unwrap();
+    // The broker no longer knows these IDs. A failed local commit must
+    // leave its batch and the usage counter intact for a later pass.
+    conn.execute_batch(
+        "WITH RECURSIVE entries(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM entries WHERE n<70)
+         INSERT INTO recap_objects
+         SELECT printf('%064x',n), 'test', printf('evidence:%d',n),'{}',zeroblob(1024),
+            printf('%064x',n),'hash',CASE WHEN n=70 THEN 'staged' ELSE 'active' END,n FROM entries;
+         CREATE TRIGGER fail_cleanup BEFORE DELETE ON recap_objects WHEN OLD.created=7
+         BEGIN SELECT RAISE(ABORT,'interrupted cleanup'); END;",
+    )
+    .unwrap();
+    let totals = || {
+        conn.query_row(
+        "SELECT count(*),sum(length(payload)),(SELECT payload_bytes FROM staging_usage) FROM recap_objects",
+        [], |r|Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?))
+    ).unwrap()
+    };
+    let before = totals();
+    assert!(stage.reap_recap_objects(storage).is_err());
+    assert_eq!(totals(), before);
+    conn.execute_batch("DROP TRIGGER fail_cleanup").unwrap();
+    broker.online.store(false, Ordering::SeqCst);
+    assert!(stage.reap_recap_objects(storage).is_err());
+    assert_eq!(totals(), before);
+    broker.online.store(true, Ordering::SeqCst);
+    stage.reap_recap_objects(storage).unwrap();
+    assert_eq!(totals(), (2, before.1 - 69 * 1024, before.2 - 69 * 1024));
+    assert_eq!(
+        stage.get_recap::<Value>(storage, "config").unwrap(),
+        Some(json!({"live":true}))
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT slot FROM recap_objects WHERE state='staged'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "evidence:70"
+    );
+}
+
+#[test]
 fn recap_consumer_completion_preserves_all_other_consumers_and_its_own_context() {
     let mut fixture = fixture();
     let (dir, storage, broker) = fixture.parts();

@@ -428,6 +428,300 @@ fn chunk_range_corruption_is_rejected_and_probe_batches_are_bounded() {
 }
 
 #[test]
+fn recent_ocr_is_atomic_and_searchable_before_during_and_after_folding() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("recent.db");
+    let open = || {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA key=\"x'{}'\"; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+            hex::encode([11; 32])
+        ))
+        .unwrap();
+        c
+    };
+    let conn = open();
+    legacy(&conn);
+    ensure_schema(&conn).unwrap();
+    let hashes = vec!["01".repeat(32), "02".repeat(32), "ff".repeat(32)];
+    let mut expected = [
+        large(),
+        RoaringBitmap::from_iter([12, 47]),
+        RoaringBitmap::new(),
+    ];
+    for (hash, bitmap) in hashes.iter().zip(&expected) {
+        write(&conn, hash, bitmap);
+    }
+    let append = |conn: &Connection, n: u32| {
+        // Interleave enough other terms to leave a partially folded
+        // generation after crossing the limit.
+        let input = hashes
+            .iter()
+            .map(|hash| (hash.clone(), RoaringBitmap::from_iter([n, 42])))
+            .chain((0..48u8).map(|i| (hex::encode([i + 4; 32]), RoaringBitmap::from_iter([n]))))
+            .collect();
+        BlindIndex::open(conn)
+            .unwrap()
+            .append_recent(input, &RoaringBitmap::from_iter([n]))
+            .unwrap();
+    };
+    let check = |c: &Connection, want: &[RoaringBitmap]| {
+        let index = BlindIndex::open(c).unwrap();
+        let mut got = index.probe(&hashes).unwrap().postings;
+        got.sort_by(|a, b| a.hash.cmp(&b.hash));
+        let frequencies: std::collections::BTreeMap<_, _> =
+            index.cardinalities(&hashes).unwrap().into_iter().collect();
+        assert_eq!(got.len(), 3);
+        for ((hash, ids), probe) in hashes.iter().zip(want).zip(got) {
+            assert_eq!(*hash, probe.hash);
+            assert_eq!(frequencies[hash], ids.len());
+            assert_eq!(probe.bytes, ids.serialized_size());
+            let merged = index
+                .read_probed(hash, probe.chunked, probe.recent.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(merged.bitmap, *ids);
+        }
+    };
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        append(&tx, 1234);
+        tx.rollback().unwrap();
+    }
+    assert!(object(&conn, "blind_bitmap_recent").unwrap().is_none());
+    let start = 4 << SHARD_BITS;
+    let tx = conn.unchecked_transaction().unwrap();
+    for i in 0..256 {
+        append(&tx, start + i);
+        for ids in &mut expected {
+            ids.insert(start + i);
+        }
+    }
+    tx.commit().unwrap();
+    drop(conn);
+    let conn = open();
+    ensure_schema(&conn).unwrap();
+    check(&conn, &expected);
+    let guard = object(&conn, "blind_bitmap_index").unwrap().unwrap().1;
+    assert!(!guard.contains(LEGACY_GUARD) && guard.contains(RECENT_GUARD));
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        append(&tx, u32::MAX);
+        tx.rollback().unwrap();
+    }
+    check(&conn, &expected);
+    let tx = conn.unchecked_transaction().unwrap();
+    append(&tx, u32::MAX);
+    append(&tx, start);
+    tx.commit().unwrap();
+    assert!(conn
+        .query_row(
+            "SELECT min(id)<0 AND max(id)>0 AND count(*)<=256 FROM blind_bitmap_recent",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+    for ids in &mut expected {
+        ids.insert(u32::MAX);
+    }
+    check(&conn, &expected);
+    let tx = conn.unchecked_transaction().unwrap();
+    let index = BlindIndex::open(&tx).unwrap();
+    let deleted = RoaringBitmap::from_iter([start, start + 32, u32::MAX]);
+    index
+        .forget_recent_rows(&deleted.iter().map(i64::from).collect::<Vec<_>>())
+        .unwrap();
+    for (h, ids) in hashes.iter().zip(&mut expected) {
+        index
+            .remove(h, &deleted, &mut MutationStats::default())
+            .unwrap();
+        *ids -= &deleted;
+    }
+    tx.commit().unwrap();
+    check(&conn, &expected);
+    BlindIndex::open(&conn).unwrap().drain_recent().unwrap();
+    check(&conn, &expected);
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM blind_bitmap_recent", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn long_line_buffers_two_pages_and_commits_remaining_postings_atomically() {
+    let conn = fixture();
+    let hashes: Vec<_> = (0..145).map(|i| format!("{i:064x}")).collect();
+    let append = |conn: &Connection, id| {
+        let ids = RoaringBitmap::from_iter([id]);
+        BlindIndex::open(conn)
+            .unwrap()
+            .append_recent(
+                hashes.iter().map(|h| (h.clone(), ids.clone())).collect(),
+                &ids,
+            )
+            .unwrap();
+    };
+    let tx = conn.unchecked_transaction().unwrap();
+    append(&tx, 63);
+    tx.commit().unwrap();
+    let (pages, inline) = conn
+        .query_row(
+            "SELECT count(*), (SELECT count(*) FROM blind_bitmap_inline) FROM blind_bitmap_recent",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap();
+    assert_eq!((pages, inline), (2, 17));
+    let tx = conn.unchecked_transaction().unwrap();
+    append(&tx, 64);
+    tx.rollback().unwrap();
+    let check = |expected: &RoaringBitmap| {
+        let index = BlindIndex::open(&conn).unwrap();
+        let probes = index.probe(&hashes).unwrap();
+        assert_eq!(probes.postings.len(), hashes.len());
+        for p in probes.postings {
+            assert_eq!(
+                &index
+                    .read_probed(&p.hash, p.chunked, p.recent.as_ref())
+                    .unwrap()
+                    .unwrap()
+                    .bitmap,
+                expected
+            );
+        }
+    };
+    check(&RoaringBitmap::from_iter([63]));
+    let tx = conn.unchecked_transaction().unwrap();
+    append(&tx, 64);
+    tx.commit().unwrap();
+    BlindIndex::open(&conn).unwrap().drain_recent().unwrap();
+    check(&RoaringBitmap::from_iter([63, 64]));
+}
+
+#[test]
+fn compacted_prefixes_merge_with_recent_and_base_postings_through_eviction_and_deletion() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("buckets.db");
+    let open = || {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA key=\"x'{}'\"; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+            hex::encode([12; 32])
+        ))
+        .unwrap();
+        c
+    };
+    let conn = open();
+    legacy(&conn);
+    ensure_schema(&conn).unwrap();
+    // All terms share a prefix, including an absent term. After sorting,
+    // each term occupies four full pages of aligned IDs.
+    let hashes: Vec<_> = (0..64).map(|n| format!("ff80{n:060x}")).collect();
+    let missing = format!("ff80{:060x}", 64);
+    let append = |c: &Connection, n: u32| {
+        let ids = RoaringBitmap::from_iter([n, n + 63]);
+        BlindIndex::open(c)
+            .unwrap()
+            .append_recent(
+                hashes.iter().map(|h| (h.clone(), ids.clone())).collect(),
+                &ids,
+            )
+            .unwrap();
+    };
+    let reader = open();
+    let initial = BlindIndex::open(&reader).unwrap();
+    assert_eq!(initial.recent, RecentLayout::Empty);
+    let tx = conn.unchecked_transaction().unwrap();
+    for i in 0..256 {
+        append(&tx, 64 * i);
+    }
+    tx.commit().unwrap();
+    assert_eq!(initial.cardinalities(&hashes[..1]).unwrap()[0].1, 512);
+    let old = BlindIndex::open(&reader).unwrap();
+    assert_eq!(old.recent, RecentLayout::Pages);
+    // Five folds exceed the bucket limit and publish one whole term.
+    let tx = conn.unchecked_transaction().unwrap();
+    for i in 256..261 {
+        append(&tx, 64 * i);
+    }
+    tx.commit().unwrap();
+    let mut expected: RoaringBitmap = (0..261).flat_map(|n| [64 * n, 64 * n + 63]).collect();
+    for hash in &hashes[62..] {
+        assert_eq!(initial.read(hash, false).unwrap().unwrap().bitmap, expected);
+        assert_eq!(old.read(hash, false).unwrap().unwrap().bitmap, expected);
+    }
+    drop(reader);
+    drop(conn);
+    let conn = open();
+    ensure_schema(&conn).unwrap();
+    let index = BlindIndex::open(&conn).unwrap();
+    assert_eq!(index.recent, RecentLayout::Buckets);
+    assert!(index.read(&missing, false).unwrap().is_none());
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM blind_bitmap_inline", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    // Clear a full group and individual bits from the three posting sources.
+    let removed = RoaringBitmap::from_iter([0, 64, 127, 255 * 64, 260 * 64]);
+    let remove = |tx: &Connection| {
+        let index = BlindIndex::open(tx).unwrap();
+        index
+            .forget_recent_rows(&removed.iter().map(i64::from).collect::<Vec<_>>())
+            .unwrap();
+        for hash in &hashes {
+            index
+                .remove(hash, &removed, &mut MutationStats::default())
+                .unwrap();
+        }
+    };
+    let tx = conn.unchecked_transaction().unwrap();
+    remove(&tx);
+    tx.rollback().unwrap();
+    assert_eq!(
+        index.read(&hashes[62], false).unwrap().unwrap().bitmap,
+        expected
+    );
+    let tx = conn.unchecked_transaction().unwrap();
+    remove(&tx);
+    tx.commit().unwrap();
+    expected -= &removed;
+    let check = || {
+        let index = BlindIndex::open(&conn).unwrap();
+        let probes = index.probe(&hashes).unwrap();
+        assert_eq!(probes.postings.len(), hashes.len());
+        let counts = index.cardinalities(&hashes).unwrap();
+        assert_eq!(counts.len(), hashes.len());
+        assert!(counts.iter().all(|(_, n)| *n == expected.len()));
+        for p in probes.postings {
+            assert_eq!(
+                index
+                    .read_probed(&p.hash, p.chunked, p.recent.as_ref())
+                    .unwrap()
+                    .unwrap()
+                    .bitmap,
+                expected
+            );
+        }
+    };
+    check();
+    index.drain_recent().unwrap();
+    check();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM blind_bitmap_buckets", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    conn.execute_batch("DROP INDEX blind_bucket_bounds")
+        .unwrap();
+    assert!(ensure_schema(&conn).is_err());
+}
+
+#[test]
 fn encrypted_snapshot_reopens_with_equivalent_postings() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("source.db");
@@ -463,7 +757,7 @@ fn encrypted_snapshot_reopens_with_equivalent_postings() {
 
 #[test]
 fn crash_recovery_preserves_format_and_posting_transaction_boundaries() {
-    for operation in ["schema", "posting"] {
+    for operation in ["schema", "posting", "recent", "buckets"] {
         for committed in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("crash.db");
@@ -472,7 +766,7 @@ fn crash_recovery_preserves_format_and_posting_transaction_boundaries() {
                 legacy(&conn);
                 conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
                     .unwrap();
-                if operation == "posting" {
+                if operation != "schema" {
                     ensure_schema(&conn).unwrap();
                     conn.execute(
                         "INSERT INTO blind_bitmap_inline VALUES('cold',?1)",
@@ -511,7 +805,43 @@ fn crash_recovery_preserves_format_and_posting_transaction_boundaries() {
                 if committed {
                     expected.insert(u32::MAX);
                 }
-                assert_posting(&conn, "cold", &expected, committed);
+                if operation == "buckets" {
+                    ensure_schema(&conn).unwrap();
+                    let index = BlindIndex::open(&conn).unwrap();
+                    assert_eq!(
+                        index.recent,
+                        if committed {
+                            RecentLayout::Buckets
+                        } else {
+                            RecentLayout::Empty
+                        }
+                    );
+                    let hit = index.read(&"a1".repeat(32), false).unwrap();
+                    assert_eq!(
+                        hit.map(|p| p.bitmap),
+                        committed.then(|| (0..257).map(|i| i * 64).collect())
+                    );
+                    assert_posting(&conn, "cold", &large(), false);
+                } else if operation == "recent" {
+                    ensure_schema(&conn).unwrap();
+                    let index = BlindIndex::open(&conn).unwrap();
+                    assert_eq!(
+                        index.recent,
+                        if committed {
+                            RecentLayout::Pages
+                        } else {
+                            RecentLayout::Empty
+                        }
+                    );
+                    let hit = index.read(&"a1".repeat(32), false).unwrap();
+                    assert_eq!(
+                        hit.map(|posting| posting.bitmap),
+                        committed.then(|| RoaringBitmap::from_iter([0, 1, 63, 64, u32::MAX]))
+                    );
+                    assert_posting(&conn, "cold", &large(), false);
+                } else {
+                    assert_posting(&conn, "cold", &expected, committed);
+                }
                 let marker: String = conn
                     .query_row("SELECT value FROM marker WHERE id=1", [], |r| r.get(0))
                     .unwrap();
@@ -533,8 +863,40 @@ fn crash_child() {
     conn.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL")
         .unwrap();
     let tx = conn.unchecked_transaction().unwrap();
-    if std::env::var("CARBONPAPER_BLIND_CRASH_OP").unwrap() == "schema" {
+    let operation = std::env::var("CARBONPAPER_BLIND_CRASH_OP").unwrap();
+    if operation == "schema" {
         ensure_schema(&tx).unwrap();
+    } else if operation == "buckets" {
+        tx.execute("UPDATE marker SET value='after' WHERE id=1", [])
+            .unwrap();
+        // Different 64-row groups keep the page full through rotation.
+        for i in 0..257 {
+            let ids = RoaringBitmap::from_iter([64 * i]);
+            let input = (0..64)
+                .map(|n| {
+                    let mut key = [0xa1; 32];
+                    key[31] -= n;
+                    (hex::encode(key), ids.clone())
+                })
+                .collect();
+            BlindIndex::open(&tx)
+                .unwrap()
+                .append_recent(input, &ids)
+                .unwrap();
+        }
+    } else if operation == "recent" {
+        tx.execute("UPDATE marker SET value='after' WHERE id=1", [])
+            .unwrap();
+        let index = BlindIndex::open(&tx).unwrap();
+        let ids = RoaringBitmap::from_iter([0, 1, 63, 64]);
+        index
+            .append_recent([("a1".repeat(32), ids.clone())].into(), &ids)
+            .unwrap();
+        let ids = RoaringBitmap::from_iter([u32::MAX]);
+        BlindIndex::open(&tx)
+            .unwrap()
+            .append_recent([("a1".repeat(32), ids.clone())].into(), &ids)
+            .unwrap();
     } else {
         tx.execute("UPDATE marker SET value='after' WHERE id=1", [])
             .unwrap();

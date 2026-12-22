@@ -67,6 +67,27 @@ pub fn checkpoint(conn: &Connection) -> rusqlite::Result<()> {
     conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
 }
 
+/// The two maintenance loops run about every 30 seconds. Let a few passes
+/// share the latest version of frequently overwritten queue pages. FULL
+/// commits, the 512-frame auto-checkpoint and explicit revocations are
+/// independent of this passive checkpoint. Publish file shrinkage promptly.
+#[derive(Default)]
+pub struct MaintenanceCheckpoint {
+    skipped: std::cell::Cell<u8>,
+}
+
+impl MaintenanceCheckpoint {
+    pub fn run(&self, conn: &Connection, reclaimed: bool) -> rusqlite::Result<()> {
+        if !reclaimed && self.skipped.get() < 3 {
+            self.skipped.set(self.skipped.get() + 1);
+            return Ok(());
+        }
+        checkpoint(conn)?;
+        self.skipped.set(0);
+        Ok(())
+    }
+}
+
 /// Explicit revocations are already durable. Reclaim stale frames promptly
 /// when possible, without turning a busy reader into a failed revocation.
 pub fn trim_after_revocation(conn: &Connection) {

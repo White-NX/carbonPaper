@@ -204,6 +204,9 @@ fn construction_percent(checkpoint: &AnnBuildCheckpoint, built: u64) -> Option<f
                 checkpoint.expected_rows.max(checkpoint.frozen_rows),
             )
         }
+        "materialize" if !matches!(checkpoint.input, crate::storage::AnnInput::Frozen) => {
+            50.0 * fraction(checkpoint.materialized_rows, checkpoint.frozen_rows)
+        }
         "materialize" => {
             25.0 + 25.0 * fraction(checkpoint.materialized_rows, checkpoint.frozen_rows)
         }
@@ -223,7 +226,7 @@ fn is_recovery_checkpoint(
     published_generation: Option<u64>,
 ) -> bool {
     checkpoint.dataset_id == dataset
-        && checkpoint.model_fingerprint == super::resumable::model_fingerprint()
+        && checkpoint.model_fingerprint == super::resumable::build_contract(&checkpoint.input)
         && !matches!(checkpoint.phase.as_str(), "cleanup" | "complete")
         && published_generation != Some(checkpoint.generation)
 }
@@ -365,6 +368,7 @@ mod tests {
 
     fn checkpoint() -> AnnBuildCheckpoint {
         AnnBuildCheckpoint {
+            input: crate::storage::AnnInput::Frozen,
             runtime_generation: Some(0),
             generation: 7,
             dataset_id: "fixture".into(),

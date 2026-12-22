@@ -432,7 +432,9 @@ impl ArchiveReader {
         let probes = index.probe(&hashes.into_iter().collect::<Vec<_>>())?;
         let mut candidates = RoaringBitmap::new();
         for probe in probes.postings {
-            if let Some(posting) = index.read(&probe.hash, probe.chunked)? {
+            if let Some(posting) =
+                index.read_probed(&probe.hash, probe.chunked, probe.recent.as_ref())?
+            {
                 candidates |= posting.bitmap;
             }
         }

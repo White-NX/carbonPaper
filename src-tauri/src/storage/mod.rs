@@ -28,6 +28,8 @@ mod encryption;
 mod image_archive;
 mod image_io;
 mod initialization;
+#[cfg(all(test, windows))]
+mod io_benchmark;
 mod layout;
 mod link_scoring;
 pub mod migration;
@@ -63,7 +65,7 @@ mod vector_blocks;
 mod vector_query_metrics;
 pub(crate) mod wire_time;
 
-pub(crate) use ann_build::{AnnBuildCheckpoint, AnnCheckpointFile};
+pub(crate) use ann_build::{AnnBuildCheckpoint, AnnCheckpointFile, AnnInput};
 pub use background_scheduler::BackgroundTaskState;
 pub(crate) use classification::{ClassificationFeedback, ClassificationLease};
 pub(crate) use clip_chronological::{ClipChronologicalHit, ClipChronologicalRequest};

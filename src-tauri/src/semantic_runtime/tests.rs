@@ -7,13 +7,22 @@ fn insufficient_cold_start_memory_defers_before_a_worker_is_created_and_is_not_a
     assert!(matches!(
         state.check_initial_model_memory(
             session,
-            Some(crate::semantic_metrics::MEMORY_RESERVE_BYTES)
+            Some(crate::semantic_metrics::AvailableMemory {
+                physical_bytes: crate::semantic_metrics::MEMORY_RESERVE_BYTES,
+                commit_bytes: u64::MAX,
+            })
         ),
         Err(TaskError::Paused("waiting_for_memory"))
     ));
     assert!(state.inner.lock().unwrap().process.is_none());
     assert!(state
-        .check_initial_model_memory(session, Some(u64::MAX))
+        .check_initial_model_memory(
+            session,
+            Some(crate::semantic_metrics::AvailableMemory {
+                physical_bytes: u64::MAX,
+                commit_bytes: u64::MAX,
+            })
+        )
         .is_ok());
     assert!(matches!(
         semantic_worker_error("memory_pressure", "ignored diagnostic".into()),
@@ -923,4 +932,169 @@ fn external_background_leases_are_counted_and_released_on_drop() {
     assert!(state.external_background_waiting());
     drop(second);
     assert!(!state.external_background_waiting());
+}
+
+fn delayed_reclamation_worker(delay_ms: u64) -> Arc<SemanticMlChild> {
+    use std::io::Read;
+    let mut response = Vec::new();
+    crate::ml_protocol::write_response(
+        &mut response,
+        &MlResponse::SemanticStatus {
+            request_id: 1,
+            provider: MlProvider::Cpu,
+            loaded_model: None,
+            model_id: None,
+            model_revision: None,
+            model_fingerprint: None,
+            resident_sessions: Vec::new(),
+        },
+    )
+    .unwrap();
+    // A real framed pipe with controllable cleanup latency; no ONNX model,
+    // archive, elevation, or actual system memory pressure is involved.
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$inputPipe = [Console]::OpenStandardInput()
+$outputPipe = [Console]::OpenStandardOutput()
+function Read-Exact([byte[]] $buffer) {
+    $offset = 0
+    while ($offset -lt $buffer.Length) {
+        $read = $inputPipe.Read($buffer, $offset, $buffer.Length - $offset)
+        if ($read -eq 0) { throw 'request pipe closed' }
+        $offset += $read
+    }
+}
+$outputPipe.WriteByte(127)
+$outputPipe.Flush()
+$header = [byte[]]::new(4)
+Read-Exact $header
+$request = [byte[]]::new([BitConverter]::ToUInt32($header, 0))
+Read-Exact $request
+[Threading.Thread]::Sleep([int]$env:CARBONPAPER_TEST_RECLAIM_DELAY_MS)
+$hex = $env:CARBONPAPER_TEST_RECLAIM_RESPONSE
+$bytes = [byte[]]::new($hex.Length / 2)
+for ($i = 0; $i -lt $bytes.Length; $i++) {
+    $bytes[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16)
+}
+$outputPipe.Write($bytes, 0, $bytes.Length)
+$outputPipe.Flush()
+while ($inputPipe.ReadByte() -ge 0) {}
+"#;
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("CARBONPAPER_TEST_RECLAIM_DELAY_MS", delay_ms.to_string())
+        .env("CARBONPAPER_TEST_RECLAIM_RESPONSE", hex::encode(response))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let job = assign_kill_on_close_job(&child).unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = [0];
+    stdout
+        .read_exact(&mut ready)
+        .expect("synthetic worker startup");
+    assert_eq!(ready, [127]);
+    Arc::new(SemanticMlChild {
+        provider: MlProvider::Cpu,
+        supported_models: vec![MlSemanticModel::MinilmL12],
+        child: Mutex::new(child),
+        stdin: Mutex::new(BufWriter::new(stdin)),
+        stdout: Mutex::new(stdout),
+        request_lock: Mutex::new(()),
+        _job: job,
+    })
+}
+
+fn runtime_with_reclamation_worker(process: &Arc<SemanticMlChild>) -> Arc<SemanticRuntimeState> {
+    let state = Arc::new(SemanticRuntimeState::new());
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.process = Some(process.clone());
+        inner.loaded_model = Some(MlSemanticModel::MinilmL12);
+        inner.resident_sessions = vec![MlSemanticSession::MinilmL12];
+        inner.state = "ready".into();
+    }
+    state
+}
+
+async fn wait_for_reclamation(state: &SemanticRuntimeState) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.is_reclaiming() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reclamation must finish or release its worker");
+}
+
+#[tokio::test]
+async fn ordinary_reclamation_over_500ms_keeps_the_worker_and_does_not_block_the_scheduler() {
+    let process = delayed_reclamation_worker(650);
+    let state = runtime_with_reclamation_worker(&process);
+    let started = Instant::now();
+    state.reclaim_idle_model(true).await;
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(state.is_reclaiming());
+    wait_for_reclamation(&state).await;
+    assert!(
+        process.is_running(),
+        "ordinary cleanup must not cold-restart every model"
+    );
+    assert!(state.resident_sessions().is_empty());
+    let inner = state.inner.lock().unwrap();
+    assert!(inner.last_reclaim_elapsed_ms.unwrap() >= 650.0);
+    assert_eq!(inner.failure_count, 0);
+    assert!(inner
+        .process
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &process)));
+    drop(inner);
+
+    let lease = ExecutionLease::new("semantic_index", ExecutionProfile::Idle, 100);
+    let automatic = background_policy::EXECUTION
+        .scope(lease, async {
+            RequestWatch::new(Instant::now() + Duration::from_secs(5))
+        })
+        .await;
+    assert!(matches!(
+        state.check_cold_retry(MlProvider::Cpu, MlSemanticSession::MinilmL12, &automatic),
+        Err(TaskError::Paused("waiting_for_memory"))
+    ));
+    let manual = RequestWatch::new(Instant::now() + Duration::from_secs(5));
+    assert!(state
+        .check_cold_retry(MlProvider::Cpu, MlSemanticSession::MinilmL12, &manual)
+        .is_ok());
+    state.stop();
+}
+
+#[tokio::test]
+async fn priority_waiter_preempts_stuck_reclamation_and_preserves_the_cold_recovery_gate() {
+    let process = delayed_reclamation_worker(10_000);
+    let state = runtime_with_reclamation_worker(&process);
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.resident_sessions = vec![MlSemanticSession::BgeRerankerV2M3];
+        inner.loaded_model = Some(MlSemanticModel::BgeRerankerV2M3);
+        inner.last_used = Instant::now() - Duration::from_secs(301);
+    }
+    state.reclaim_idle_model(false).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let manual = RequestWatch::new(Instant::now() + Duration::from_secs(5));
+    let waiter = state.priority_waiter(&manual);
+    let started = Instant::now();
+    wait_for_reclamation(&state).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!process.is_running());
+    assert!(state.memory_recovery.lock().unwrap().is_active());
+    assert!(
+        state.request_gate.try_lock().is_ok(),
+        "the exact old reader must be drained before handoff"
+    );
+    assert_eq!(state.inner.lock().unwrap().failure_count, 0);
+    drop(waiter);
+    assert_eq!(state.priority_waiting.load(Ordering::SeqCst), 0);
 }

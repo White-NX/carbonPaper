@@ -7,6 +7,7 @@
 use crate::background_activity::{self, WorkSource};
 use crate::credential_manager::CredentialManagerState;
 use crate::idle::IdleState;
+use crate::ml_protocol::MlSemanticSession;
 use crate::semantic_runtime::SemanticRuntimeState;
 use crate::storage::{BackgroundTaskState, DerivedIndexKind, StorageState};
 use crate::task_error::TaskError;
@@ -76,6 +77,15 @@ impl BackgroundTaskKind {
             Self::ClipIndex => Some(CLIP_AUTO_QUANTUM),
             Self::SemanticIndex => Some(MINILM_AUTO_QUANTUM),
             Self::SmartCluster | Self::AnnBuild | Self::RecapIndex => None,
+        }
+    }
+
+    const fn semantic_session(self) -> Option<MlSemanticSession> {
+        match self {
+            Self::SemanticIndex | Self::RecapIndex => Some(MlSemanticSession::MinilmL12),
+            Self::ClipIndex => Some(MlSemanticSession::ChineseClipImage),
+            Self::SmartCluster => Some(MlSemanticSession::BgeRerankerV2M3),
+            Self::AnnBuild => None,
         }
     }
 }
@@ -268,6 +278,7 @@ pub fn select_next_runnable_task(
     tasks: &[BackgroundTaskState],
     now_ms: i64,
     aging_limit_ms: i64,
+    resident_sessions: &[MlSemanticSession],
     mut is_runnable: impl FnMut(&BackgroundTaskState) -> bool,
 ) -> Option<(BackgroundTaskKind, bool)> {
     let runnable: Vec<BackgroundTaskState> = tasks
@@ -279,10 +290,27 @@ pub fn select_next_runnable_task(
     // "Process now" is an explicit foreground admission. Once its gates pass,
     // do not make the user wait behind an aged automatic index row; the latter
     // still retains its starvation protection when no such request exists.
+    let preserve_priority = runnable.iter().any(|task| {
+        task.manual_pending || now_ms.saturating_sub(task.ready_since_ms) >= aging_limit_ms
+    });
+    let resident: Vec<BackgroundTaskState> = if preserve_priority {
+        Vec::new()
+    } else {
+        runnable
+            .iter()
+            .filter(|task| {
+                BackgroundTaskKind::parse(&task.task_kind)
+                    .and_then(BackgroundTaskKind::semantic_session)
+                    .is_some_and(|session| resident_sessions.contains(&session))
+            })
+            .cloned()
+            .collect()
+    };
     let kind = runnable
         .iter()
         .find(|task| task.task_kind == TASK_SMART_CLUSTER && task.manual_pending)
         .map(|_| BackgroundTaskKind::SmartCluster)
+        .or_else(|| select_next_task(&resident, now_ms, aging_limit_ms))
         .or_else(|| select_next_task(&runnable, now_ms, aging_limit_ms))?;
     let manual = runnable
         .iter()
@@ -661,7 +689,19 @@ pub(crate) fn gate_reason_for_kind(
                 .runtime
                 .adaptive
                 .admission(app, kind, staged)
-                .err();
+                .err()
+                .or_else(|| {
+                    let semantic = app.state::<Arc<SemanticRuntimeState>>();
+                    kind.semantic_session().and_then(|session| {
+                        // A record with no rerank candidates can finish without
+                        // BGE. Only an in-flight reclamation blocks that pass.
+                        if kind == BackgroundTaskKind::SmartCluster && !semantic.is_reclaiming() {
+                            None
+                        } else {
+                            semantic.background_model_wait_reason(session)
+                        }
+                    })
+                });
             if !matches!(
                 reason,
                 Some("waiting_for_unlock" | "waiting_for_verification")
@@ -1057,15 +1097,12 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
         let manual_generation_at_scan = runtime.manual_request_generation.load(Ordering::SeqCst);
         if should_refresh_backlog(wake_reason) {
             let semantic = app.state::<Arc<SemanticRuntimeState>>().inner().clone();
-            let low_memory = runtime
-                .adaptive
-                .resources
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .latest
-                .available_memory_bytes
-                .is_some_and(|bytes| !background_policy::memory_admits(bytes, 0));
-            semantic.reclaim_idle_model(app.clone(), low_memory).await;
+            // The background sampler may be parked when the queue is empty.
+            // Never shed sessions repeatedly from its old low-memory reading.
+            let memory = crate::semantic_metrics::available_memory();
+            semantic.observe_memory(memory);
+            let low_memory = memory.is_some_and(|memory| !memory.admits(0));
+            semantic.reclaim_idle_model(low_memory).await;
             app.state::<Arc<crate::clip_ann::ClipAnnState>>()
                 .reclaim_builder(low_memory);
             refresh_backlog(&app).await;
@@ -1114,17 +1151,22 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .latest
-            .available_memory_bytes;
+            .available_memory()
+            .map(crate::semantic_metrics::AvailableMemory::minimum);
         let scoring_waits = tasks.iter().any(|task| {
             wait_for_scoring_memory(task, now, available, || {
                 app.state::<Arc<SemanticRuntimeState>>()
-                    .status()
-                    .resident_sessions
+                    .resident_sessions()
                     .contains(&crate::ml_protocol::MlSemanticSession::BgeRerankerV2M3)
             })
         });
-        let selected =
-            select_next_runnable_task(&tasks, now, AUTO_AGING_LIMIT.as_millis() as i64, |task| {
+        let resident_sessions = app.state::<Arc<SemanticRuntimeState>>().resident_sessions();
+        let selected = select_next_runnable_task(
+            &tasks,
+            now,
+            AUTO_AGING_LIMIT.as_millis() as i64,
+            &resident_sessions,
+            |task| {
                 !(scoring_waits && task.task_kind == TASK_SMART_CLUSTER)
                     && BackgroundTaskKind::parse(&task.task_kind).is_some_and(|kind| {
                         gate_reason_for_kind(&app, task.manual_pending, kind).is_none()
@@ -1133,7 +1175,8 @@ async fn scheduler_loop(app: AppHandle, runtime: Arc<SchedulerRuntime>) {
                         || !app
                             .state::<Arc<SemanticRuntimeState>>()
                             .external_background_waiting())
-            });
+            },
+        );
         let (kind, manual) = if let Some(selected) = selected {
             selected
         } else {
@@ -1659,7 +1702,8 @@ mod tests {
             task(TASK_CLIP_INDEX, 0, false, 1),
             task(TASK_SMART_CLUSTER, 900, true, 2),
         ];
-        let selected = select_next_runnable_task(&tasks, 2_000, 1_000, |task| task.manual_pending);
+        let selected =
+            select_next_runnable_task(&tasks, 2_000, 1_000, &[], |task| task.manual_pending);
         assert_eq!(selected, Some((BackgroundTaskKind::SmartCluster, true)));
     }
 
@@ -1670,8 +1714,61 @@ mod tests {
             task(TASK_SMART_CLUSTER, 900, true, 2),
         ];
         assert_eq!(
-            select_next_runnable_task(&tasks, 2_000, 1_000, |_| true),
+            select_next_runnable_task(&tasks, 2_000, 1_000, &[], |_| true),
             Some((BackgroundTaskKind::SmartCluster, true))
+        );
+    }
+
+    #[test]
+    fn resident_preference_yields_to_manual_requests_and_aged_cold_tasks() {
+        let tasks = vec![
+            task(TASK_SEMANTIC_INDEX, 0, false, 1),
+            task(TASK_CLIP_INDEX, 100, false, 2),
+        ];
+        let resident = [MlSemanticSession::ChineseClipImage];
+        assert_eq!(
+            select_next_runnable_task(&tasks, 500, 1_000, &resident, |_| true),
+            Some((BackgroundTaskKind::ClipIndex, false))
+        );
+        assert_eq!(
+            select_next_runnable_task(&tasks, 1_000, 1_000, &resident, |_| true),
+            Some((BackgroundTaskKind::SemanticIndex, false))
+        );
+        let tasks = vec![
+            task(TASK_SEMANTIC_INDEX, 0, true, 1),
+            task(TASK_CLIP_INDEX, 100, false, 2),
+        ];
+        assert_eq!(
+            select_next_runnable_task(&tasks, 500, 1_000, &resident, |_| true),
+            Some((BackgroundTaskKind::SemanticIndex, true))
+        );
+    }
+
+    #[test]
+    fn resident_preference_requires_the_exact_branch_and_never_selects_a_blocked_task() {
+        let tasks = vec![
+            task(TASK_SEMANTIC_INDEX, 0, false, 1),
+            task(TASK_CLIP_INDEX, 100, false, 2),
+        ];
+        assert_eq!(
+            select_next_runnable_task(
+                &tasks,
+                500,
+                1_000,
+                &[MlSemanticSession::ChineseClipText],
+                |_| true
+            ),
+            Some((BackgroundTaskKind::SemanticIndex, false))
+        );
+        assert_eq!(
+            select_next_runnable_task(
+                &tasks,
+                500,
+                1_000,
+                &[MlSemanticSession::ChineseClipImage],
+                |task| task.task_kind != TASK_CLIP_INDEX
+            ),
+            Some((BackgroundTaskKind::SemanticIndex, false))
         );
     }
 

@@ -92,6 +92,7 @@ fn current_epoch(storage: &StorageState) -> u64 {
 fn ann_checkpoint(storage: &StorageState, generation: u64) -> crate::storage::AnnBuildCheckpoint {
     crate::storage::AnnBuildCheckpoint {
         runtime_generation: Some(storage.db_generation()),
+        input: crate::storage::AnnInput::Frozen,
         generation,
         dataset_id: storage.processing_dataset_id().unwrap(),
         encryption_key_id: storage.protected_ann_write_key().unwrap().id.clone(),

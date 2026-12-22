@@ -131,7 +131,7 @@ impl SemanticEngine {
         self.sessions.reclaim(
             Instant::now(),
             None,
-            crate::semantic_metrics::available_memory_bytes,
+            crate::semantic_metrics::available_memory,
         );
     }
 
@@ -355,19 +355,21 @@ impl SemanticEngine {
                 ),
             ));
         }
-        self.sessions.reclaim(
-            Instant::now(),
-            Some(kind),
-            crate::semantic_metrics::available_memory_bytes,
-        );
-        if self.sessions.contains(kind) && self.sessions.prepare(kind, Instant::now(), false) {
-            return Ok((0.0, 0.0));
+        if self.sessions.contains(kind) {
+            self.sessions.reclaim(
+                Instant::now(),
+                Some(kind),
+                crate::semantic_metrics::available_memory,
+            );
+            if self.sessions.prepare(kind, Instant::now(), false) {
+                return Ok((0.0, 0.0));
+            }
         }
         if !self.sessions.make_room_for_load(
             Instant::now(),
             estimated_cold_peak(kind),
             allow_recent_eviction,
-            crate::semantic_metrics::available_memory_bytes,
+            crate::semantic_metrics::available_memory,
         ) {
             return Err(MlError::new(
                 MlErrorKind::MemoryPressure,

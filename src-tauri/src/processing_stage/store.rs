@@ -1,6 +1,6 @@
 //! Metadata indexes and transactional accounting for the local processing inbox.
 use super::{recap, Store};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 
 // "staged" and "active" have the same encoded length, so activation
 // doesn't relocate the ciphertext overflow chain in a rollback-journal DB.
@@ -89,6 +89,56 @@ pub(super) const EXPIRED_INPUTS_SQL: &str = "SELECT task_id FROM (
          )
          ORDER BY expires,task_id LIMIT 128
      )";
+
+// SQLite returns one row per step, even with a multi-page limit.
+const RECLAIM_PAGES: i64 = 256;
+
+pub(super) fn reclaim_pages(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare_cached(&format!("PRAGMA incremental_vacuum({RECLAIM_PAGES})"))?;
+    let mut rows = stmt.query([])?;
+    let mut reclaimed = false;
+    while rows.next()?.is_some() {
+        reclaimed = true;
+    }
+    Ok(reclaimed)
+}
+
+pub(super) fn retire_input(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    retire_payloads(tx, || {
+        tx.execute(
+            "UPDATE staged_inputs SET payload=NULL,state='retired'
+             WHERE task_id=?1 AND (payload IS NOT NULL OR state!='retired')",
+            [id],
+        )
+    })
+}
+
+/// With secure_delete enabled, committing cleared overflow pages and later
+/// filling them from the tail produces two sets of WAL frames. Reclaim a
+/// small, newly freed chain in the same transaction so SQLite journals only
+/// the final contents. The broker has already consumed the grant.
+pub(super) fn retire_payloads(
+    tx: &Transaction<'_>,
+    retire: impl FnOnce() -> rusqlite::Result<usize>,
+) -> rusqlite::Result<()> {
+    let free_pages = || tx.pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0));
+    let before = free_pages()?;
+    if retire()? == 0 {
+        return Ok(());
+    }
+    // Completing the work row can itself free an index page. Requiring
+    // an empty freelist here would disable the entire burst after that.
+    // Only move a complete chain, with at most one old page per new page.
+    // Leave larger backlogs and rollback journals to reconciliation.
+    let after = free_pages()?;
+    if (1..=RECLAIM_PAGES).contains(&after)
+        && before <= after / 2
+        && tx.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))? == "wal"
+    {
+        reclaim_pages(tx)?;
+    }
+    Ok(())
+}
 
 impl Store {
     pub(super) fn drained(&self) -> Result<bool, String> {

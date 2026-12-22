@@ -9,6 +9,20 @@ impl AgentRepository {
         Ok(())
     }
 
+    /// Let small exports share a checkpoint without retaining a
+    /// connection, plaintext source data or keys across passes. FULL sync
+    /// and automatic checkpoints still run. An unsupported hint just leaves
+    /// the default close-time checkpoint in place.
+    pub fn defer_close_checkpoint(self) {
+        if self.needs_close_checkpoint {
+            return;
+        }
+        let _ = self.conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+    }
+
     pub fn reclaim_batch(&mut self) -> Result<bool, String> {
         let tx = db(self.conn.transaction())?;
         let floor:i64=db(tx.query_row("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM agent_metadata WHERE key='floor'),0)",[],|r|r.get(0)))?;
