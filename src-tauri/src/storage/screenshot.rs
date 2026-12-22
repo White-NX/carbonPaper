@@ -903,13 +903,16 @@ impl StorageState {
                 image_path.clone()
             }
         };
+        let thumbnail_start = std::time::Instant::now();
         if let Err(e) = self.generate_thumbnail_from_data(image_data, &final_image_path, &row_key) {
             tracing::warn!("Failed to generate thumbnail during temp save: {}", e);
         }
 
+        let thumbnail_dur = thumbnail_start.elapsed();
+        let wait_start = std::time::Instant::now();
         let mut guard = self.get_connection_named("save_screenshot_temp_bytes")?;
+        let mutex_wait_dur = wait_start.elapsed();
         let conn = guard.as_mut().unwrap();
-        let mutex_wait_dur = fn_start.elapsed() - exists_dur - img_encrypt_dur - file_write_dur;
 
         let t3 = std::time::Instant::now();
         let (metadata_json, process_icon_id) =
@@ -999,8 +1002,8 @@ impl StorageState {
         let total_dur = fn_start.elapsed();
         if total_dur.as_millis() >= 500 {
             tracing::warn!(
-                "[DIAG:DB] save_screenshot_temp_bytes id={} total={:?} (exists_check={:?}, img_encrypt={:?}, file_write={:?}, mutex_wait~={:?}, in_lock={:?})",
-                screenshot_id, total_dur, exists_dur, img_encrypt_dur, file_write_dur, mutex_wait_dur, in_lock_dur
+                "[DIAG:DB] save_screenshot_temp_bytes id={} total={:?} (exists_check={:?}, img_encrypt={:?}, file_write={:?}, thumbnail={:?}, mutex_wait={:?}, in_lock={:?})",
+                screenshot_id, total_dur, exists_dur, img_encrypt_dur, file_write_dur, thumbnail_dur, mutex_wait_dur, in_lock_dur
             );
         }
 

@@ -41,6 +41,7 @@ pub struct Principal {
 
 pub struct Ledger {
     conn: Connection,
+    checkpoint: crate::journal::MaintenanceCheckpoint,
 }
 
 struct StoredTask {
@@ -133,7 +134,10 @@ impl Ledger {
         Self::init_storage_keys(&conn)?;
         Self::init_agent_access(&conn)?;
         accounting::initialize(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            checkpoint: Default::default(),
+        })
     }
 
     /// Compacted revocations and source spans require compatible services.
@@ -891,10 +895,15 @@ impl Ledger {
         db(tx.commit())?;
         // Drain the pragma's result rows: stepping only once reclaims one page,
         // regardless of the requested budget. Immutable grant pins stay intact.
-        let mut vacuum = db(self.conn.prepare("PRAGMA incremental_vacuum(256)"))?;
-        let mut rows = db(vacuum.query([]))?;
-        while db(rows.next())?.is_some() {}
-        db(crate::journal::checkpoint(&self.conn))
+        let mut reclaimed = false;
+        {
+            let mut vacuum = db(self.conn.prepare("PRAGMA incremental_vacuum(256)"))?;
+            let mut rows = db(vacuum.query([]))?;
+            while db(rows.next())?.is_some() {
+                reclaimed = true;
+            }
+        }
+        db(self.checkpoint.run(&self.conn, reclaimed))
     }
 
     /// Elevated install/uninstall runs this after stopping the service. Existing

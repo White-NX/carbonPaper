@@ -15,6 +15,8 @@ const FORMAT_VERSION: &str = "2";
 const LEGACY_GUARD: &str = "carbonpaper_blind_index_v2_required";
 const RECENT_VERSION: &str = "3";
 const RECENT_GUARD: &str = "carbonpaper_blind_index_v3_required";
+const BUCKET_VERSION: &str = "4";
+const BUCKET_GUARD: &str = "carbonpaper_blind_index_v4_required";
 pub(super) const PROMOTION_BYTES: usize = 64 * 1024;
 // Multi-page OCR postings are rewritten on every new capture containing the
 // same bigram. Split those touched by additions earlier, within a per-batch
@@ -105,7 +107,10 @@ pub(super) fn check_supported_format(conn: &Connection) -> Result<(), String> {
             .optional()
             .map_err(|e| error("format compatibility", e))?;
         if let Some(version) = version {
-            if version != FORMAT_VERSION && version != RECENT_VERSION {
+            if !matches!(
+                version.as_str(),
+                FORMAT_VERSION | RECENT_VERSION | BUCKET_VERSION
+            ) {
                 return Err(format!("Unsupported blind index storage format: {version}"));
             }
         }
@@ -125,13 +130,26 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| error("format version", e))?;
     let legacy = object(conn, "blind_bitmap_index")?;
     if let Some(version) = version {
-        let guard = if version == RECENT_VERSION {
+        let buckets = object(conn, "blind_bitmap_buckets")?;
+        if version != BUCKET_VERSION && buckets.is_some() {
+            return Err("Blind index buckets do not match the format marker".into());
+        }
+        let guard = if version == RECENT_VERSION || version == BUCKET_VERSION {
             if !matches!(object(conn, "blind_bitmap_recent")?, Some((kind, _)) if kind=="table")
                 || !matches!(object(conn, "blind_recent_filter")?, Some((kind,_)) if kind=="index")
             {
                 return Err("Blind index is missing recent postings".into());
             }
-            RECENT_GUARD
+            if version == BUCKET_VERSION {
+                if !matches!(buckets, Some((kind,_)) if kind=="table")
+                    || !matches!(object(conn, "blind_bucket_bounds")?, Some((kind,_)) if kind=="index")
+                {
+                    return Err("Blind index is missing posting buckets".into());
+                }
+                BUCKET_GUARD
+            } else {
+                RECENT_GUARD
+            }
         } else if version == FORMAT_VERSION && object(conn, "blind_bitmap_recent")?.is_none() {
             LEGACY_GUARD
         } else {
@@ -160,6 +178,8 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
         "blind_bitmap_chunks",
         "blind_bitmap_recent",
         "blind_recent_filter",
+        "blind_bitmap_buckets",
+        "blind_bucket_bounds",
     ] {
         if object(conn, table)?.is_some() {
             return Err("Incomplete or unrecognized blind index format migration".into());
@@ -248,11 +268,26 @@ pub(super) fn ensure_recap_schema(conn: &Connection) -> Result<(), String> {
     ).map_err(|e| error("create recap postings", e))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecentLayout {
+    // Legacy tables, recaps and the exclusive repair scan have no delta.
+    Disabled,
+    Empty,
+    Pages,
+    Buckets,
+}
+
+impl RecentLayout {
+    fn has_pages(self) -> bool {
+        matches!(self, Self::Pages | Self::Buckets)
+    }
+}
+
 pub(super) struct BlindIndex<'a> {
     conn: &'a Connection,
     v2: bool,
     recap: bool,
-    recent: bool,
+    recent: RecentLayout,
 }
 
 impl<'a> BlindIndex<'a> {
@@ -264,16 +299,23 @@ impl<'a> BlindIndex<'a> {
                 conn,
                 v2: false,
                 recap: false,
-                recent: false,
+                recent: RecentLayout::Disabled,
             }),
-            Some((kind, sql))
-                if kind == "view" && (sql.contains(LEGACY_GUARD) || sql.contains(RECENT_GUARD)) =>
-            {
+            Some((kind, sql)) if kind == "view" => {
+                let recent = if sql.contains(BUCKET_GUARD) {
+                    RecentLayout::Buckets
+                } else if sql.contains(RECENT_GUARD) {
+                    RecentLayout::Pages
+                } else if sql.contains(LEGACY_GUARD) {
+                    RecentLayout::Empty
+                } else {
+                    return Err("Unsupported blind index layout".into());
+                };
                 Ok(Self {
                     conn,
                     v2: true,
                     recap: false,
-                    recent: sql.contains(RECENT_GUARD),
+                    recent,
                 })
             }
             _ => Err("Unsupported blind index layout".into()),
@@ -285,7 +327,7 @@ impl<'a> BlindIndex<'a> {
             conn,
             v2: true,
             recap: true,
-            recent: false,
+            recent: RecentLayout::Disabled,
         }
     }
 

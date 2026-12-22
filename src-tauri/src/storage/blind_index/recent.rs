@@ -2,15 +2,21 @@
 //! 32-byte token HMAC as the base index, followed by a big-endian aligned
 //! OCR row ID and a 64-bit membership mask for that group of rows.
 //! Positive pages accumulate input. At rollover, sort them by token into
-//! negative pages. Each new page folds one sorted page into the base index,
-//! so both generations together hold at most PAGES pages. All of this is
-//! inside the transaction that sets the OCR row's indexed marker.
+//! negative pages. Each new page folds one sorted page, keeping both
+//! generations within PAGES. Dense ranges accumulate in bounded prefix
+//! buckets before reaching the historical bitmaps. All moves commit with
+//! the indexed markers, and readers merge exact hits from all three sources.
 use super::*;
 use std::collections::{BTreeMap, HashMap};
+
+#[path = "buckets.rs"]
+mod buckets;
+use buckets::prefix_of;
 
 const PAIRS: usize = 64;
 const PAGES: i64 = 256;
 const WIDTH: usize = 44;
+const MAX_BUCKETS_PER_PAGE: usize = 8;
 type Pair = [u8; WIDTH];
 type Hash = [u8; 32];
 
@@ -30,8 +36,24 @@ fn mask(pair: &Pair) -> u64 {
     u64::from_le_bytes(pair[36..].try_into().unwrap())
 }
 
+fn merge_pairs(pairs: &mut Vec<Pair>) {
+    pairs.sort_unstable();
+    pairs.dedup_by(|a, b| {
+        if a[..36] != b[..36] {
+            return false;
+        }
+        let merged = mask(a) | mask(b);
+        b[36..].copy_from_slice(&merged.to_le_bytes());
+        true
+    });
+}
+
+fn row_base(pair: &Pair) -> u32 {
+    u32::from_be_bytes(pair[32..36].try_into().unwrap())
+}
+
 fn members(pair: &Pair) -> impl Iterator<Item = u32> {
-    let base = u32::from_be_bytes(pair[32..36].try_into().unwrap());
+    let base = row_base(pair);
     let mut bits = mask(pair);
     std::iter::from_fn(move || {
         if bits == 0 {
@@ -44,10 +66,14 @@ fn members(pair: &Pair) -> impl Iterator<Item = u32> {
 }
 
 fn records(bytes: &[u8]) -> Result<&[Pair], String> {
+    parse_records(bytes, PAIRS)
+}
+
+fn parse_records(bytes: &[u8], limit: usize) -> Result<&[Pair], String> {
     let (pairs, rest) = bytes.as_chunks::<WIDTH>();
     if !rest.is_empty()
         || pairs.is_empty()
-        || pairs.len() > PAIRS
+        || pairs.len() > limit
         || pairs.iter().any(|p| p[35] & 63 != 0 || mask(p) == 0)
         || !pairs.is_sorted_by(|a, b| a[..36] <= b[..36])
     {
@@ -60,7 +86,7 @@ impl BlindIndex<'_> {
     // Only publish v3 on the first buffered addition. Replacing the guard
     // also rejects old read-only clients that never check app_metadata.
     fn enable_recent(&mut self) -> Result<(), String> {
-        if self.recent {
+        if self.recent.has_pages() {
             return Ok(());
         }
         self.conn
@@ -90,7 +116,7 @@ impl BlindIndex<'_> {
         if changed != 1 {
             return Err("Missing prior blind index format".into());
         }
-        self.recent = true;
+        self.recent = RecentLayout::Pages;
         Ok(())
     }
 
@@ -98,7 +124,7 @@ impl BlindIndex<'_> {
         &self,
         mut visit: impl FnMut(i64, &[Pair]) -> Result<(), String>,
     ) -> Result<(), String> {
-        if !self.recent {
+        if !self.recent.has_pages() {
             return Ok(());
         }
         let mut stmt = self
@@ -120,7 +146,7 @@ impl BlindIndex<'_> {
         Ok(())
     }
 
-    fn insert_page(&self, page: i64, pairs: &[Pair]) -> Result<(), String> {
+    fn write_page(&self, page: i64, pairs: &[Pair]) -> Result<(), String> {
         let mut filter = [0u8; 128];
         for pair in pairs {
             for bit in positions(pair) {
@@ -128,7 +154,10 @@ impl BlindIndex<'_> {
             }
         }
         self.conn
-            .prepare_cached("INSERT INTO blind_bitmap_recent(id,pairs,filter) VALUES(?1,?2,?3)")
+            .prepare_cached(
+                "INSERT INTO blind_bitmap_recent(id,pairs,filter) VALUES(?1,?2,?3)
+                ON CONFLICT(id) DO UPDATE SET pairs=excluded.pairs, filter=excluded.filter",
+            )
             .and_then(|mut s| s.execute(params![page, pairs.as_flattened(), filter.as_slice()]))
             .map_err(|e| error("append recent page", e))?;
         Ok(())
@@ -143,33 +172,40 @@ impl BlindIndex<'_> {
             all.extend_from_slice(pairs);
             Ok(())
         })?;
-        all.sort_unstable();
-        all.dedup_by(|a, b| {
-            if a[..36] != b[..36] {
-                return false;
-            }
-            let merged = mask(a) | mask(b);
-            b[36..].copy_from_slice(&merged.to_le_bytes());
-            true
-        });
+        merge_pairs(&mut all);
         self.conn
             .execute("DELETE FROM blind_bitmap_recent", [])
             .map_err(|e| error("rotate recent pages", e))?;
         for (i, pairs) in all.chunks(PAIRS).enumerate() {
-            self.insert_page(-1 - i as i64, pairs)?;
+            self.write_page(-1 - i as i64, pairs)?;
         }
         Ok(())
     }
 
-    fn fold_page(&self, number: i64, stats: &mut MutationStats) -> Result<(), String> {
+    fn fold_page(
+        &mut self,
+        number: i64,
+        stats: &mut MutationStats,
+        drain: bool,
+    ) -> Result<(), String> {
         let bytes: Vec<u8> = self
             .conn
             .prepare_cached("SELECT pairs FROM blind_bitmap_recent WHERE id=?1")
             .and_then(|mut s| s.query_row([number], |r| r.get(0)))
             .map_err(|e| error("read page to fold", e))?;
-        for group in records(&bytes)?.chunk_by(|a, b| a[..32] == b[..32]) {
-            let ids = group.iter().flat_map(members).collect();
-            self.add(&hex::encode(&group[0][..32]), &ids, stats)?;
+        let page = records(&bytes)?;
+        // A sparse page can hit dozens of unrelated buckets. Bound that
+        // fan-out and leave a v3 archive on v3 during exclusive repair.
+        let by_prefix = || page.chunk_by(|a, b| prefix_of(a) == prefix_of(b));
+        if (drain && self.recent != RecentLayout::Buckets)
+            || by_prefix().nth(MAX_BUCKETS_PER_PAGE).is_some()
+        {
+            self.publish_pairs(page, stats)?;
+        } else {
+            self.enable_buckets()?;
+            for input in by_prefix() {
+                self.merge_bucket(input, stats)?;
+            }
         }
         self.conn
             .execute("DELETE FROM blind_bitmap_recent WHERE id=?1", [number])
@@ -190,23 +226,29 @@ impl BlindIndex<'_> {
     ) -> Result<(), String> {
         self.require_transaction()?;
         let mut stats = MutationStats::default();
-        // A 32-row input page usually spans one or two aligned groups.
-        // Keep the original path for a single very long line or scattered
-        // historical rows that would fold more than two pages under lock.
-        let direct = !self.v2
-            || self.recap
-            || tokens.len() > PAIRS
-            || active
+        // Bound the number of *pairs* folded under the archive mutex. A
+        // single long OCR line needs one mask per term, so it can use both
+        // pages without exceeding the existing two-page transaction budget.
+        let buffered = if !self.v2 || self.recap {
+            0
+        } else {
+            match active
                 .min()
                 .zip(active.max())
-                .is_some_and(|(lo, hi)| hi / 64 - lo / 64 > 1);
-        let mut pairs = Vec::<Pair>::with_capacity(PAIRS);
-        for (hash, ids) in tokens {
+                .map(|(lo, hi)| hi / 64 - lo / 64)
+            {
+                Some(0) => 2 * PAIRS,
+                Some(1) => PAIRS,
+                _ => 0,
+            }
+        };
+        let mut pairs = Vec::<Pair>::with_capacity(tokens.len().min(buffered));
+        for (i, (hash, ids)) in tokens.into_iter().enumerate() {
             let ids = ids & active;
             if ids.is_empty() {
                 continue;
             }
-            if direct {
+            if i >= buffered {
                 self.add(&hash, &ids, &mut stats)?;
                 continue;
             }
@@ -229,24 +271,41 @@ impl BlindIndex<'_> {
             return Ok(());
         }
         self.enable_recent()?;
-        let mut last: i64 = self
+        // A subtitle with a few terms should not evict a full page of up to
+        // 64 historical postings. Fill the newest page when the input would
+        // otherwise need an additional partial page.
+        let tail = self
             .conn
-            .query_row(
-                "SELECT coalesce(max(id),0) FROM blind_bitmap_recent WHERE id>0",
-                [],
-                |r| r.get(0),
+            .prepare_cached(
+                "SELECT id,pairs FROM blind_bitmap_recent WHERE id>0 ORDER BY id DESC LIMIT 1",
             )
-            .map_err(|e| error("recent posting high water", e))?;
+            .and_then(|mut stmt| {
+                stmt.query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                    .optional()
+            })
+            .map_err(|e| error("read recent tail", e))?;
+        let mut last = 0;
+        if let Some((id, bytes)) = tail {
+            last = id;
+            let previous = records(&bytes)?;
+            if (previous.len() + pairs.len()).div_ceil(PAIRS) == pairs.len().div_ceil(PAIRS) {
+                pairs.extend_from_slice(previous);
+                merge_pairs(&mut pairs);
+                let used = pairs.len().min(PAIRS);
+                self.write_page(last, &pairs[..used])?;
+                pairs.drain(..used);
+            }
+        }
         for block in pairs.chunks(PAIRS) {
             if last == PAGES {
                 self.rotate()?;
                 last = 0;
             }
             if let Some(number) = self.oldest()?.filter(|n| *n < 0) {
-                self.fold_page(number, &mut stats)?;
+                self.fold_page(number, &mut stats, false)?;
             }
             last += 1;
-            self.insert_page(last, block)?;
+            self.write_page(last, block)?;
         }
         Ok(())
     }
@@ -254,7 +313,7 @@ impl BlindIndex<'_> {
     // Called only by exclusive maintenance. Reuse this drained handle for
     // the subsequent full scan to avoid polling the empty buffer per term.
     pub(crate) fn drain_recent(mut self) -> Result<Self, String> {
-        if self.recent {
+        if self.recent.has_pages() {
             while let Some(number) = self.oldest()? {
                 let tx = self
                     .conn
@@ -266,54 +325,98 @@ impl BlindIndex<'_> {
                     // Amortize FULL sync while keeping each repair step
                     // smaller than the ordinary 500-term repair batch.
                     let mut stats = MutationStats::default();
-                    self.fold_page(number, &mut stats)?;
+                    self.fold_page(number, &mut stats, true)?;
                     for _ in 1..4 {
                         let Some(next) = self.oldest()?.filter(|n| *n < 0) else {
                             break;
                         };
-                        self.fold_page(next, &mut stats)?;
+                        self.fold_page(next, &mut stats, true)?;
                     }
                 }
                 tx.commit().map_err(|e| error("commit recent drain", e))?;
             }
-            self.recent = false;
+            if self.recent == RecentLayout::Buckets {
+                self.drain_buckets()?;
+            }
         }
+        self.recent = RecentLayout::Disabled;
         Ok(self)
     }
 
     pub(crate) fn forget_recent_rows(&self, rows: &[i64]) -> Result<(), String> {
         self.require_transaction()?;
-        let ids: RoaringBitmap = rows
-            .iter()
-            .filter_map(|&id| u32::try_from(id).ok())
-            .collect();
+        if !self.recent.has_pages() {
+            return Ok(());
+        }
+        // Compare one mask per aligned group, even when many of its 64
+        // members are present. A hit rewrites only the affected pages.
+        let mut removed = BTreeMap::<u32, u64>::new();
+        for id in rows.iter().filter_map(|&id| u32::try_from(id).ok()) {
+            *removed.entry(id & !63).or_default() |= 1 << (id & 63);
+        }
+        let Some((&first, _)) = removed.first_key_value() else {
+            return Ok(());
+        };
+        let last = *removed.last_key_value().unwrap().0 | 63;
+        let deleted = |pair: &Pair| {
+            let base = row_base(pair);
+            if base < first || base > last {
+                return 0;
+            }
+            removed.get(&base).copied().unwrap_or_default()
+        };
         let mut dirty = Vec::new();
+        let filter = |pairs: &[Pair]| {
+            let start = pairs.iter().position(|p| mask(p) & deleted(p) != 0)?;
+            let mut keep = Vec::with_capacity(pairs.len());
+            keep.extend_from_slice(&pairs[..start]);
+            for mut pair in pairs[start..].iter().copied() {
+                let bits = mask(&pair) & !deleted(&pair);
+                if bits != 0 {
+                    pair[36..].copy_from_slice(&bits.to_le_bytes());
+                    keep.push(pair);
+                }
+            }
+            Some(keep)
+        };
+        if self.recent == RecentLayout::Buckets {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT prefix FROM blind_bitmap_buckets INDEXED BY blind_bucket_bounds
+                     WHERE last_row >= ?1 AND first_row <= ?2",
+                )
+                .map_err(|e| error("prepare bucket cleanup", e))?;
+            let prefixes = stmt
+                .query_map(params![first, last], |r| r.get::<_, u16>(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(|e| error("find affected buckets", e))?;
+            for batch in prefixes.chunks(16) {
+                let mut changed = Vec::new();
+                self.visit_buckets(batch, |prefix, pairs| {
+                    if let Some(keep) = filter(pairs) {
+                        changed.push((prefix, keep));
+                    }
+                    Ok(())
+                })?;
+                for (prefix, keep) in changed {
+                    self.write_bucket(prefix, &keep)?;
+                }
+            }
+        }
         self.visit_pages(|number, pairs| {
-            if pairs.iter().any(|p| members(p).any(|id| ids.contains(id))) {
-                let keep = pairs
-                    .iter()
-                    .copied()
-                    .filter_map(|mut pair| {
-                        let mut bits = mask(&pair);
-                        for n in members(&pair) {
-                            if ids.contains(n) {
-                                bits &= !(1u64 << (n & 63));
-                            }
-                        }
-                        pair[36..].copy_from_slice(&bits.to_le_bytes());
-                        (bits != 0).then_some(pair)
-                    })
-                    .collect::<Vec<_>>();
+            if let Some(keep) = filter(pairs) {
                 dirty.push((number, keep));
             }
             Ok(())
         })?;
         for (number, keep) in dirty {
-            self.conn
-                .execute("DELETE FROM blind_bitmap_recent WHERE id=?1", [number])
-                .map_err(|e| error("purge recent rows", e))?;
-            if !keep.is_empty() {
-                self.insert_page(number, &keep)?;
+            if keep.is_empty() {
+                self.conn
+                    .execute("DELETE FROM blind_bitmap_recent WHERE id=?1", [number])
+                    .map_err(|e| error("purge recent rows", e))?;
+            } else {
+                self.write_page(number, &keep)?;
             }
         }
         Ok(())
@@ -384,14 +487,31 @@ impl BlindIndex<'_> {
         hashes: &[String],
     ) -> Result<(HashMap<String, RoaringBitmap>, usize), String> {
         let mut found = HashMap::<String, RoaringBitmap>::new();
-        if !self.recent || hashes.is_empty() {
+        if self.recent == RecentLayout::Disabled || hashes.is_empty() {
             return Ok((found, 0));
         }
         let keys: HashMap<Hash, &str> = hashes
             .iter()
             .filter_map(|s| Some((token(s)?, s.as_str())))
             .collect();
-        let statements = self.visit_matches(&keys, |pairs| {
+        if keys.is_empty() {
+            return Ok((found, 0));
+        }
+        // An older handle may span the first append or the first fold on
+        // another connection. Resolve v2/v3 inside the pinned read snapshot.
+        let mut statements = 0;
+        let refreshed;
+        let index = if self.recent == RecentLayout::Buckets {
+            self
+        } else {
+            refreshed = Self::open(self.conn)?;
+            statements += 1;
+            if !refreshed.recent.has_pages() {
+                return Ok((found, statements));
+            }
+            &refreshed
+        };
+        let mut collect = |pairs: &[Pair]| -> Result<(), String> {
             let mut record = |hash: &str, p: &Pair| {
                 if let Some(ids) = found.get_mut(hash) {
                     ids.extend(members(p));
@@ -414,7 +534,15 @@ impl BlindIndex<'_> {
                 }
             }
             Ok(())
-        })?;
+        };
+        statements += index.visit_matches(&keys, &mut collect)?;
+        if index.recent == RecentLayout::Buckets {
+            let mut prefixes = keys.keys().map(|key| prefix_of(key)).collect::<Vec<_>>();
+            prefixes.sort_unstable();
+            prefixes.dedup();
+            index.visit_buckets(&prefixes, |_, pairs| collect(pairs))?;
+            statements += 1;
+        }
         Ok((found, statements))
     }
 
@@ -440,7 +568,7 @@ impl BlindIndex<'_> {
     }
 
     pub fn read(&self, hash: &str, hint: bool) -> Result<Option<Posting>, String> {
-        if !self.recent {
+        if self.recent == RecentLayout::Disabled {
             return self.read_base(hash, hint);
         }
         let _snapshot = self.recent_snapshot()?;
@@ -511,7 +639,7 @@ impl BlindIndex<'_> {
     }
 
     fn recent_snapshot(&self) -> Result<Option<rusqlite::Transaction<'_>>, String> {
-        if self.recent && self.conn.is_autocommit() {
+        if self.recent != RecentLayout::Disabled && self.conn.is_autocommit() {
             return self
                 .conn
                 .unchecked_transaction()

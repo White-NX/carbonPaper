@@ -19,10 +19,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -32,7 +32,11 @@ use zeroize::Zeroizing;
 const QUICK_RESTORE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXPORTER_BASE_INTERVAL: Duration = Duration::from_secs(2);
 const EXPORTER_IDLE_INTERVAL: Duration = Duration::from_secs(30);
+const VIEW_CHECKPOINT_INTERVAL: u8 = 4;
+const VIEW_WAL_REOPEN_LIMIT: u64 = 512 * 1024;
 const INDEX_TOKEN_BUDGET: usize = 64;
+const INDEX_GROUPS_PER_COMMIT: usize = 4;
+const INDEX_GROUP_WINDOW: Duration = Duration::from_millis(4);
 const EXPORTER_MAX_BACKOFF: Duration = Duration::from_secs(8);
 const EXPORTER_CATCHUP_YIELD: Duration = Duration::from_millis(25);
 const MAX_SYNC_CATCHUP_PASSES: usize = 8;
@@ -47,6 +51,22 @@ struct OcrIndexRow {
     id: u32,
     digest: String,
     hashes: Vec<String>,
+}
+
+impl OcrIndexBatch {
+    fn take_rows(page: &mut [OcrIndexRow], group: Vec<usize>) -> Self {
+        let mut batch = Self::default();
+        for i in group {
+            let row = &mut page[i];
+            for hash in row.hashes.drain(..) {
+                batch.tokens.entry(hash).or_default().insert(row.id);
+            }
+            batch
+                .row_digests
+                .push((i64::from(row.id), std::mem::take(&mut row.digest)));
+        }
+        batch
+    }
 }
 
 // Plan just the current page of 32 rows, outside the database lock. One
@@ -253,6 +273,7 @@ pub(crate) struct AgentWriter {
     configured: AtomicBool,
     restore_pending: AtomicBool,
     reclaim_pending: AtomicBool,
+    view_exports: AtomicU8,
     fence_batch_unsupported: AtomicBool,
     #[cfg(test)]
     authority: Mutex<Option<Arc<dyn Fn(Request) -> Result<Response, String> + Send + Sync>>>,
@@ -1886,6 +1907,7 @@ impl StorageState {
         if checkpoint.generation != binding.generation {
             return Err("AGENT_DATASET_MISMATCH".into());
         }
+        let incremental = checkpoint.complete;
         if !checkpoint.complete {
             if !self.is_session_valid() {
                 return Err("AUTH_REQUIRED".into());
@@ -2120,6 +2142,22 @@ impl StorageState {
             self.agent_writer
                 .reclaim_pending
                 .store(repo.reclaim_batch()?, Ordering::Release);
+            // Capture, OCR and vector updates often publish in a burst.
+            // Bound both the number of deferred closes and how much WAL
+            // the next connection may need to read after reopening.
+            if incremental
+                && complete
+                && self
+                    .agent_writer
+                    .view_exports
+                    .fetch_add(1, Ordering::Relaxed)
+                    % VIEW_CHECKPOINT_INTERVAL
+                    != VIEW_CHECKPOINT_INTERVAL - 1
+                && std::fs::metadata(format!("{}-wal", binding.view_path))
+                    .is_ok_and(|m| m.len() <= VIEW_WAL_REOPEN_LIMIT)
+            {
+                repo.defer_close_checkpoint();
+            }
             self.agent_writer.progress_phase(
                 if complete {
                     "ready"
@@ -2144,6 +2182,8 @@ impl StorageState {
     fn sync_agent_ocr_index(&self, repo: &AgentRepository) -> Result<(), String> {
         // Decryption and token hashing run outside the main database mutex.
         // Only bounded posting updates enter its write transaction.
+        #[cfg(debug_assertions)]
+        let (mut lines, mut terms, mut long, mut overflow) = (0usize, 0usize, 0usize, 0usize);
         loop {
             if self.agent_maintenance_pending() {
                 return Ok(());
@@ -2153,6 +2193,12 @@ impl StorageState {
             }
             let rows = repo.unindexed_ocr_with_digests(0, 32)?;
             if rows.is_empty() {
+                #[cfg(debug_assertions)]
+                if lines != 0 {
+                    tracing::info!(
+                        "[AGENT_ACCESS] OCR index rows={lines} terms={terms} over_64={long} over_128={overflow}"
+                    );
+                }
                 return Ok(());
             }
             let hmac = repo.source_hmac_key()?;
@@ -2160,43 +2206,91 @@ impl StorageState {
             for (mut row, digest) in rows {
                 let id = u32::try_from(row.ocr_id).map_err(|_| "AGENT_INDEX_ID_UNSUPPORTED")?;
                 let plaintext = Zeroizing::new(std::mem::take(&mut row.text));
-                let hashes = Self::bigram_tokenize(&plaintext)
+                let hashes: Vec<_> = Self::bigram_tokenize(&plaintext)
                     .into_iter()
                     .map(|term| Self::compute_hmac_hash(&term, hmac))
                     .collect();
+                #[cfg(debug_assertions)]
+                {
+                    lines += 1;
+                    terms += hashes.len();
+                    long += usize::from(hashes.len() > INDEX_TOKEN_BUDGET);
+                    overflow += usize::from(hashes.len() > 2 * INDEX_TOKEN_BUDGET);
+                }
                 page.push(OcrIndexRow {
                     id,
                     digest: hex::encode(digest),
                     hashes,
                 });
             }
-            for group in ocr_batch_plan(&page) {
+            // Allocate a few small groups outside the archive mutex. Keep
+            // oversized lines separate so their bitmaps don't accumulate.
+            let mut groups = ocr_batch_plan(&page)
+                .into_iter()
+                .map(|group| OcrIndexBatch::take_rows(&mut page, group))
+                .peekable();
+            let mut ready = VecDeque::with_capacity(INDEX_GROUPS_PER_COMMIT);
+            while let Some(first) = ready.pop_front().or_else(|| groups.next()) {
                 if self.agent_maintenance_pending() {
                     return Ok(());
                 }
                 if self.agent_writer.cancelled.load(Ordering::Acquire) {
                     return Err("AGENT_CANCELLED".into());
                 }
-                let mut batch = OcrIndexBatch::default();
-                for i in group {
-                    let row = &mut page[i];
-                    for hash in row.hashes.drain(..) {
-                        batch.tokens.entry(hash).or_default().insert(row.id);
+                if first.tokens.len() <= INDEX_TOKEN_BUDGET {
+                    while ready.len() + 1 < INDEX_GROUPS_PER_COMMIT {
+                        let Some(batch) = groups.next_if(|b| b.tokens.len() <= INDEX_TOKEN_BUDGET)
+                        else {
+                            break;
+                        };
+                        ready.push_back(batch);
                     }
-                    batch
-                        .row_digests
-                        .push((i64::from(row.id), std::mem::take(&mut row.digest)));
                 }
-                self.write_agent_ocr_batch(batch)?;
+                self.commit_agent_ocr_groups(first, &mut ready)?;
             }
         }
     }
 
-    fn write_agent_ocr_batch(&self, batch: OcrIndexBatch) -> Result<(), String> {
-        use super::blind_index::BlindIndex;
+    fn commit_agent_ocr_groups(
+        &self,
+        first: OcrIndexBatch,
+        groups: &mut VecDeque<OcrIndexBatch>,
+    ) -> Result<(), String> {
+        use super::connection::ForegroundReads;
+
         let guard = self.get_connection_named("agent_index_write")?;
         let conn = guard.as_ref().unwrap();
-        let tx = db(conn.unchecked_transaction())?;
+        let mut tx = db(conn.unchecked_transaction())?;
+        Self::write_agent_ocr_batch(&tx, first)?;
+        // Share a FULL sync only for short, uncontended batches. This
+        // deadline limits starting more work, not the duration of a fold.
+        while !groups.is_empty() {
+            if guard.acquired_at.elapsed() >= INDEX_GROUP_WINDOW
+                || self.agent_maintenance_pending()
+                || self.agent_writer.cancelled.load(Ordering::Acquire)
+                || self
+                    .foreground_db_activity
+                    .foreground_reads(Duration::from_secs(2))
+                    != ForegroundReads::Idle
+            {
+                break;
+            }
+            let batch = groups.pop_front().expect("nonempty OCR batch");
+            // Preserve the previous retry boundary. A later bad group
+            // cannot leave indexed markers without their postings.
+            let step = db(tx.savepoint())?;
+            if let Err(error) = Self::write_agent_ocr_batch(&step, batch) {
+                db(step.finish())?;
+                db(tx.commit())?;
+                return Err(error);
+            }
+            db(step.commit())?;
+        }
+        db(tx.commit())
+    }
+
+    fn write_agent_ocr_batch(tx: &Connection, batch: OcrIndexBatch) -> Result<(), String> {
+        use super::blind_index::BlindIndex;
         let mut active = roaring::RoaringBitmap::new();
         {
             let mut read = db(tx.prepare("SELECT o.payload_digest FROM agent_ocr_source o JOIN screenshots s ON s.id=o.screenshot_id
@@ -2215,8 +2309,7 @@ impl StorageState {
                 }
             }
         }
-        BlindIndex::open(&tx)?.append_recent(batch.tokens, &active)?;
-        db(tx.commit())
+        BlindIndex::open(tx)?.append_recent(batch.tokens, &active)
     }
     fn refresh_agent_block(
         &self,

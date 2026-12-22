@@ -466,43 +466,124 @@ impl ProcessingStaging {
     /// Bound local ciphertext too. Service retirement is checked before any
     /// decrypt; local cleanup simply removes ciphertext that has lost its key.
     pub(crate) fn reap_recap_objects(&self, storage: &StorageState) -> Result<(), String> {
+        const BATCH_BYTES: i64 = 256 * 1024;
+
         if !self.supports(Consumer::Recap) {
             return Ok(());
         }
-        let rows = self.with_store(|s| {
-            let mut stmt = s
-                .connection
-                .prepare("SELECT object_id,digest FROM recap_objects WHERE state='active'")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| e.to_string())?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
+        storage.finish_staged_deletions()?;
+        // Do not hold the inbox mutex or a read snapshot across broker IPC.
+        // A fixed high-water mark keeps this pass finite during capture.
+        let (generation, end) = self.with_store(|s| {
+            s.connection
+                .query_row("SELECT max(rowid) FROM recap_objects", [], |row| {
+                    Ok((s.generation, row.get::<_, Option<i64>>(0)?))
+                })
                 .map_err(|e| e.to_string())
         })?;
-        storage.finish_staged_deletions()?;
-        for (id, digest) in rows {
-            match self.call_broker_logged(
-                Request::AcquireRecapObject {
-                    object_id: id.clone(),
-                    ciphertext_digest: digest,
-                },
-                Some(Consumer::Recap),
-            ) {
-                Ok(Response::RecapKey(_)) => {}
-                Err(BrokerError::Retired) => {
-                    self.with_store(|s| {
-                        s.connection
-                            .execute("DELETE FROM recap_objects WHERE object_id=?1", [id])
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    })?;
+        let Some(end) = end else { return Ok(()) };
+        let mut first = i64::MIN;
+        loop {
+            let rows = self.with_store(|s| {
+                if s.generation != generation {
+                    return Err("RECAP_SOURCE_CHANGED".into());
                 }
-                Err(e) => return Err(e.to_string()),
-                _ => return Err("app_bound_integrity_failure".into()),
+                let mut stmt = s
+                    .connection
+                    .prepare_cached(
+                        "SELECT rowid,object_id,digest,length(payload) FROM recap_objects
+                     WHERE rowid BETWEEN ?1 AND ?2 AND state='active' ORDER BY rowid LIMIT 32",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![first, end], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())
+            })?;
+            let Some(&(last, ..)) = rows.last() else {
+                break;
+            };
+            let mut retired = Vec::new();
+            let mut bytes = 0;
+            for (row, id, digest, size) in rows {
+                let error = match self.call_broker_logged(
+                    Request::AcquireRecapObject {
+                        object_id: id.clone(),
+                        ciphertext_digest: digest.clone(),
+                    },
+                    Some(Consumer::Recap),
+                ) {
+                    Ok(Response::RecapKey(_)) => continue,
+                    Ok(_) => BrokerError::Integrity,
+                    Err(error) => error,
+                };
+                if error != BrokerError::Retired {
+                    self.remove_retired_recap(generation, &retired)?;
+                    return Err(error.to_string());
+                }
+                // A single larger object still needs to be retired, alone.
+                if !retired.is_empty() && bytes + size > BATCH_BYTES {
+                    self.remove_retired_recap(generation, &retired)?;
+                    retired.clear();
+                    bytes = 0;
+                }
+                retired.push((row, id, digest));
+                bytes += size;
+                if bytes >= BATCH_BYTES {
+                    self.remove_retired_recap(generation, &retired)?;
+                    retired.clear();
+                    bytes = 0;
+                }
             }
+            self.remove_retired_recap(generation, &retired)?;
+            if last == end {
+                break;
+            }
+            first = last + 1;
         }
         Ok(())
+    }
+
+    fn remove_retired_recap(
+        &self,
+        generation: u64,
+        retired: &[(i64, String, String)],
+    ) -> Result<(), String> {
+        if retired.is_empty() {
+            return Ok(());
+        }
+        self.with_store(|s| {
+            if s.generation != generation {
+                return Err("RECAP_SOURCE_CHANGED".into());
+            }
+            let tx = s
+                .connection
+                .unchecked_transaction()
+                .map_err(|e| e.to_string())?;
+            store::retire_payloads(&tx, || {
+                // Concurrent replacement can reuse a rowid. Only the exact
+                // object inspected by the service may be removed here.
+                let mut delete = tx.prepare_cached(
+                    "DELETE FROM recap_objects WHERE rowid=?1 AND object_id=?2
+                     AND digest=?3 AND state='active'",
+                )?;
+                retired.iter().try_fold(0, |n, (row, id, digest)| {
+                    delete
+                        .execute(params![row, id, digest])
+                        .map(|count| n + count)
+                })
+            })
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        })
     }
 }
 

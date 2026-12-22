@@ -154,6 +154,7 @@ pub(crate) struct StagedWork {
 
 struct Store {
     connection: Connection,
+    checkpoint: journal::MaintenanceCheckpoint,
     dataset_id: String,
     generation: u64,
 }
@@ -271,6 +272,7 @@ impl ProcessingStaging {
         store::initialize(&connection, &dataset_id)?;
         *self.store.lock().map_err(|_| "staging lock poisoned")? = Some(Store {
             connection,
+            checkpoint: Default::default(),
             dataset_id,
             generation,
         });
@@ -1304,9 +1306,17 @@ impl ProcessingStaging {
             tx.execute("UPDATE staged_work SET state='completed',lease_id=NULL WHERE task_id=?1 AND consumer=?2
                 AND (state!='completed' OR lease_id IS NOT NULL)",
                 params![receipt.task_id,receipt.consumer.bit()]).map_err(|e|e.to_string())?;
-            tx.execute("UPDATE staged_inputs SET payload=NULL,state='retired' WHERE task_id=?1
-                AND (payload IS NOT NULL OR state!='retired') AND NOT EXISTS
-                (SELECT 1 FROM staged_work WHERE task_id=?1 AND state NOT IN ('completed','waiting_for_auth'))",[&receipt.task_id]).map_err(|e|e.to_string())?;
+            // Most acknowledgements still have another consumer. Inspect
+            // only the work rows before touching the encrypted input.
+            let done: bool = tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM staged_work WHERE task_id=?1
+                 AND state NOT IN ('completed','waiting_for_auth'))",
+                [&receipt.task_id],
+                |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            if done {
+                store::retire_input(&tx, &receipt.task_id).map_err(|e| e.to_string())?;
+            }
             tx.commit().map_err(|e| e.to_string())
         })?;
         self.issued
@@ -1374,8 +1384,9 @@ impl ProcessingStaging {
                 }
             }
             tx.execute(store::SHORTEN_EXPIRY_SQL, params![id,state.expires_at]).map_err(|e|e.to_string())?;
-            if state.retired { tx.execute("UPDATE staged_inputs SET state='retired',payload=NULL WHERE task_id=?1
-                AND (state!='retired' OR payload IS NOT NULL)",[id]).map_err(|e|e.to_string())?; }
+            if state.retired {
+                store::retire_input(&tx, id).map_err(|e| e.to_string())?;
+            }
             tx.commit().map_err(|e|e.to_string())
         })?;
         self.issued
@@ -1631,15 +1642,12 @@ impl ProcessingStaging {
             return Ok(());
         }
         self.with_store(|store| {
-            let mut vacuum = store
-                .connection
-                .prepare("PRAGMA incremental_vacuum(256)")
-                .map_err(|e| e.to_string())?;
-            let mut rows = vacuum.query([]).map_err(|e| e.to_string())?;
-            // This local page budget runs even while a service is unavailable;
-            // it never changes a live input or depends on a broker grant.
-            while rows.next().map_err(|e| e.to_string())?.is_some() {}
-            journal::checkpoint(&store.connection).map_err(|e| e.to_string())
+            // Also drain pre-existing free space while the service is offline.
+            let reclaimed = store::reclaim_pages(&store.connection).map_err(|e| e.to_string())?;
+            store
+                .checkpoint
+                .run(&store.connection, reclaimed)
+                .map_err(|e| e.to_string())
         })
     }
 }

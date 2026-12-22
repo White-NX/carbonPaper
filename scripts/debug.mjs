@@ -79,7 +79,7 @@ export function prepareNativeComponents(configuration) {
     ...rustFiles(path.join(configuration.workspace, 'src-tauri', 'src', 'pii')),
     ...['mcp_contract.rs', 'sensitive_filter.rs', 'semantic_models.rs', 'ml_protocol.rs', 'mcp_server/page.rs',
       'ocr_layout.rs', 'recap_text_contract.rs', 'storage/blind_index.rs', 'storage/blind_index/recent.rs',
-      'storage/ocr_blocks/codec.rs',
+      'storage/blind_index/buckets.rs', 'storage/ocr_blocks/codec.rs',
       'storage/ocr_keys/wire.rs', 'storage/search_plan.rs', 'storage/search_rank.rs']
       .map(name => path.join(configuration.workspace, 'src-tauri', 'src', name)),
     path.join(agentCrate, 'Cargo.toml'), path.join(agentCrate, 'Cargo.lock'), path.join(agentCrate, 'build.rs'), path.join(crate, 'Cargo.toml'),

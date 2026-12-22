@@ -32,6 +32,7 @@ pub struct AgentRepository {
     binding: AgentViewBinding,
     key: Zeroizing<Vec<u8>>,
     source: OnceCell<ArchiveReader>,
+    needs_close_checkpoint: bool,
 }
 
 #[derive(Default)]
@@ -218,6 +219,7 @@ impl AgentRepository {
             binding: binding.clone(),
             key: Zeroizing::new(key.to_vec()),
             source: OnceCell::new(),
+            needs_close_checkpoint: false,
         })
     }
 
@@ -700,6 +702,12 @@ impl AgentRepository {
         let floor:i64=db(tx.query_row("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM agent_metadata WHERE key='floor'),0)",[],|r|r.get(0)))?;
         for event in events {
             Self::apply_event(&tx, &self.key, &self.binding, event, floor)?;
+            // Retain the normal close-time checkpoint for removals, gaps
+            // and source-only changes, even if a later batch adds content.
+            self.needs_close_checkpoint |= !matches!(
+                &event.change,
+                TextChange::Put { .. } | TextChange::SnapshotState { deleted: false, .. }
+            );
         }
         if let Some(revision) = events.iter().map(|event| event.revision).max() {
             db(tx.execute("INSERT INTO agent_metadata VALUES('revision',?1) ON CONFLICT(key) DO UPDATE SET value=CAST(MAX(CAST(agent_metadata.value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",[revision.to_string()]))?;
