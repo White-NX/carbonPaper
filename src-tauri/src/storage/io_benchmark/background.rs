@@ -131,6 +131,17 @@ impl Tasks {
                 continue;
             }
             while db.processing_stage.has_ready(consumer) {
+                // A focus-triggered capture can finish OCR between the
+                // semantic and cluster ticks. Only score the indexed subject
+                // selected by the same eligibility query as the live worker.
+                let cluster_id = if consumer == Consumer::SmartCluster {
+                    let Some(id) = db.staged_smart_cluster_pending_ids(1).unwrap().pop() else {
+                        break;
+                    };
+                    Some(id)
+                } else {
+                    None
+                };
                 meter::at(name, ms - u64::from(!drain));
                 self.sequence += 1;
                 assert!(db
@@ -144,7 +155,11 @@ impl Tasks {
                 *self.batches.entry(name).or_default() += 1;
                 let mut done = 0;
                 for _ in 0..limit {
-                    let Some(work) = db.processing_stage.claim(db, consumer).unwrap() else {
+                    let claim = match cluster_id {
+                        Some(id) => db.processing_stage.claim_screenshot(db, consumer, id),
+                        None => db.processing_stage.claim(db, consumer),
+                    };
+                    let Some(work) = claim.unwrap() else {
                         break;
                     };
                     finish(db, &work);
